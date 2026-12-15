@@ -1,0 +1,42 @@
+rules:
+  - id: gandalf-dangerous-eval-exec
+    languages: [python]
+    severity: ERROR
+    message: "Dangerous dynamic code execution via eval/exec."
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: exec(...)
+
+  - id: gandalf-js-eval
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: "Dangerous dynamic code execution via eval."
+    pattern: eval(...)
+
+  - id: gandalf-os-system
+    languages: [python]
+    severity: ERROR
+    message: "os.system runs a shell command; never pass untrusted input."
+    pattern: os.system(...)
+
+  - id: gandalf-subprocess-shell-true
+    languages: [python]
+    severity: ERROR
+    message: "subprocess with shell=True risks shell injection."
+    patterns:
+      - pattern: subprocess.$F(..., shell=True, ...)
+
+  - id: gandalf-shell-remote-pipe-sh
+    languages: [bash]
+    severity: ERROR
+    message: "Remote script piped directly into a shell (curl|sh pattern)."
+    pattern-regex: '(curl|wget)\s+[^\n|]*\|\s*(ba|z)?sh\b'
+
+  - id: gandalf-python-pickle-loads
+    languages: [python]
+    severity: ERROR
+    message: "Deserializing data with pickle can execute arbitrary code."
+    pattern-either:
+      - pattern: pickle.loads(...)
+      - pattern: pickle.load(...)
+      - pattern: _pickle.loads(...)
