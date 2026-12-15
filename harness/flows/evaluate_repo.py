@@ -1,0 +1,723 @@
+"""Thin agentic driver: evaluate one GitHub repository through the nine phases.
+
+Runs the deterministic pipeline with the real adapters for a given
+owner/repo/pinned commit, captures the JSON report, and renders a Markdown
+evidence summary. It never executes downloaded code outside the pipeline's
+disposable sandbox and never writes secrets.
+
+CLI:
+    python3 -m harness.flows.evaluate_repo --owner OWNER --repo REPO \
+        --commit SHA [--query QUERY] [--report PATH] [--evidence PATH]
+
+Exit code 0 only when all nine phases pass.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from datetime import datetime
+from datetime import timezone
+from pathlib import Path
+from typing import Any
+
+from harness.deterministic.adapters import default_adapters, normalize_commit
+from harness.deterministic.models import Candidate, PipelineResult
+from harness.deterministic.phases import PHASES
+from harness.deterministic.pipeline import PhaseAdapters, Pipeline
+
+SCANNER_NAMES = ("semgrep", "gitleaks", "trivy")
+DEFAULT_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+RAN_RE = re.compile(r"Ran (\d+) tests?")
+FORBIDDEN_COMMAND_TOKENS = (
+    "install.sh",
+    "setup.py",
+    "setup.cfg",
+    "npm",
+    "yarn",
+    "pnpm",
+    "pip",
+    "make",
+    ".githooks",
+    ".husky",
+)
+
+
+# ---------------------------------------------------------------------------
+# Execution
+# ---------------------------------------------------------------------------
+
+
+def run_evaluation(
+    candidate: Candidate,
+    adapters: PhaseAdapters | None = None,
+    workdir: Path | str | None = None,
+) -> PipelineResult:
+    """Runs the pipeline for one candidate and destroys the disposable sandbox.
+
+    When ``workdir`` is not supplied the driver owns a fresh system-temp workdir
+    and removes it after the run. The disposable sandbox scratch is always
+    destroyed, whether the pipeline passes or fails.
+    """
+    owns_workdir = workdir is None
+    if owns_workdir:
+        workdir_path = Path(tempfile.mkdtemp(prefix="gandalf-flow-"))
+    else:
+        workdir_path = Path(workdir)
+    result: PipelineResult | None = None
+    try:
+        pipeline = Pipeline(adapters or default_adapters())
+        result = pipeline.run(candidate, workdir=workdir_path)
+        return result
+    finally:
+        sandbox = None
+        if result is not None:
+            sandbox = (result.evidence.get("build_sandbox") or {}).get("sandbox")
+        if sandbox is not None and hasattr(sandbox, "destroy"):
+            sandbox.destroy()
+        if owns_workdir:
+            shutil.rmtree(workdir_path, ignore_errors=True)
+
+
+def probe_scanner_versions(timeout: float = 20.0) -> dict[str, str]:
+    """Reports the local scanner versions with a scrubbed environment (read-only)."""
+    path = os.environ.get("PATH") or DEFAULT_PATH
+    versions: dict[str, str] = {}
+    with tempfile.TemporaryDirectory(prefix="gandalf-version-probe-") as scratch:
+        env = {
+            "PATH": path,
+            "HOME": scratch,
+            "TMPDIR": scratch,
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+            "SEMGREP_SEND_METRICS": "off",
+            "SEMGREP_ENABLE_VERSION_CHECK": "0",
+        }
+        for name in SCANNER_NAMES:
+            executable = shutil.which(name, path=path)
+            if executable is None:
+                versions[name] = "unavailable"
+                continue
+            try:
+                completed = subprocess.run(
+                    [executable, "--version"],
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    timeout=timeout,
+                    env=env,
+                    shell=False,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                versions[name] = "timed out"
+                continue
+            except OSError as exc:
+                versions[name] = f"error: {type(exc).__name__}"
+                continue
+            output = f"{completed.stdout or ''}\n{completed.stderr or ''}"
+            lines = [line.strip() for line in output.splitlines() if line.strip()]
+            if not lines:
+                versions[name] = f"exit {completed.returncode}"
+            else:
+                versions[name] = lines[0]
+    return versions
+
+
+# ---------------------------------------------------------------------------
+# Markdown evidence rendering
+# ---------------------------------------------------------------------------
+
+
+def _short(value: Any, limit: int = 200) -> str:
+    text = " ".join(str(value).split())
+    if len(text) > limit:
+        text = text[: limit - 3] + "..."
+    return text.replace("|", "\\|")
+
+
+def _tail_short(value: Any, limit: int = 300) -> str:
+    text = " ".join(str(value or "").split())
+    if len(text) > limit:
+        text = "..." + text[-(limit - 3) :]
+    return text.replace("|", "\\|")
+
+
+def _evidence_by_key(report: dict) -> dict:
+    evidence = report.get("evidence")
+    return evidence if isinstance(evidence, dict) else {}
+
+
+def _test_outcomes(run_tests: dict) -> tuple[int, list[dict]]:
+    results = run_tests.get("results") or []
+    total = 0
+    outcomes: list[dict] = []
+    for result in results:
+        if not isinstance(result, dict):
+            continue
+        combined = f"{result.get('stdout') or ''}\n{result.get('stderr') or ''}"
+        match = RAN_RE.search(combined)
+        ran = int(match.group(1)) if match else None
+        if ran is not None:
+            total += ran
+        exit_code = result.get("exit_code")
+        if result.get("timed_out"):
+            status = "timed out"
+        elif exit_code == 0:
+            status = "OK"
+        elif exit_code is None:
+            status = "no exit code"
+        else:
+            status = f"FAILED (exit {exit_code})"
+        outcomes.append(
+            {
+                "path": result.get("path"),
+                "argv": result.get("argv") or [],
+                "exit_code": exit_code,
+                "ran": ran,
+                "status": status,
+                "stderr_tail": _tail_short(result.get("stderr") or "", 300),
+            }
+        )
+    return total, outcomes
+
+
+def _argv_allowlisted(argv: Any) -> bool:
+    if not isinstance(argv, list):
+        return False
+    parts = [str(part) for part in argv]
+    if parts and parts[0] == "/usr/bin/sandbox-exec":
+        if len(parts) < 7 or parts[1] != "-f":
+            return False
+        if not parts[2].endswith(".sb"):
+            return False
+        parts = parts[3:]
+    if len(parts) < 4:
+        return False
+    if parts[1:4] != ["-m", "unittest", "discover"]:
+        return False
+    joined = " ".join(parts)
+    if any(token in joined for token in FORBIDDEN_COMMAND_TOKENS):
+        return False
+    return True
+
+
+def _allowlisted_commands(run_tests: dict) -> bool:
+    commands = run_tests.get("commands") or []
+    results = run_tests.get("results") or []
+    checked = list(commands) + list(results)
+    if not checked:
+        return False
+    for command in checked:
+        if not isinstance(command, dict):
+            return False
+        if not _argv_allowlisted(command.get("argv")):
+            return False
+    return True
+
+
+def _phase_evidence_text(number: int, evidence: dict) -> str:
+    ev = evidence if isinstance(evidence, dict) else {}
+    if number == 1:
+        text = (
+            f"url={_short(ev.get('url'))}; "
+            f"query={_short(ev.get('query') or '(none)')}"
+        )
+    elif number == 2:
+        text = (
+            f"full_name={_short(ev.get('full_name'))}; "
+            f"verified={ev.get('verified')}; "
+            f"archived={ev.get('archived')}"
+        )
+    elif number == 3:
+        text = (
+            f"commit={_short(ev.get('commit'))}; "
+            f"tarball_sha256={_short(ev.get('tarball_sha256'))}; "
+            f"bytes={ev.get('tarball_bytes')}; "
+            f"files={ev.get('files_extracted')}; "
+            f"executed={ev.get('executed')}"
+        )
+    elif number == 4:
+        flags = ev.get("flags") if isinstance(ev.get("flags"), dict) else {}
+        text = (
+            f"files={ev.get('file_count')}; bytes={ev.get('total_bytes')}; "
+            f"no_execution={ev.get('no_execution')}; "
+            f"install_scripts={len(flags.get('install_scripts') or [])}; "
+            f"hooks={len(flags.get('hooks') or [])}; "
+            f"binaries={len(flags.get('binaries') or [])}; "
+            f"symlinks={len(flags.get('symlinks') or [])}"
+        )
+    elif number == 5:
+        gate = ev.get("gate") if isinstance(ev.get("gate"), dict) else {}
+        scanners = ev.get("scanners") or []
+        scanner_text = ", ".join(
+            f"{item.get('name')}:available={item.get('available')},"
+            f"findings={item.get('findings')}"
+            for item in scanners
+            if isinstance(item, dict)
+        )
+        reasons = gate.get("reasons") or []
+        text = (
+            f"analysis_completed={ev.get('analysis_completed')}; "
+            f"gate allow={gate.get('allow')}; "
+            f"reasons={_short(reasons if reasons else '(none)')}; "
+            f"scanners=[{_short(scanner_text, 220)}]"
+        )
+    elif number == 6:
+        text = (
+            f"assessed={ev.get('assessed')}; "
+            f"manifests={_short(ev.get('manifests') or [])}; "
+            f"declared={len(ev.get('declared') or [])}; "
+            f"risks={len(ev.get('risks') or [])}; "
+            f"blocking={len(ev.get('blocking') or [])}"
+        )
+    elif number == 7:
+        text = (
+            f"unprivileged={ev.get('unprivileged')}; uid={ev.get('uid')}; "
+            f"network={ev.get('network')}; writes={ev.get('writes')}; "
+            f"sandbox_exec={_short(ev.get('sandbox_exec'))}; "
+            f"available={ev.get('sandbox_exec_available')}"
+        )
+    elif number == 8:
+        total, outcomes = _test_outcomes(ev)
+        text = (
+            f"commands={len(ev.get('commands') or [])}; "
+            f"tests_ran={total}; "
+            f"outcome={outcomes[0]['status'] if outcomes else 'no commands'}; "
+            f"no_secrets={ev.get('no_secrets')}; "
+            f"passed_tests={ev.get('passed_tests')}"
+        )
+    elif number == 9:
+        checks_failed = ev.get("checks_failed") or []
+        text = (
+            f"verdict={_short(ev.get('verdict'))}; "
+            f"ok={ev.get('ok')}; "
+            f"checks_failed={_short(checks_failed if checks_failed else '(none)')}"
+        )
+    else:
+        text = _short(ev)
+    if ev.get("error"):
+        text = f"{text}; error={_short(ev.get('error'))}"
+    return text
+
+
+def _scanner_rows(report: dict, scanner_versions: dict[str, str]) -> list[tuple]:
+    scan_evidence = _evidence_by_key(report).get("scan") or {}
+    scanners = scan_evidence.get("scanners") if isinstance(scan_evidence, dict) else None
+    by_name: dict[str, dict] = {}
+    for item in scanners or []:
+        if isinstance(item, dict) and item.get("name"):
+            by_name[str(item["name"])] = item
+    rows = []
+    for name in SCANNER_NAMES:
+        item = by_name.get(name)
+        version = scanner_versions.get(name, "unknown")
+        if item is None:
+            rows.append((name, version, "not observed", "not observed", "not observed", "not observed"))
+            continue
+        rows.append(
+            (
+                name,
+                version,
+                item.get("available"),
+                item.get("ok"),
+                item.get("findings"),
+                _short(item.get("summary") or "", 160),
+            )
+        )
+    return rows
+
+
+def _limitations(report: dict) -> list[str]:
+    scan_evidence = _evidence_by_key(report).get("scan") or {}
+    scanners = scan_evidence.get("scanners") if isinstance(scan_evidence, dict) else None
+    lines: list[str] = []
+    found = False
+    for item in scanners or []:
+        if not isinstance(item, dict):
+            continue
+        found = True
+        name = item.get("name")
+        if item.get("available") is False:
+            lines.append(
+                f"- Scanner {name} skipped (graceful unavailable): "
+                f"{_short(item.get('summary') or '', 160)}"
+            )
+        elif item.get("ok") is False:
+            lines.append(
+                f"- Scanner {name} failed: {_short(item.get('summary') or '', 160)}"
+            )
+        elif item.get("findings"):
+            lines.append(
+                f"- Scanner {name} reported {item.get('findings')} finding(s); "
+                "see the security-gate decision above."
+            )
+    if not found:
+        lines.append("- Scanner results not observed (phase 5 did not run).")
+    lines.append(
+        "- Trivy runs offline with `--skip-db-update --offline-scan`; when the local "
+        "vulnerability database is absent the scan is reported as skipped, never as clean."
+    )
+    lines.append(
+        "- No model-based detection ran: the probabilistic layer (content sanitizer, "
+        "security-gate detectors, LlamaFirewall) is stubbed; the gate decision is "
+        "deterministic policy rules only."
+    )
+    lines.append(
+        "- macOS Seatbelt (`/usr/bin/sandbox-exec`) is deprecated by Apple and remains "
+        "the isolation mechanism on this host because Firecracker/gVisor are unavailable; "
+        "it reduces risk but does not provide absolute isolation."
+    )
+    lines.append(
+        "- Phase 1 (search) is deterministic repository-URL identification that records "
+        "the query; the GitHub Search API is not called by the adapter."
+    )
+    run_tests = _evidence_by_key(report).get("run_tests") or {}
+    if isinstance(run_tests, dict) and run_tests:
+        lines.append(
+            "- No `install.sh`, `setup.py`, `npm install`, build script or Git hook was "
+            "executed; only allowlisted `python -m unittest discover` commands ran inside "
+            "the disposable sandbox."
+        )
+    else:
+        lines.append(
+            "- Phase 8 (run tests) did not run: no allowlisted unittest command, "
+            "`install.sh`, `setup.py`, `npm install`, build script or Git hook was executed "
+            "in this flow."
+        )
+    return lines
+
+
+def _flag(value: Any) -> str:
+    return "not observed" if value is None else f"`{value}`"
+
+
+def render_evidence(
+    report: dict,
+    *,
+    command: str,
+    scanner_versions: dict[str, str] | None = None,
+    observations: dict[str, Any] | None = None,
+    generated_at: str | None = None,
+) -> str:
+    candidate = report.get("candidate") or {}
+    owner = candidate.get("owner")
+    repo = candidate.get("repo")
+    commit = candidate.get("commit")
+    query = candidate.get("query") or "(none)"
+    phases = report.get("phases") or []
+    total_phases = len(PHASES)
+    executed = len(phases)
+    outcome = "PASSED" if report.get("passed") else "FAILED"
+    exit_code = 0 if report.get("passed") else 1
+    evidence = _evidence_by_key(report)
+    versions = scanner_versions or {}
+    observed = observations or {}
+    timestamp = generated_at or datetime.now(timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    by_number = {
+        phase.get("number"): phase
+        for phase in phases
+        if isinstance(phase, dict)
+    }
+
+    lines: list[str] = []
+    lines.append(f"# First end-to-end flow — {owner}/{repo}@{commit}")
+    lines.append("")
+    lines.append(f"- Generated (UTC): {timestamp}")
+    lines.append(f"- Candidate: `{owner}/{repo}` at commit `{commit}`")
+    lines.append(f"- Query: `{query}`")
+    lines.append(
+        f"- Pipeline result: {outcome} ({executed}/{total_phases} phases executed)"
+    )
+    lines.append(f"- Exit code: `{exit_code}`")
+    lines.append("")
+    lines.append("## Exact commands")
+    lines.append("")
+    lines.append("```text")
+    lines.append(command)
+    lines.append("```")
+    lines.append("")
+    lines.append("## Phase table (9-phase protocol)")
+    lines.append("")
+    lines.append("| # | Phase | Action | Condition | Result | Evidence |")
+    lines.append("|---|-------|--------|-----------|--------|----------|")
+    for spec in PHASES:
+        phase = by_number.get(spec.number)
+        if phase is None:
+            result_cell = "not run"
+            evidence_cell = (
+                f"not executed (pipeline stopped at phase {executed})"
+                if executed
+                else "not executed"
+            )
+        else:
+            result_cell = "pass" if phase.get("passed") else "fail"
+            evidence_cell = _phase_evidence_text(
+                spec.number, phase.get("evidence") or {}
+            )
+        lines.append(
+            f"| {spec.number} | {spec.name} | {spec.action} | "
+            f"{spec.condition_to_advance} | {result_cell} | {evidence_cell} |"
+        )
+    lines.append("")
+
+    scan_evidence = evidence.get("scan") or {}
+    gate = (
+        scan_evidence.get("gate")
+        if isinstance(scan_evidence, dict)
+        else None
+    )
+    lines.append("## Security gate")
+    lines.append("")
+    if isinstance(gate, dict):
+        lines.append(f"- Decision allow: `{gate.get('allow')}`")
+        reasons = gate.get("reasons") or []
+        lines.append(
+            "- Reasons: "
+            + ("; ".join(_short(reason, 200) for reason in reasons) if reasons else "(none)")
+        )
+    else:
+        lines.append("- Decision: not observed (phase 5 did not run)")
+    lines.append("")
+
+    lines.append("## Scanner versions and availability")
+    lines.append("")
+    lines.append(
+        "| Scanner | Version | Available | OK | Findings | Summary |"
+    )
+    lines.append("|---------|---------|-----------|----|----------|---------|")
+    for name, version, available, ok, findings, summary in _scanner_rows(
+        report, versions
+    ):
+        lines.append(
+            f"| {name} | {_short(version, 80)} | {available} | {ok} | "
+            f"{findings} | {summary} |"
+        )
+    lines.append("")
+
+    lines.append("## Sandbox evidence")
+    lines.append("")
+    sandbox = evidence.get("build_sandbox") or {}
+    if isinstance(sandbox, dict) and sandbox:
+        limits = sandbox.get("limits") if isinstance(sandbox.get("limits"), dict) else {}
+        lines.append(f"- unprivileged: `{sandbox.get('unprivileged')}`")
+        lines.append(f"- uid: `{sandbox.get('uid')}`")
+        lines.append(f"- network: `{sandbox.get('network')}`")
+        lines.append(f"- writes: `{sandbox.get('writes')}`")
+        lines.append(f"- read-only copy: `{sandbox.get('read_only_copy')}`")
+        lines.append(
+            f"- sandbox-exec: `{sandbox.get('sandbox_exec')}` "
+            f"(available: `{sandbox.get('sandbox_exec_available')}`)"
+        )
+        lines.append(f"- scratch: `{sandbox.get('scratch')}`")
+        lines.append(f"- profile: `{sandbox.get('profile_path')}`")
+        lines.append(
+            "- limits: "
+            f"cpu={limits.get('cpu_seconds')}s, "
+            f"address_space={limits.get('address_space_bytes')} bytes, "
+            f"file_size={limits.get('file_size_bytes')} bytes, "
+            f"wall={limits.get('wall_seconds')}s"
+        )
+    else:
+        lines.append("- Not observed (phase 7 did not run).")
+    lines.append(
+        f"- sandbox scratch removed after run: {_flag(observed.get('sandbox_scratch_removed'))}"
+    )
+    lines.append(f"- workdir removed after run: {_flag(observed.get('workdir_removed'))}")
+    lines.append("")
+
+    run_tests = evidence.get("run_tests") or {}
+    lines.append("## Test totals")
+    lines.append("")
+    if isinstance(run_tests, dict) and run_tests:
+        total_ran, outcomes = _test_outcomes(run_tests)
+        lines.append(
+            f"- Allowlisted test commands: `{len(run_tests.get('commands') or [])}`"
+        )
+        lines.append(f"- Tests reported by unittest: `{total_ran}`")
+        if outcomes:
+            for item in outcomes:
+                lines.append(
+                    f"- `{item['path']}`: exit_code=`{item['exit_code']}`, "
+                    f"Ran {item['ran'] if item['ran'] is not None else '?'} tests, "
+                    f"{item['status']}"
+                )
+                if item["argv"]:
+                    lines.append(
+                        "- argv: `"
+                        + " ".join(str(part) for part in item["argv"])
+                        + "`"
+                    )
+                if item["stderr_tail"]:
+                    lines.append(f"- stderr tail: `{item['stderr_tail']}`")
+        else:
+            lines.append("- No allowlisted test command matched `test_*.py`.")
+        lines.append(f"- no_secrets: `{run_tests.get('no_secrets')}`")
+        lines.append(f"- passed_tests: `{run_tests.get('passed_tests')}`")
+        lines.append(
+            "- sandbox environment keys: "
+            + ", ".join(
+                f"`{key}`" for key in (run_tests.get("env_keys") or [])
+            )
+        )
+    else:
+        lines.append("- Not observed (phase 8 did not run).")
+    lines.append("")
+
+    lines.append("## Security invariants observed")
+    lines.append("")
+    download = evidence.get("download") or {}
+    inspect_evidence = evidence.get("inspect") or {}
+    no_execution = (
+        isinstance(download, dict)
+        and download.get("executed") is False
+        and isinstance(inspect_evidence, dict)
+        and inspect_evidence.get("no_execution") is True
+        and inspect_evidence.get("executed") is False
+    )
+    lines.append(
+        "- Retrieved content never became instructions: "
+        f"download executed=`{download.get('executed')}`, "
+        f"inspection no_execution=`{inspect_evidence.get('no_execution')}`, "
+        f"inspect executed=`{inspect_evidence.get('executed')}` "
+        f"(phase 3/4 observed no code execution: `{no_execution}`)."
+    )
+    run_tests_present = isinstance(run_tests, dict) and bool(run_tests)
+    sandbox_present = isinstance(sandbox, dict) and bool(sandbox)
+    if run_tests_present:
+        allowlisted = _allowlisted_commands(run_tests)
+        lines.append(
+            "- Only trusted allowlisted unittest commands inside sandbox-exec: "
+            f"`{allowlisted}`."
+        )
+        lines.append(
+            "- No install/build script or Git hook executed: "
+            f"`{allowlisted}` "
+            "(command argv is strictly `python -m unittest discover`)."
+        )
+    else:
+        lines.append(
+            "- Only trusted allowlisted unittest commands inside sandbox-exec: "
+            "not observed (phase 8 did not run)."
+        )
+        lines.append(
+            "- No install/build script or Git hook executed: "
+            "not observed (phase 8 did not run)."
+        )
+    if sandbox_present:
+        lines.append(
+            "- Network denied and scrubbed env: "
+            f"network=`{sandbox.get('network')}`, "
+            f"no_secrets=`{run_tests.get('no_secrets') if run_tests_present else None}`."
+        )
+        lines.append(
+            "- Sandbox destroyed after run: "
+            f"`{observed.get('sandbox_scratch_removed')}`."
+        )
+    else:
+        lines.append(
+            "- Network denied and scrubbed env: not observed (phase 7 did not run)."
+        )
+        lines.append(
+            "- Sandbox destroyed after run: not observed (phase 7 did not run)."
+        )
+    lines.append("")
+
+    lines.append("## Limitations")
+    lines.append("")
+    lines.extend(_limitations(report))
+    lines.append("")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="harness.flows.evaluate_repo",
+        description=(
+            "Run one end-to-end repository evaluation through the nine-phase "
+            "deterministic pipeline and record JSON and Markdown evidence."
+        ),
+    )
+    parser.add_argument("--owner", required=True, help="GitHub owner")
+    parser.add_argument("--repo", required=True, help="GitHub repository name")
+    parser.add_argument(
+        "--commit", required=True, help="40-hex commit SHA to pin (mandatory)"
+    )
+    parser.add_argument("--query", default="", help="Original search query")
+    parser.add_argument(
+        "--report", default=None, help="Optional path to write the JSON report"
+    )
+    parser.add_argument(
+        "--evidence", default=None, help="Optional path to write the Markdown evidence"
+    )
+    return parser
+
+
+def _command_line(argv: list[str] | None) -> str:
+    parts = ["python3", "-m", "harness.flows.evaluate_repo"]
+    parts.extend(sys.argv[1:] if argv is None else argv)
+    return " ".join(shlex.quote(part) for part in parts)
+
+
+def _observations(report: dict) -> dict[str, Any]:
+    evidence = _evidence_by_key(report)
+    sandbox = evidence.get("build_sandbox") or {}
+    scratch = sandbox.get("scratch") if isinstance(sandbox, dict) else None
+    workdir = evidence.get("workdir")
+    return {
+        "sandbox_scratch_removed": (
+            not Path(str(scratch)).exists() if scratch else None
+        ),
+        "workdir_removed": not Path(str(workdir)).exists() if workdir else None,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        commit = normalize_commit(args.commit)
+    except ValueError as exc:
+        parser.error(f"--commit must be a 40-hex commit SHA: {exc}")
+
+    candidate = Candidate(
+        owner=args.owner, repo=args.repo, commit=commit, query=args.query
+    )
+    result = run_evaluation(candidate)
+    report = result.to_dict()
+    text = json.dumps(report, indent=2, sort_keys=True)
+    if args.report:
+        path = Path(args.report)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text + "\n", encoding="utf-8")
+    if args.evidence:
+        versions = probe_scanner_versions()
+        markdown = render_evidence(
+            report,
+            command=_command_line(argv),
+            scanner_versions=versions,
+            observations=_observations(report),
+        )
+        path = Path(args.evidence)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(markdown, encoding="utf-8")
+    print(text)
+    return 0 if result.passed else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

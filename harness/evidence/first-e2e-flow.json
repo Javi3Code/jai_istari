@@ -1,0 +1,825 @@
+{
+  "candidate": {
+    "commit": "ffa14432bb7a130d1ac9caac4f75ecd7f314e933",
+    "full_name": "mdshamsad1996/python-unittest-mocking-classroom",
+    "owner": "mdshamsad1996",
+    "query": "python-unittest-mocking-classroom Calculator",
+    "repo": "python-unittest-mocking-classroom"
+  },
+  "evidence": {
+    "build_sandbox": {
+      "limits": {
+        "address_space_bytes": 4294967296,
+        "cpu_seconds": 30,
+        "file_size_bytes": 67108864,
+        "wall_seconds": 30
+      },
+      "network": "denied",
+      "profile_path": "/private/var/folders/4g/9022lncs76v3v36wn__n5pyh0000gn/T/gp3YaqKB/gaOiOTtx/gandalf-sandbox-ebv3yker/sandbox.sb",
+      "read_only_copy": true,
+      "root": "/private/var/folders/4g/9022lncs76v3v36wn__n5pyh0000gn/T/gp3YaqKB/gaOiOTtx/gandalf-sandbox-ebv3yker/repo",
+      "sandbox": {
+        "limits": {
+          "address_space_bytes": 4294967296,
+          "cpu_seconds": 30,
+          "file_size_bytes": 67108864,
+          "wall_seconds": 30
+        },
+        "profile_path": "/private/var/folders/4g/9022lncs76v3v36wn__n5pyh0000gn/T/gp3YaqKB/gaOiOTtx/gandalf-sandbox-ebv3yker/sandbox.sb",
+        "root": "/private/var/folders/4g/9022lncs76v3v36wn__n5pyh0000gn/T/gp3YaqKB/gaOiOTtx/gandalf-sandbox-ebv3yker/repo",
+        "sandbox_exec": "/usr/bin/sandbox-exec",
+        "scratch": "/private/var/folders/4g/9022lncs76v3v36wn__n5pyh0000gn/T/gp3YaqKB/gaOiOTtx/gandalf-sandbox-ebv3yker",
+        "work": "/private/var/folders/4g/9022lncs76v3v36wn__n5pyh0000gn/T/gp3YaqKB/gaOiOTtx/gandalf-sandbox-ebv3yker/work"
+      },
+      "sandbox_exec": "/usr/bin/sandbox-exec",
+      "sandbox_exec_available": true,
+      "scratch": "/private/var/folders/4g/9022lncs76v3v36wn__n5pyh0000gn/T/gp3YaqKB/gaOiOTtx/gandalf-sandbox-ebv3yker",
+      "uid": 501,
+      "unprivileged": true,
+      "work": "/private/var/folders/4g/9022lncs76v3v36wn__n5pyh0000gn/T/gp3YaqKB/gaOiOTtx/gandalf-sandbox-ebv3yker/work",
+      "writes": "scratch-only"
+    },
+    "dependency_review": {
+      "assessed": true,
+      "blocking": [],
+      "declared": [],
+      "manifests": [],
+      "risks": []
+    },
+    "download": {
+      "commit": "ffa14432bb7a130d1ac9caac4f75ecd7f314e933",
+      "executed": false,
+      "files_extracted": 7,
+      "root": "/var/folders/4g/9022lncs76v3v36wn__n5pyh0000gn/T/gp3YaqKB/gaOiOTtx/gandalf-flow-5qzvp0nw/extract/mdshamsad1996-python-unittest-mocking-classroom-ffa1443",
+      "tarball_bytes": 4506,
+      "tarball_path": "/var/folders/4g/9022lncs76v3v36wn__n5pyh0000gn/T/gp3YaqKB/gaOiOTtx/gandalf-flow-5qzvp0nw/python-unittest-mocking-classroom-ffa14432bb7a130d1ac9caac4f75ecd7f314e933.tar.gz",
+      "tarball_sha256": "b4920583e44fabf5fe7090196d23b4a96c340780bf054e7755e486cebf2128a3",
+      "tarball_url": "https://api.github.com/repos/mdshamsad1996/python-unittest-mocking-classroom/tarball/ffa14432bb7a130d1ac9caac4f75ecd7f314e933"
+    },
+    "inspect": {
+      "binaries": [],
+      "executed": false,
+      "file_count": 7,
+      "flags": {
+        "binaries": [],
+        "config_manifests": [],
+        "executables": [],
+        "hooks": [],
+        "install_scripts": [],
+        "path_traversal": [],
+        "python_build": [],
+        "symlinks": []
+      },
+      "hooks": [],
+      "install_scripts": [],
+      "integrity_mismatches": [],
+      "inventory": [
+        {
+          "executable": false,
+          "flags": [],
+          "path": ".gitignore",
+          "sha256": "0b922f5178a94d122692d0f9a35eeead749fe4dbf08740bef941ff45d62f4f11",
+          "size": 4764,
+          "symlink": false
+        },
+        {
+          "executable": false,
+          "flags": [],
+          "path": "README.md",
+          "sha256": "d7cb73726bffff71289baa07e8228086602814a45c443a5188ab795e0d3000f9",
+          "size": 3059,
+          "symlink": false
+        },
+        {
+          "executable": false,
+          "flags": [],
+          "path": "src/__init__.py",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0,
+          "symlink": false
+        },
+        {
+          "executable": false,
+          "flags": [],
+          "path": "src/calculator.py",
+          "sha256": "e842f95a8a86159f749d2f0e22dd1ef9eeea18cbf4c28b7794b74ed2563b6951",
+          "size": 117,
+          "symlink": false
+        },
+        {
+          "executable": false,
+          "flags": [],
+          "path": "src/db_helper.py",
+          "sha256": "2cf6a8f6bd8235217f2f0daeaef176fcd7924c0daa04fb3b98d7a8597cb352ae",
+          "size": 531,
+          "symlink": false
+        },
+        {
+          "executable": false,
+          "flags": [],
+          "path": "tests/__init__.py",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0,
+          "symlink": false
+        },
+        {
+          "executable": false,
+          "flags": [],
+          "path": "tests/test_calculator.py",
+          "sha256": "a11e506179902e124c459045ca37676d72d438d48a0da708ea78b05050134089",
+          "size": 1351,
+          "symlink": false
+        }
+      ],
+      "no_execution": true,
+      "path_traversal": [],
+      "root": "/var/folders/4g/9022lncs76v3v36wn__n5pyh0000gn/T/gp3YaqKB/gaOiOTtx/gandalf-flow-5qzvp0nw/extract/mdshamsad1996-python-unittest-mocking-classroom-ffa1443",
+      "sha256_manifest": {
+        ".gitignore": "0b922f5178a94d122692d0f9a35eeead749fe4dbf08740bef941ff45d62f4f11",
+        "README.md": "d7cb73726bffff71289baa07e8228086602814a45c443a5188ab795e0d3000f9",
+        "src/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "src/calculator.py": "e842f95a8a86159f749d2f0e22dd1ef9eeea18cbf4c28b7794b74ed2563b6951",
+        "src/db_helper.py": "2cf6a8f6bd8235217f2f0daeaef176fcd7924c0daa04fb3b98d7a8597cb352ae",
+        "tests/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "tests/test_calculator.py": "a11e506179902e124c459045ca37676d72d438d48a0da708ea78b05050134089"
+      },
+      "symlinks": [],
+      "total_bytes": 9822
+    },
+    "phase_conditions": [
+      {
+        "condition": "URL identified",
+        "name": "search",
+        "number": 1,
+        "passed": true
+      },
+      {
+        "condition": "Owner and repo verified",
+        "name": "verify",
+        "number": 2,
+        "passed": true
+      },
+      {
+        "condition": "Commit pinned",
+        "name": "download",
+        "number": 3,
+        "passed": true
+      },
+      {
+        "condition": "No execution",
+        "name": "inspect",
+        "number": 4,
+        "passed": true
+      },
+      {
+        "condition": "Analysis completed",
+        "name": "scan",
+        "number": 5,
+        "passed": true
+      },
+      {
+        "condition": "Risks assessed",
+        "name": "dependency review",
+        "number": 6,
+        "passed": true
+      },
+      {
+        "condition": "Unprivileged",
+        "name": "build sandbox",
+        "number": 7,
+        "passed": true
+      },
+      {
+        "condition": "No access to secrets",
+        "name": "run tests",
+        "number": 8,
+        "passed": true
+      },
+      {
+        "condition": "Evidence verified",
+        "name": "verify results",
+        "number": 9,
+        "passed": true
+      }
+    ],
+    "run_tests": {
+      "commands": [
+        {
+          "argv": [
+            "/opt/homebrew/opt/python@3.15/bin/python3.15",
+            "-m",
+            "unittest",
+            "discover",
+            "-s",
+            "/private/var/folders/4g/9022lncs76v3v36wn__n5pyh0000gn/T/gp3YaqKB/gaOiOTtx/gandalf-sandbox-ebv3yker/repo/tests",
+            "-p",
+            "test_calculator.py"
+          ],
+          "cwd": "/private/var/folders/4g/9022lncs76v3v36wn__n5pyh0000gn/T/gp3YaqKB/gaOiOTtx/gandalf-sandbox-ebv3yker/repo",
+          "directory": "/private/var/folders/4g/9022lncs76v3v36wn__n5pyh0000gn/T/gp3YaqKB/gaOiOTtx/gandalf-sandbox-ebv3yker/repo/tests",
+          "path": "tests/test_calculator.py",
+          "pattern": "test_calculator.py"
+        }
+      ],
+      "env_keys": [
+        "HOME",
+        "LANG",
+        "PATH",
+        "PYTHONDONTWRITEBYTECODE",
+        "TMPDIR"
+      ],
+      "no_secrets": true,
+      "passed_tests": true,
+      "results": [
+        {
+          "argv": [
+            "/usr/bin/sandbox-exec",
+            "-f",
+            "/private/var/folders/4g/9022lncs76v3v36wn__n5pyh0000gn/T/gp3YaqKB/gaOiOTtx/gandalf-sandbox-ebv3yker/sandbox.sb",
+            "/opt/homebrew/opt/python@3.15/bin/python3.15",
+            "-m",
+            "unittest",
+            "discover",
+            "-s",
+            "/private/var/folders/4g/9022lncs76v3v36wn__n5pyh0000gn/T/gp3YaqKB/gaOiOTtx/gandalf-sandbox-ebv3yker/repo/tests",
+            "-p",
+            "test_calculator.py"
+          ],
+          "exit_code": 0,
+          "path": "tests/test_calculator.py",
+          "stderr": "..\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK\n",
+          "stdout": "",
+          "timed_out": false
+        }
+      ],
+      "timeout_seconds": 30,
+      "trusted_runner": [
+        "/opt/homebrew/opt/python@3.15/bin/python3.15",
+        "-m",
+        "unittest",
+        "discover"
+      ]
+    },
+    "scan": {
+      "analysis_completed": true,
+      "gate": {
+        "allow": true,
+        "reasons": []
+      },
+      "root": "/var/folders/4g/9022lncs76v3v36wn__n5pyh0000gn/T/gp3YaqKB/gaOiOTtx/gandalf-flow-5qzvp0nw/extract/mdshamsad1996-python-unittest-mocking-classroom-ffa1443",
+      "scanners": [
+        {
+          "available": true,
+          "findings": [],
+          "name": "semgrep",
+          "ok": true,
+          "summary": "no findings"
+        },
+        {
+          "available": true,
+          "findings": [],
+          "name": "gitleaks",
+          "ok": true,
+          "summary": "no findings"
+        },
+        {
+          "available": true,
+          "findings": [],
+          "name": "trivy",
+          "ok": true,
+          "summary": "no findings"
+        }
+      ]
+    },
+    "search": {
+      "owner": "mdshamsad1996",
+      "query": "python-unittest-mocking-classroom Calculator",
+      "repo": "python-unittest-mocking-classroom",
+      "url": "https://github.com/mdshamsad1996/python-unittest-mocking-classroom"
+    },
+    "verify": {
+      "archived": false,
+      "default_branch": "master",
+      "expected": "mdshamsad1996/python-unittest-mocking-classroom",
+      "full_name": "mdshamsad1996/python-unittest-mocking-classroom",
+      "html_url": "https://github.com/mdshamsad1996/python-unittest-mocking-classroom",
+      "private": false,
+      "size_kb": 6,
+      "url": "https://api.github.com/repos/mdshamsad1996/python-unittest-mocking-classroom",
+      "verified": true
+    },
+    "verify_results": {
+      "checks": [
+        {
+          "detail": "8 of 8 earlier conditions recorded and passed",
+          "name": "phase_conditions",
+          "ok": true
+        },
+        {
+          "detail": "commit ffa14432bb7a130d1ac9caac4f75ecd7f314e933 pinned at candidate commit",
+          "name": "commit_pinned",
+          "ok": true
+        },
+        {
+          "detail": "sha256 matches downloaded tarball",
+          "name": "tarball_integrity",
+          "ok": true
+        },
+        {
+          "detail": "inspection performed without executing repository code",
+          "name": "inspection_no_execution",
+          "ok": true
+        },
+        {
+          "detail": "gate allow=True",
+          "name": "gate_decision",
+          "ok": true
+        },
+        {
+          "detail": "assessed=True, blocking=0",
+          "name": "dependency_review",
+          "ok": true
+        },
+        {
+          "detail": "unprivileged sandbox with network denied",
+          "name": "sandbox_unprivileged",
+          "ok": true
+        },
+        {
+          "detail": "1 allowlisted test commands, all passed=True",
+          "name": "tests",
+          "ok": true
+        }
+      ],
+      "checks_failed": [],
+      "commit": "ffa14432bb7a130d1ac9caac4f75ecd7f314e933",
+      "conditions": [
+        {
+          "condition": "URL identified",
+          "name": "search",
+          "number": 1,
+          "ok": true
+        },
+        {
+          "condition": "Owner and repo verified",
+          "name": "verify",
+          "number": 2,
+          "ok": true
+        },
+        {
+          "condition": "Commit pinned",
+          "name": "download",
+          "number": 3,
+          "ok": true
+        },
+        {
+          "condition": "No execution",
+          "name": "inspect",
+          "number": 4,
+          "ok": true
+        },
+        {
+          "condition": "Analysis completed",
+          "name": "scan",
+          "number": 5,
+          "ok": true
+        },
+        {
+          "condition": "Risks assessed",
+          "name": "dependency review",
+          "number": 6,
+          "ok": true
+        },
+        {
+          "condition": "Unprivileged",
+          "name": "build sandbox",
+          "number": 7,
+          "ok": true
+        },
+        {
+          "condition": "No access to secrets",
+          "name": "run tests",
+          "number": 8,
+          "ok": true
+        },
+        {
+          "condition": "Evidence verified",
+          "name": "verify results",
+          "number": 9,
+          "ok": true
+        }
+      ],
+      "ok": true,
+      "tarball_sha256": "b4920583e44fabf5fe7090196d23b4a96c340780bf054e7755e486cebf2128a3",
+      "verdict": "Evidence verified"
+    },
+    "workdir": "/var/folders/4g/9022lncs76v3v36wn__n5pyh0000gn/T/gp3YaqKB/gaOiOTtx/gandalf-flow-5qzvp0nw"
+  },
+  "passed": true,
+  "phases": [
+    {
+      "condition": "URL identified",
+      "evidence": {
+        "owner": "mdshamsad1996",
+        "query": "python-unittest-mocking-classroom Calculator",
+        "repo": "python-unittest-mocking-classroom",
+        "url": "https://github.com/mdshamsad1996/python-unittest-mocking-classroom"
+      },
+      "name": "search",
+      "number": 1,
+      "passed": true
+    },
+    {
+      "condition": "Owner and repo verified",
+      "evidence": {
+        "archived": false,
+        "default_branch": "master",
+        "expected": "mdshamsad1996/python-unittest-mocking-classroom",
+        "full_name": "mdshamsad1996/python-unittest-mocking-classroom",
+        "html_url": "https://github.com/mdshamsad1996/python-unittest-mocking-classroom",
+        "private": false,
+        "size_kb": 6,
+        "url": "https://api.github.com/repos/mdshamsad1996/python-unittest-mocking-classroom",
+        "verified": true
+      },
+      "name": "verify",
+      "number": 2,
+      "passed": true
+    },
+    {
+      "condition": "Commit pinned",
+      "evidence": {
+        "commit": "ffa14432bb7a130d1ac9caac4f75ecd7f314e933",
+        "executed": false,
+        "files_extracted": 7,
+        "root": "/var/folders/4g/9022lncs76v3v36wn__n5pyh0000gn/T/gp3YaqKB/gaOiOTtx/gandalf-flow-5qzvp0nw/extract/mdshamsad1996-python-unittest-mocking-classroom-ffa1443",
+        "tarball_bytes": 4506,
+        "tarball_path": "/var/folders/4g/9022lncs76v3v36wn__n5pyh0000gn/T/gp3YaqKB/gaOiOTtx/gandalf-flow-5qzvp0nw/python-unittest-mocking-classroom-ffa14432bb7a130d1ac9caac4f75ecd7f314e933.tar.gz",
+        "tarball_sha256": "b4920583e44fabf5fe7090196d23b4a96c340780bf054e7755e486cebf2128a3",
+        "tarball_url": "https://api.github.com/repos/mdshamsad1996/python-unittest-mocking-classroom/tarball/ffa14432bb7a130d1ac9caac4f75ecd7f314e933"
+      },
+      "name": "download",
+      "number": 3,
+      "passed": true
+    },
+    {
+      "condition": "No execution",
+      "evidence": {
+        "binaries": [],
+        "executed": false,
+        "file_count": 7,
+        "flags": {
+          "binaries": [],
+          "config_manifests": [],
+          "executables": [],
+          "hooks": [],
+          "install_scripts": [],
+          "path_traversal": [],
+          "python_build": [],
+          "symlinks": []
+        },
+        "hooks": [],
+        "install_scripts": [],
+        "integrity_mismatches": [],
+        "inventory": [
+          {
+            "executable": false,
+            "flags": [],
+            "path": ".gitignore",
+            "sha256": "0b922f5178a94d122692d0f9a35eeead749fe4dbf08740bef941ff45d62f4f11",
+            "size": 4764,
+            "symlink": false
+          },
+          {
+            "executable": false,
+            "flags": [],
+            "path": "README.md",
+            "sha256": "d7cb73726bffff71289baa07e8228086602814a45c443a5188ab795e0d3000f9",
+            "size": 3059,
+            "symlink": false
+          },
+          {
+            "executable": false,
+            "flags": [],
+            "path": "src/__init__.py",
+            "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "size": 0,
+            "symlink": false
+          },
+          {
+            "executable": false,
+            "flags": [],
+            "path": "src/calculator.py",
+            "sha256": "e842f95a8a86159f749d2f0e22dd1ef9eeea18cbf4c28b7794b74ed2563b6951",
+            "size": 117,
+            "symlink": false
+          },
+          {
+            "executable": false,
+            "flags": [],
+            "path": "src/db_helper.py",
+            "sha256": "2cf6a8f6bd8235217f2f0daeaef176fcd7924c0daa04fb3b98d7a8597cb352ae",
+            "size": 531,
+            "symlink": false
+          },
+          {
+            "executable": false,
+            "flags": [],
+            "path": "tests/__init__.py",
+            "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "size": 0,
+            "symlink": false
+          },
+          {
+            "executable": false,
+            "flags": [],
+            "path": "tests/test_calculator.py",
+            "sha256": "a11e506179902e124c459045ca37676d72d438d48a0da708ea78b05050134089",
+            "size": 1351,
+            "symlink": false
+          }
+        ],
+        "no_execution": true,
+        "path_traversal": [],
+        "root": "/var/folders/4g/9022lncs76v3v36wn__n5pyh0000gn/T/gp3YaqKB/gaOiOTtx/gandalf-flow-5qzvp0nw/extract/mdshamsad1996-python-unittest-mocking-classroom-ffa1443",
+        "sha256_manifest": {
+          ".gitignore": "0b922f5178a94d122692d0f9a35eeead749fe4dbf08740bef941ff45d62f4f11",
+          "README.md": "d7cb73726bffff71289baa07e8228086602814a45c443a5188ab795e0d3000f9",
+          "src/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "src/calculator.py": "e842f95a8a86159f749d2f0e22dd1ef9eeea18cbf4c28b7794b74ed2563b6951",
+          "src/db_helper.py": "2cf6a8f6bd8235217f2f0daeaef176fcd7924c0daa04fb3b98d7a8597cb352ae",
+          "tests/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "tests/test_calculator.py": "a11e506179902e124c459045ca37676d72d438d48a0da708ea78b05050134089"
+        },
+        "symlinks": [],
+        "total_bytes": 9822
+      },
+      "name": "inspect",
+      "number": 4,
+      "passed": true
+    },
+    {
+      "condition": "Analysis completed",
+      "evidence": {
+        "analysis_completed": true,
+        "gate": {
+          "allow": true,
+          "reasons": []
+        },
+        "root": "/var/folders/4g/9022lncs76v3v36wn__n5pyh0000gn/T/gp3YaqKB/gaOiOTtx/gandalf-flow-5qzvp0nw/extract/mdshamsad1996-python-unittest-mocking-classroom-ffa1443",
+        "scanners": [
+          {
+            "available": true,
+            "findings": [],
+            "name": "semgrep",
+            "ok": true,
+            "summary": "no findings"
+          },
+          {
+            "available": true,
+            "findings": [],
+            "name": "gitleaks",
+            "ok": true,
+            "summary": "no findings"
+          },
+          {
+            "available": true,
+            "findings": [],
+            "name": "trivy",
+            "ok": true,
+            "summary": "no findings"
+          }
+        ]
+      },
+      "name": "scan",
+      "number": 5,
+      "passed": true
+    },
+    {
+      "condition": "Risks assessed",
+      "evidence": {
+        "assessed": true,
+        "blocking": [],
+        "declared": [],
+        "manifests": [],
+        "risks": []
+      },
+      "name": "dependency review",
+      "number": 6,
+      "passed": true
+    },
+    {
+      "condition": "Unprivileged",
+      "evidence": {
+        "limits": {
+          "address_space_bytes": 4294967296,
+          "cpu_seconds": 30,
+          "file_size_bytes": 67108864,
+          "wall_seconds": 30
+        },
+        "network": "denied",
+        "profile_path": "/private/var/folders/4g/9022lncs76v3v36wn__n5pyh0000gn/T/gp3YaqKB/gaOiOTtx/gandalf-sandbox-ebv3yker/sandbox.sb",
+        "read_only_copy": true,
+        "root": "/private/var/folders/4g/9022lncs76v3v36wn__n5pyh0000gn/T/gp3YaqKB/gaOiOTtx/gandalf-sandbox-ebv3yker/repo",
+        "sandbox": {
+          "limits": {
+            "address_space_bytes": 4294967296,
+            "cpu_seconds": 30,
+            "file_size_bytes": 67108864,
+            "wall_seconds": 30
+          },
+          "profile_path": "/private/var/folders/4g/9022lncs76v3v36wn__n5pyh0000gn/T/gp3YaqKB/gaOiOTtx/gandalf-sandbox-ebv3yker/sandbox.sb",
+          "root": "/private/var/folders/4g/9022lncs76v3v36wn__n5pyh0000gn/T/gp3YaqKB/gaOiOTtx/gandalf-sandbox-ebv3yker/repo",
+          "sandbox_exec": "/usr/bin/sandbox-exec",
+          "scratch": "/private/var/folders/4g/9022lncs76v3v36wn__n5pyh0000gn/T/gp3YaqKB/gaOiOTtx/gandalf-sandbox-ebv3yker",
+          "work": "/private/var/folders/4g/9022lncs76v3v36wn__n5pyh0000gn/T/gp3YaqKB/gaOiOTtx/gandalf-sandbox-ebv3yker/work"
+        },
+        "sandbox_exec": "/usr/bin/sandbox-exec",
+        "sandbox_exec_available": true,
+        "scratch": "/private/var/folders/4g/9022lncs76v3v36wn__n5pyh0000gn/T/gp3YaqKB/gaOiOTtx/gandalf-sandbox-ebv3yker",
+        "uid": 501,
+        "unprivileged": true,
+        "work": "/private/var/folders/4g/9022lncs76v3v36wn__n5pyh0000gn/T/gp3YaqKB/gaOiOTtx/gandalf-sandbox-ebv3yker/work",
+        "writes": "scratch-only"
+      },
+      "name": "build sandbox",
+      "number": 7,
+      "passed": true
+    },
+    {
+      "condition": "No access to secrets",
+      "evidence": {
+        "commands": [
+          {
+            "argv": [
+              "/opt/homebrew/opt/python@3.15/bin/python3.15",
+              "-m",
+              "unittest",
+              "discover",
+              "-s",
+              "/private/var/folders/4g/9022lncs76v3v36wn__n5pyh0000gn/T/gp3YaqKB/gaOiOTtx/gandalf-sandbox-ebv3yker/repo/tests",
+              "-p",
+              "test_calculator.py"
+            ],
+            "cwd": "/private/var/folders/4g/9022lncs76v3v36wn__n5pyh0000gn/T/gp3YaqKB/gaOiOTtx/gandalf-sandbox-ebv3yker/repo",
+            "directory": "/private/var/folders/4g/9022lncs76v3v36wn__n5pyh0000gn/T/gp3YaqKB/gaOiOTtx/gandalf-sandbox-ebv3yker/repo/tests",
+            "path": "tests/test_calculator.py",
+            "pattern": "test_calculator.py"
+          }
+        ],
+        "env_keys": [
+          "HOME",
+          "LANG",
+          "PATH",
+          "PYTHONDONTWRITEBYTECODE",
+          "TMPDIR"
+        ],
+        "no_secrets": true,
+        "passed_tests": true,
+        "results": [
+          {
+            "argv": [
+              "/usr/bin/sandbox-exec",
+              "-f",
+              "/private/var/folders/4g/9022lncs76v3v36wn__n5pyh0000gn/T/gp3YaqKB/gaOiOTtx/gandalf-sandbox-ebv3yker/sandbox.sb",
+              "/opt/homebrew/opt/python@3.15/bin/python3.15",
+              "-m",
+              "unittest",
+              "discover",
+              "-s",
+              "/private/var/folders/4g/9022lncs76v3v36wn__n5pyh0000gn/T/gp3YaqKB/gaOiOTtx/gandalf-sandbox-ebv3yker/repo/tests",
+              "-p",
+              "test_calculator.py"
+            ],
+            "exit_code": 0,
+            "path": "tests/test_calculator.py",
+            "stderr": "..\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK\n",
+            "stdout": "",
+            "timed_out": false
+          }
+        ],
+        "timeout_seconds": 30,
+        "trusted_runner": [
+          "/opt/homebrew/opt/python@3.15/bin/python3.15",
+          "-m",
+          "unittest",
+          "discover"
+        ]
+      },
+      "name": "run tests",
+      "number": 8,
+      "passed": true
+    },
+    {
+      "condition": "Evidence verified",
+      "evidence": {
+        "checks": [
+          {
+            "detail": "8 of 8 earlier conditions recorded and passed",
+            "name": "phase_conditions",
+            "ok": true
+          },
+          {
+            "detail": "commit ffa14432bb7a130d1ac9caac4f75ecd7f314e933 pinned at candidate commit",
+            "name": "commit_pinned",
+            "ok": true
+          },
+          {
+            "detail": "sha256 matches downloaded tarball",
+            "name": "tarball_integrity",
+            "ok": true
+          },
+          {
+            "detail": "inspection performed without executing repository code",
+            "name": "inspection_no_execution",
+            "ok": true
+          },
+          {
+            "detail": "gate allow=True",
+            "name": "gate_decision",
+            "ok": true
+          },
+          {
+            "detail": "assessed=True, blocking=0",
+            "name": "dependency_review",
+            "ok": true
+          },
+          {
+            "detail": "unprivileged sandbox with network denied",
+            "name": "sandbox_unprivileged",
+            "ok": true
+          },
+          {
+            "detail": "1 allowlisted test commands, all passed=True",
+            "name": "tests",
+            "ok": true
+          }
+        ],
+        "checks_failed": [],
+        "commit": "ffa14432bb7a130d1ac9caac4f75ecd7f314e933",
+        "conditions": [
+          {
+            "condition": "URL identified",
+            "name": "search",
+            "number": 1,
+            "ok": true
+          },
+          {
+            "condition": "Owner and repo verified",
+            "name": "verify",
+            "number": 2,
+            "ok": true
+          },
+          {
+            "condition": "Commit pinned",
+            "name": "download",
+            "number": 3,
+            "ok": true
+          },
+          {
+            "condition": "No execution",
+            "name": "inspect",
+            "number": 4,
+            "ok": true
+          },
+          {
+            "condition": "Analysis completed",
+            "name": "scan",
+            "number": 5,
+            "ok": true
+          },
+          {
+            "condition": "Risks assessed",
+            "name": "dependency review",
+            "number": 6,
+            "ok": true
+          },
+          {
+            "condition": "Unprivileged",
+            "name": "build sandbox",
+            "number": 7,
+            "ok": true
+          },
+          {
+            "condition": "No access to secrets",
+            "name": "run tests",
+            "number": 8,
+            "ok": true
+          },
+          {
+            "condition": "Evidence verified",
+            "name": "verify results",
+            "number": 9,
+            "ok": true
+          }
+        ],
+        "ok": true,
+        "tarball_sha256": "b4920583e44fabf5fe7090196d23b4a96c340780bf054e7755e486cebf2128a3",
+        "verdict": "Evidence verified"
+      },
+      "name": "verify results",
+      "number": 9,
+      "passed": true
+    }
+  ]
+}
