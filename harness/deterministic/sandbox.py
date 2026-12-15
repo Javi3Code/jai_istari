@@ -229,9 +229,19 @@ class Sandbox:
             raise SandboxError("command must contain non-empty arguments")
         return [self.sandbox_exec, "-f", str(self.profile_path), *argv]
 
-    def run(self, command, timeout: float | None = 30) -> CommandResult:
+    def run(
+        self,
+        command,
+        timeout: float | None = 30,
+        cwd: Path | str | None = None,
+    ) -> CommandResult:
         argv = self.build_command(command)
         wall = timeout if timeout is not None else self.limits.wall_seconds
+        cwd_path = (self.work if cwd is None else Path(cwd)).resolve()
+        if not _is_within(cwd_path, self.scratch):
+            raise SandboxError(
+                f"cwd must live inside the disposable scratch: {cwd_path}"
+            )
         try:
             completed = subprocess.run(
                 argv,
@@ -239,7 +249,7 @@ class Sandbox:
                 text=True,
                 timeout=wall,
                 env=self.env(),
-                cwd=str(self.work),
+                cwd=str(cwd_path),
                 preexec_fn=functools.partial(apply_limits, self.limits),
                 shell=False,
                 check=False,

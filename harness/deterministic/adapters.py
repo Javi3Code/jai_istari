@@ -1449,6 +1449,7 @@ def build_test_commands(inventory: list, root: Path | str) -> list[dict]:
                 "path": rel,
                 "pattern": name,
                 "directory": str(parent_dir),
+                "cwd": str(root_path),
                 "argv": argv,
             }
         )
@@ -1511,7 +1512,11 @@ def adapter_run_tests(ctx: PipelineContext) -> PhaseResult:
     results: list[dict] = []
     for command in commands:
         try:
-            outcome = sandbox.run(command["argv"], timeout=TEST_TIMEOUT_SECONDS)
+            outcome = sandbox.run(
+                command["argv"],
+                timeout=TEST_TIMEOUT_SECONDS,
+                cwd=command.get("cwd"),
+            )
         except Exception as exc:
             results.append(
                 {

@@ -211,6 +211,33 @@ class TestSandboxCommand(SandboxFixture):
         self.assertEqual(result.stdout, "out")
         self.assertEqual(result.stderr, "err")
 
+    def test_run_uses_explicit_cwd_inside_scratch(self):
+        sandbox = self.make_sandbox()
+        completed = subprocess.CompletedProcess(
+            args=["x"], returncode=0, stdout="", stderr=""
+        )
+        with mock.patch(
+            "harness.deterministic.sandbox.subprocess.run", return_value=completed
+        ) as runner:
+            sandbox.run(
+                [sys.executable, "-m", "unittest", "discover"],
+                timeout=7,
+                cwd=sandbox.root,
+            )
+        kwargs = runner.call_args.kwargs
+        self.assertEqual(kwargs["cwd"], str(sandbox.root.resolve()))
+
+    def test_run_rejects_cwd_outside_scratch(self):
+        sandbox = self.make_sandbox()
+        with mock.patch(
+            "harness.deterministic.sandbox.subprocess.run",
+            side_effect=AssertionError("must not launch"),
+        ):
+            with self.assertRaises(SandboxError):
+                sandbox.run([sys.executable, "-c", "pass"], cwd=self.source)
+            with self.assertRaises(SandboxError):
+                sandbox.run([sys.executable, "-c", "pass"], cwd=Path("/"))
+
     def test_run_reports_timeout(self):
         sandbox = self.make_sandbox()
         with mock.patch(

@@ -781,6 +781,49 @@ class TestTrustedTestCommands(unittest.TestCase):
             self.assertEqual(completed.returncode, 0, msg=completed.stderr)
             self.assertIn("Ran 1 test", completed.stderr)
 
+    def test_commands_declare_sandbox_root_as_cwd(self):
+        inventory = [
+            {"path": "test_beta.py", "symlink": False},
+            {"path": "tests/test_alpha.py", "symlink": False},
+        ]
+        root = Path("/sandbox/repo")
+        commands = adapters.build_test_commands(inventory, root)
+        self.assertEqual(len(commands), 2)
+        for command in commands:
+            self.assertEqual(command["cwd"], str(root))
+
+    def test_command_runs_from_sandbox_root_and_imports_root_module(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = write_tree(
+                Path(tmp) / "repo",
+                {
+                    "main.py": "def best_move():\n    return 1\n",
+                    "tests/test_game.py": (
+                        "import unittest\n"
+                        "from main import best_move\n"
+                        "\n"
+                        "class T(unittest.TestCase):\n"
+                        "    def test_move(self):\n"
+                        "        self.assertEqual(best_move(), 1)\n"
+                    ),
+                },
+            )
+            commands = adapters.build_test_commands(
+                [{"path": "tests/test_game.py", "symlink": False}], root
+            )
+            self.assertEqual(len(commands), 1)
+            self.assertEqual(commands[0]["cwd"], str(root))
+            completed = subprocess.run(
+                commands[0]["argv"],
+                capture_output=True,
+                text=True,
+                cwd=commands[0]["cwd"],
+                timeout=60,
+            )
+            self.assertEqual(completed.returncode, 0, msg=completed.stderr)
+            self.assertIn("Ran 1 test", completed.stderr)
+            self.assertIn("OK", completed.stderr)
+
     def test_command_list_is_capped(self):
         inventory = [
             {"path": f"tests/test_case_{index:03d}.py", "symlink": False}
@@ -802,8 +845,8 @@ class FakeSandbox:
     def env(self):
         return self.custom_env if self.custom_env is not None else minimal_env(self.work)
 
-    def run(self, argv, timeout=30):
-        self.calls.append((list(argv), timeout))
+    def run(self, argv, timeout=30, cwd=None):
+        self.calls.append((list(argv), timeout, cwd))
         if self.timed_out:
             return CommandResult(
                 argv=list(argv), exit_code=None, stdout="", stderr="", timed_out=True
@@ -846,7 +889,8 @@ class TestRunTestsAdapter(unittest.TestCase):
         self.assertEqual(result.name, "run tests")
         self.assertEqual(result.condition, "No access to secrets")
         self.assertEqual(len(sandbox.calls), 1)
-        argv, timeout = sandbox.calls[0]
+        argv, timeout, cwd = sandbox.calls[0]
+        self.assertEqual(cwd, str(self.sandbox_root))
         self.assertEqual(
             argv,
             [
