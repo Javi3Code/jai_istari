@@ -1,0 +1,48 @@
+# Vetted local gitleaks ruleset for the deterministic security gate (phase 5).
+#
+# This ruleset is self-sufficient: gitleaks is invoked with `--config` pointing
+# here, which REPLACES the embedded default config. Rules stay narrow to limit
+# false positives and cover the common secret shapes the gate must block:
+# GitHub-style PATs, AWS access key IDs, PEM private key block headers, and
+# generic hardcoded API-key/password assignments.
+#
+# This file is a detection ruleset, never a credential store: it contains no
+# real or private key material of any kind.
+
+title = "gandalf local gitleaks ruleset"
+
+[[rules]]
+id = "gandalf-github-pat"
+description = "GitHub legacy personal access or OAuth token"
+regex = '''\b(?:ghp|gho|ghu|ghs|ghr)_[0-9A-Za-z]{36}\b'''
+keywords = ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"]
+
+[[rules]]
+id = "gandalf-github-fine-grained-pat"
+description = "GitHub fine-grained personal access token"
+regex = '''\bgithub_pat_[0-9A-Za-z_]{22,255}\b'''
+keywords = ["github_pat_"]
+
+[[rules]]
+id = "gandalf-aws-access-key-id"
+description = "AWS access key ID"
+regex = '''\b(?:AKIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ASIA|A3T[A-Z0-9])[0-9A-Z]{16}\b'''
+keywords = ["akia", "agpa", "aida", "aroa", "aipa", "anpa", "anva", "asia"]
+
+[[rules]]
+id = "gandalf-private-key-block"
+description = "PEM private key block header"
+regex = '''-----BEGIN[ A-Z0-9]{0,20}PRIVATE KEY-----'''
+keywords = ["private key"]
+
+[[rules]]
+id = "gandalf-generic-api-key-assignment"
+description = "Hardcoded generic API key or token assignment"
+regex = '''(?i)\b(?:api[_-]?key|apikey|secret[_-]?key|access[_-]?token|auth[_-]?token)\s*[:=]\s*["'][A-Za-z0-9_\-/+]{16,}["']'''
+keywords = ["api_key", "api-key", "apikey", "secret_key", "secret-key", "access_token", "auth_token"]
+
+[[rules]]
+id = "gandalf-generic-password-assignment"
+description = "Hardcoded generic password assignment"
+regex = '''(?i)\b(?:password|passwd|pwd)\s*[:=]\s*["'][^"'\s]{8,}["']'''
+keywords = ["password", "passwd", "pwd"]

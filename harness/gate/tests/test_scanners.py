@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import shutil
 import stat
 import tempfile
 import unittest
 from pathlib import Path
 
+from harness.gate import GateEvidence, evaluate_gate
 from harness.gate.scanners import (
     MAX_FINDINGS_PER_SCANNER,
     ScanResult,
@@ -21,6 +23,25 @@ from harness.gate.scanners import (
 )
 
 SECRET_VALUE = "ghp_" "SUPERSECRETVALUE0123456789abcdefghij"
+
+GITLEAKS_RULES_PATH = (
+    Path(__file__).resolve().parents[1] / "rules" / "gitleaks.toml"
+)
+
+
+def synthetic_secrets() -> dict[str, str]:
+    """Obvious fake secret shapes built at runtime (never committed verbatim)."""
+    return {
+        "github-pat": "ghp_" + "FAKEFAKEFAKE" * 3,
+        "aws-access-key-id": "AKIA" + "FAKEKEY" + "0" * 9,
+        "private-key": "-----BEGIN RSA " + "PRIVATE KEY-----",
+        "generic-api-key": 'api_key = "' + "fake-synthetic-api-key-0123456789" + '"',
+        "generic-password": 'password = "' + "fake-synthetic-pass-0123456789" + '"',
+    }
+
+
+def inspection_evidence(name: str) -> dict:
+    return {"sha256_manifest": {name: "0" * 64}}
 
 
 def write_script(bin_dir: Path, name: str, body: str) -> Path:
@@ -348,6 +369,36 @@ class ScannerProcessTests(unittest.TestCase):
             self.assertEqual(argv[argv.index("--exit-code") + 1], "0")
             self.assertEqual(argv[argv.index("--source") + 1], str(root))
 
+    def test_gitleaks_passes_local_config_argument(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            root = tmp_path / "repo"
+            root.mkdir()
+            bin_dir = tmp_path / "bin"
+            bin_dir.mkdir()
+            argv_log = tmp_path / "gitleaks-argv.txt"
+            write_script(
+                bin_dir,
+                "gitleaks",
+                f"printf '%s\\n' \"$@\" > '{argv_log}'\n"
+                "out=''\n"
+                'while [ $# -gt 0 ]; do\n'
+                '  if [ "$1" = "--report-path" ]; then shift; out="$1"; fi\n'
+                "  shift\n"
+                "done\n"
+                "printf '%s' '[]' > \"$out\"\n"
+                "exit 0\n",
+            )
+            env = {"PATH": str(bin_dir), "HOME": str(tmp_path / "home")}
+            result = run_gitleaks(root, timeout=30, env=env)
+            self.assertTrue(result.available)
+            self.assertTrue(result.ok)
+            self.assertEqual(result.findings, [])
+            argv = argv_log.read_text(encoding="utf-8").splitlines()
+            self.assertIn("--config", argv)
+            self.assertEqual(argv[argv.index("--config") + 1], str(GITLEAKS_RULES_PATH))
+            self.assertTrue(GITLEAKS_RULES_PATH.is_file())
+
     def test_gitleaks_nonzero_exit_is_not_ok(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -436,6 +487,64 @@ class ScannerProcessTests(unittest.TestCase):
             self.assertTrue(result.available)
             self.assertFalse(result.ok)
             self.assertIn("1", result.summary)
+
+
+@unittest.skipUnless(shutil.which("gitleaks"), "gitleaks binary not installed")
+class GitleaksRealBinaryTests(unittest.TestCase):
+    """Empirical end-to-end checks with the real gitleaks binary (system temp only)."""
+
+    def test_real_gitleaks_flags_synthetic_secrets_and_gate_blocks(self):
+        secrets = synthetic_secrets()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            (root / "fixture-secrets.txt").write_text(
+                "\n".join(secrets.values()) + "\n", encoding="utf-8"
+            )
+            result = run_gitleaks(root, timeout=60)
+            self.assertTrue(result.available, result.summary)
+            self.assertTrue(result.ok, result.summary)
+            self.assertGreaterEqual(len(result.findings), len(secrets))
+            for finding in result.findings:
+                self.assertEqual(finding["category"], "secret")
+                self.assertTrue(finding["where"].startswith("fixture-secrets.txt:"))
+            serialized = json.dumps(result.findings)
+            for value in secrets.values():
+                self.assertNotIn(value, serialized)
+            messages = " ".join(finding["message"] for finding in result.findings)
+            for rule_id in (
+                "gandalf-github-pat",
+                "gandalf-aws-access-key-id",
+                "gandalf-private-key-block",
+                "gandalf-generic-api-key-assignment",
+                "gandalf-generic-password-assignment",
+            ):
+                self.assertIn(rule_id, messages)
+            evidence = GateEvidence(
+                inspection=inspection_evidence("fixture-secrets.txt"),
+                scans=(result,),
+                dependencies={},
+            )
+            decision = evaluate_gate(evidence)
+            self.assertFalse(decision.allow)
+            self.assertTrue(any("secret" in reason for reason in decision.reasons))
+
+    def test_real_gitleaks_clean_tree_has_no_findings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            (root / "hello.py").write_text("print('hello')\n", encoding="utf-8")
+            result = run_gitleaks(root, timeout=60)
+            self.assertTrue(result.available, result.summary)
+            self.assertTrue(result.ok, result.summary)
+            self.assertEqual(result.findings, [])
+            evidence = GateEvidence(
+                inspection=inspection_evidence("hello.py"),
+                scans=(result,),
+                dependencies={},
+            )
+            decision = evaluate_gate(evidence)
+            self.assertTrue(decision.allow, decision.reasons)
 
 
 if __name__ == "__main__":

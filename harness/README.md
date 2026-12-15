@@ -17,6 +17,9 @@ The probabilistic layer is an interface boundary, never an authority.
   Retrieved content stays `untrusted=True, instructions_allowed=False`.
 - `gate/` — the deterministic policy gate that implements `SecurityGate` (SHA-256 integrity,
   scanner wrappers, `evaluate_gate`).
+  - `rules/semgrep-local.yaml` — local Semgrep ruleset (offline).
+  - `rules/gitleaks.toml` — vetted local Gitleaks ruleset, passed with `--config` (offline;
+    replaces the embedded default config).
 - `flows/` — thin agentic drivers that call the pipeline and capture evidence.
 - `evidence/` — recorded evidence of executed flows.
 
@@ -38,6 +41,23 @@ unknown repository: package managers execute code at install time.
 - External code runs only inside a disposable, unprivileged sandbox: no host access, network
   disabled by default, CPU/RAM/time limits, environment destroyed after execution.
 - No secrets inside the sandbox and no credentials shared with retrieved content.
+
+## Offline scanner posture
+
+Phase-5 scanners run as list-argument subprocesses (`shell=False`), with a timeout and a
+scrubbed minimal environment (no tokens or proxies), never with network access:
+
+- Semgrep: local ruleset `harness/gate/rules/semgrep-local.yaml` (never `p/ci` or
+  `--config auto`).
+- Gitleaks: local ruleset `harness/gate/rules/gitleaks.toml` via `--config`; directory scan
+  without git (`detect --no-git --no-banner --report-format json --report-path <tmp>
+  --exit-code 0`).
+- Trivy: `fs --scanners vuln,secret,misconfig --skip-db-update --offline-scan --format json
+  --quiet` against the local DB cache.
+
+A missing binary (or a missing offline Trivy database) is a graceful skip surfaced in the
+summary; it never crashes and never hides findings. Scanner output is untrusted data parsed
+into bounded findings, and secret values are discarded.
 
 ## Runtime, runner and CLI
 

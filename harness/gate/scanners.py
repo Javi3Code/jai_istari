@@ -8,8 +8,9 @@ bounded finding dictionaries and never interpreted as instructions.
 
 All three scanners are offline in this configuration: Semgrep uses the local ruleset
 in ``harness/gate/rules/semgrep-local.yaml`` (never ``p/ci`` or ``--config auto``),
-Gitleaks scans the directory without git, and Trivy runs with ``--skip-db-update``
-and ``--offline-scan``.
+Gitleaks uses the vetted local ruleset in ``harness/gate/rules/gitleaks.toml`` and
+scans the directory without git, and Trivy runs with ``--skip-db-update`` and
+``--offline-scan``.
 """
 
 from __future__ import annotations
@@ -29,6 +30,7 @@ MAX_MESSAGE_CHARS = 200
 MAX_PREVIEW_ITEMS = 5
 
 RULES_PATH = Path(__file__).resolve().parent / "rules" / "semgrep-local.yaml"
+GITLEAKS_RULES_PATH = Path(__file__).resolve().parent / "rules" / "gitleaks.toml"
 DEFAULT_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 _TRIVY_MISSING_DB_MARKERS = (
@@ -315,7 +317,7 @@ def run_gitleaks(
     timeout: int = 120,
     env: Mapping[str, str] | None = None,
 ) -> ScanResult:
-    """Run Gitleaks on a plain directory (no git history)."""
+    """Run Gitleaks on a plain directory (no git history) with the local ruleset."""
     base_env = _build_env(env)
     executable = _which("gitleaks", base_env)
     if executable is None:
@@ -334,6 +336,8 @@ def run_gitleaks(
             "--source",
             str(root),
             "--no-banner",
+            "--config",
+            str(GITLEAKS_RULES_PATH),
             "--report-format",
             "json",
             "--report-path",
