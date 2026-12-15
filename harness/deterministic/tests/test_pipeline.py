@@ -1,0 +1,366 @@
+"""Behavior tests for the 9-phase deterministic pipeline and its CLI."""
+
+import contextlib
+import importlib
+import io
+import json
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from harness.deterministic.models import (
+    Candidate,
+    PhaseResult,
+    PipelineContext,
+    PipelineResult,
+)
+from harness.deterministic.phases import PHASES
+from harness.deterministic.pipeline import ADAPTER_NAMES, PhaseAdapters, Pipeline
+
+EXPECTED_PHASES = [
+    (1, "search", "Search for the repository", "URL identified"),
+    (2, "verify", "Query the GitHub API", "Owner and repo verified"),
+    (3, "download", "Download the code", "Commit pinned"),
+    (4, "inspect", "Inspect files", "No execution"),
+    (5, "scan", "Scan the code", "Analysis completed"),
+    (6, "dependency review", "Review dependencies", "Risks assessed"),
+    (7, "build sandbox", "Build the sandbox", "Unprivileged"),
+    (8, "run tests", "Run tests", "No access to secrets"),
+    (9, "verify results", "Verify results", "Evidence verified"),
+]
+
+EXPECTED_ADAPTERS = (
+    "search",
+    "verify",
+    "download",
+    "inspect",
+    "static_scan",
+    "dependency_review",
+    "build_sandbox",
+    "run_tests",
+    "verify_outputs",
+)
+
+
+def make_candidate(commit="a" * 40):
+    return Candidate(owner="octocat", repo="Hello-World", commit=commit, query="small repo")
+
+
+def make_adapters(records, override=None):
+    """Build nine fake adapters that record their call order."""
+    override = override or {}
+    callables = {}
+    for index, (number, name, _action, condition) in enumerate(EXPECTED_PHASES):
+        adapter_name = EXPECTED_ADAPTERS[index]
+
+        def build(adapter_name=adapter_name, number=number, name=name, condition=condition):
+            def adapter(ctx):
+                records.append(adapter_name)
+                if adapter_name in override:
+                    return override[adapter_name](ctx)
+                return PhaseResult(
+                    number=number,
+                    name=name,
+                    passed=True,
+                    condition=condition,
+                    evidence={f"marker_{number}": number},
+                )
+
+            return adapter
+
+        callables[adapter_name] = build()
+    return PhaseAdapters(**callables)
+
+
+class TestPhasesSpec(unittest.TestCase):
+    def test_phases_match_master_skill_table(self):
+        found = [
+            (p.number, p.name, p.action, p.condition_to_advance) for p in PHASES
+        ]
+        self.assertEqual(found, EXPECTED_PHASES)
+
+    def test_adapter_names_are_exactly_nine_and_ordered(self):
+        self.assertEqual(ADAPTER_NAMES, EXPECTED_ADAPTERS)
+        self.assertEqual(tuple(PhaseAdapters.__dataclass_fields__), EXPECTED_ADAPTERS)
+        with self.assertRaises(TypeError):
+            PhaseAdapters()
+
+
+class TestPipeline(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.workdir = Path(self._tmp.name)
+
+    def test_runs_nine_phases_in_order_with_conditions(self):
+        records = []
+        result = Pipeline(make_adapters(records)).run(make_candidate(), workdir=self.workdir)
+        self.assertTrue(result.passed)
+        self.assertEqual(records, list(EXPECTED_ADAPTERS))
+        self.assertEqual(len(result.phases), 9)
+        for phase, (number, name, _action, condition) in zip(result.phases, EXPECTED_PHASES):
+            self.assertEqual(phase.number, number)
+            self.assertEqual(phase.name, name)
+            self.assertEqual(phase.condition, condition)
+            self.assertTrue(phase.passed)
+        self.assertEqual(result.candidate.owner, "octocat")
+
+    def test_evidence_accumulates_for_later_phases(self):
+        records = []
+        seen = {}
+
+        def verify_outputs(ctx):
+            seen["keys"] = sorted(ctx.evidence)
+            return PhaseResult(
+                number=9,
+                name="verify results",
+                passed=True,
+                condition="Evidence verified",
+                evidence={"marker_9": 9},
+            )
+
+        adapters = make_adapters(records, override={"verify_outputs": verify_outputs})
+        result = Pipeline(adapters).run(make_candidate(), workdir=self.workdir)
+        self.assertTrue(result.passed)
+        for key in (
+            "search",
+            "verify",
+            "download",
+            "inspect",
+            "scan",
+            "dependency_review",
+            "build_sandbox",
+            "run_tests",
+        ):
+            self.assertIn(key, seen["keys"])
+        self.assertEqual(result.evidence["inspect"]["marker_4"], 4)
+        self.assertEqual(
+            seen["keys"],
+            sorted(
+                [
+                    "workdir",
+                    "phase_conditions",
+                    "search",
+                    "verify",
+                    "download",
+                    "inspect",
+                    "scan",
+                    "dependency_review",
+                    "build_sandbox",
+                    "run_tests",
+                ]
+            ),
+        )
+
+    def test_stops_at_first_failure_and_never_runs_later_phases(self):
+        records = []
+
+        def failing_inspect(ctx):
+            return PhaseResult(
+                number=4,
+                name="inspect",
+                passed=False,
+                condition="No execution",
+                evidence={"blocker": "inventory empty"},
+            )
+
+        adapters = make_adapters(records, override={"inspect": failing_inspect})
+        result = Pipeline(adapters).run(make_candidate(), workdir=self.workdir)
+        self.assertFalse(result.passed)
+        self.assertEqual(records, ["search", "verify", "download", "inspect"])
+        self.assertEqual(len(result.phases), 4)
+        self.assertFalse(result.phases[3].passed)
+        self.assertEqual(result.phases[3].evidence["blocker"], "inventory empty")
+        self.assertEqual(len(result.evidence["phase_conditions"]), 4)
+
+    def test_wrong_phase_number_is_a_contract_violation(self):
+        records = []
+
+        def bad_number(ctx):
+            return PhaseResult(
+                number=9,
+                name="download",
+                passed=True,
+                condition="Commit pinned",
+                evidence={},
+            )
+
+        adapters = make_adapters(records, override={"download": bad_number})
+        result = Pipeline(adapters).run(make_candidate(), workdir=self.workdir)
+        self.assertFalse(result.passed)
+        self.assertEqual(records, ["search", "verify", "download"])
+        self.assertEqual(len(result.phases), 3)
+        self.assertFalse(result.phases[2].passed)
+        self.assertEqual(result.phases[2].number, 3)
+        self.assertIn("contract_error", result.phases[2].evidence)
+
+    def test_wrong_phase_name_is_a_contract_violation(self):
+        records = []
+
+        def bad_name(ctx):
+            return PhaseResult(
+                number=2,
+                name="scan",
+                passed=True,
+                condition="Owner and repo verified",
+                evidence={},
+            )
+
+        adapters = make_adapters(records, override={"verify": bad_name})
+        result = Pipeline(adapters).run(make_candidate(), workdir=self.workdir)
+        self.assertFalse(result.passed)
+        self.assertEqual(records, ["search", "verify"])
+        self.assertIn("contract_error", result.phases[1].evidence)
+
+    def test_wrong_condition_is_a_contract_violation(self):
+        records = []
+
+        def bad_condition(ctx):
+            return PhaseResult(
+                number=3,
+                name="download",
+                passed=True,
+                condition="All clear",
+                evidence={},
+            )
+
+        adapters = make_adapters(records, override={"download": bad_condition})
+        result = Pipeline(adapters).run(make_candidate(), workdir=self.workdir)
+        self.assertFalse(result.passed)
+        self.assertEqual(records, ["search", "verify", "download"])
+        self.assertFalse(result.phases[2].passed)
+        self.assertIn("contract_error", result.phases[2].evidence)
+
+    def test_adapter_exception_becomes_failed_phase(self):
+        records = []
+
+        def exploding_verify(ctx):
+            raise RuntimeError("boom")
+
+        adapters = make_adapters(records, override={"verify": exploding_verify})
+        result = Pipeline(adapters).run(make_candidate(), workdir=self.workdir)
+        self.assertFalse(result.passed)
+        self.assertEqual(records, ["search", "verify"])
+        self.assertFalse(result.phases[1].passed)
+        self.assertIn("RuntimeError: boom", result.phases[1].evidence["error"])
+
+    def test_report_is_json_serializable_with_expected_shape(self):
+        records = []
+        adapters = make_adapters(records)
+        adapters.download = lambda ctx: PhaseResult(
+            number=3,
+            name="download",
+            passed=True,
+            condition="Commit pinned",
+            evidence={"root": Path("/tmp/example"), "commit": "a" * 40},
+        )
+        result = Pipeline(adapters).run(make_candidate(), workdir=self.workdir)
+        report = result.to_dict()
+        text = json.dumps(report, sort_keys=True)
+        decoded = json.loads(text)
+        self.assertEqual(set(decoded), {"candidate", "passed", "phases", "evidence"})
+        self.assertEqual(
+            set(decoded["candidate"]),
+            {"owner", "repo", "commit", "query", "full_name"},
+        )
+        self.assertTrue(decoded["passed"])
+        self.assertEqual(len(decoded["phases"]), 9)
+        for phase in decoded["phases"]:
+            self.assertEqual(
+                set(phase), {"number", "name", "passed", "condition", "evidence"}
+            )
+        self.assertEqual(decoded["phases"][2]["evidence"]["root"], "/tmp/example")
+        self.assertIsInstance(decoded["evidence"]["workdir"], str)
+
+    def test_default_workdir_is_a_system_temp_directory(self):
+        records = []
+        result = Pipeline(make_adapters(records)).run(make_candidate())
+        workdir = Path(result.evidence["workdir"])
+        self.addCleanup(shutil.rmtree, workdir, True)
+        self.assertTrue(workdir.is_dir())
+        self.assertNotIn(Path(__file__).resolve().parents[3], workdir.resolve().parents)
+
+
+class TestCli(unittest.TestCase):
+    def setUp(self):
+        self.cli = importlib.import_module("harness.deterministic.__main__")
+
+    def test_rejects_non_hex_commit_without_network(self):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as ctx:
+            self.cli.main(
+                ["--owner", "octocat", "--repo", "Hello-World", "--commit", "main"]
+            )
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("40-hex", stderr.getvalue())
+
+    def test_successful_run_prints_and_writes_report(self):
+        phases = [
+            PhaseResult(
+                number=number,
+                name=name,
+                passed=True,
+                condition=condition,
+                evidence={"marker": number},
+            )
+            for number, name, _action, condition in EXPECTED_PHASES
+        ]
+
+        class FakePipeline:
+            def __init__(self, adapters):
+                self.adapters = adapters
+
+            def run(self, candidate, workdir=None):
+                self.workdir = Path(workdir)
+                return PipelineResult(
+                    candidate=candidate,
+                    phases=phases,
+                    passed=True,
+                    evidence={"workdir": str(workdir), "build_sandbox": {}},
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            report_path = Path(tmp) / "nested" / "report.json"
+            stdout = io.StringIO()
+            with mock.patch.object(self.cli, "default_adapters", return_value=None), mock.patch.object(
+                self.cli, "Pipeline", FakePipeline
+            ):
+                with contextlib.redirect_stdout(stdout):
+                    code = self.cli.main(
+                        [
+                            "--owner",
+                            "octocat",
+                            "--repo",
+                            "Hello-World",
+                            "--commit",
+                            "A" * 40,
+                            "--query",
+                            "small repo",
+                            "--report",
+                            str(report_path),
+                        ]
+                    )
+            self.assertEqual(code, 0)
+            printed = json.loads(stdout.getvalue())
+            written = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertEqual(printed["passed"], True)
+            self.assertEqual(printed["candidate"]["commit"], "a" * 40)
+            self.assertEqual(printed["candidate"]["query"], "small repo")
+            self.assertEqual(written["phases"][-1]["condition"], "Evidence verified")
+
+
+class TestFullPipelineWithFakeAdapters(unittest.TestCase):
+    def test_nine_phase_flow_reaches_verified_verdict(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            records = []
+            result = Pipeline(make_adapters(records)).run(make_candidate(), workdir=Path(tmp))
+            self.assertTrue(result.passed)
+            self.assertEqual([p.number for p in result.phases], list(range(1, 10)))
+            self.assertEqual(result.phases[-1].condition, "Evidence verified")
+            json.dumps(result.to_dict())
+
+
+if __name__ == "__main__":
+    unittest.main()

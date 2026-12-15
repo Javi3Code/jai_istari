@@ -1,0 +1,76 @@
+"""CLI: python3 -m harness.deterministic --owner O --repo R --commit SHA.
+
+Runs the nine-phase deterministic pipeline with the real adapters in a system-temp
+workdir, prints the JSON report (and writes it with --report), destroys the
+disposable sandbox scratch, and exits 0 only when all nine phases pass.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+from .adapters import default_adapters, normalize_commit
+from .models import Candidate
+from .pipeline import Pipeline
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="harness.deterministic",
+        description=(
+            "Run the 9-phase deterministic repository-acquisition pipeline: "
+            "search, verify, download, inspect, scan, dependency review, "
+            "build sandbox, run tests, verify results."
+        ),
+    )
+    parser.add_argument("--owner", required=True, help="GitHub owner")
+    parser.add_argument("--repo", required=True, help="GitHub repository name")
+    parser.add_argument(
+        "--commit", required=True, help="40-hex commit SHA to pin (mandatory)"
+    )
+    parser.add_argument("--query", default="", help="Original search query")
+    parser.add_argument(
+        "--report", default=None, help="Optional path to write the JSON report"
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        commit = normalize_commit(args.commit)
+    except ValueError as exc:
+        parser.error(f"--commit must be a 40-hex commit SHA: {exc}")
+
+    candidate = Candidate(
+        owner=args.owner, repo=args.repo, commit=commit, query=args.query
+    )
+    workdir = Path(tempfile.mkdtemp(prefix="gandalf-run-"))
+    result = None
+    try:
+        result = Pipeline(default_adapters()).run(candidate, workdir=workdir)
+        report = result.to_dict()
+        text = json.dumps(report, indent=2, sort_keys=True)
+        if args.report:
+            path = Path(args.report)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text + "\n", encoding="utf-8")
+        print(text)
+        return 0 if result.passed else 1
+    finally:
+        sandbox = None
+        if result is not None:
+            sandbox = (result.evidence.get("build_sandbox") or {}).get("sandbox")
+        if sandbox is not None and hasattr(sandbox, "destroy"):
+            sandbox.destroy()
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

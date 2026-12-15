@@ -1,0 +1,1747 @@
+"""Real phase adapters: GitHub acquisition, inspection, scanning, dependency review,
+sandbox build, trusted test execution and evidence verification.
+
+Network is restricted to api.github.com and codeload.github.com over HTTPS with
+bounded redirects and no credentials. Nothing retrieved is ever executed outside
+the disposable sandbox, and only allowlisted unittest commands built from our own
+inspection inventory are ever run.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import sys
+import tarfile
+import tomllib
+import urllib.parse
+import urllib.request
+from pathlib import Path, PurePosixPath
+from typing import Any, Callable
+
+from .models import Candidate, PhaseResult, PipelineContext, json_safe
+from .phases import PHASES
+from .pipeline import PhaseAdapters
+from .sandbox import Sandbox, SandboxError
+
+USER_AGENT = "gandalf-deterministic-harness/1.0"
+ALLOWED_HOSTS = frozenset({"api.github.com", "codeload.github.com"})
+MAX_REDIRECTS = 3
+DEFAULT_TIMEOUT = 30.0
+MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024
+
+COMMIT_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+OWNER_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$")
+REPO_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+PINNED_SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
+GO_VERSION_RE = re.compile(r"^v\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?$")
+
+MAX_INVENTORY_FILES = 20000
+MAX_INVENTORY_BYTES = 512 * 1024 * 1024
+MAX_ARCHIVE_MEMBERS = 50000
+MAX_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024
+
+INSTALL_SCRIPT_NAMES = frozenset(
+    {"install.sh", "bootstrap.sh", "setup.sh", "preinstall.sh", "postinstall.sh"}
+)
+PYTHON_SETUP_NAMES = frozenset({"setup.py", "setup.cfg"})
+CONFIG_MANIFEST_NAMES = frozenset(
+    {
+        "requirements.txt",
+        "pyproject.toml",
+        "setup.py",
+        "setup.cfg",
+        "package.json",
+        "package-lock.json",
+        "yarn.lock",
+        "pnpm-lock.yaml",
+        "go.mod",
+        "go.sum",
+        "Cargo.toml",
+        "Cargo.lock",
+        "Gemfile",
+        "Gemfile.lock",
+        "pom.xml",
+        "build.gradle",
+        "Makefile",
+        "Dockerfile",
+        "poetry.lock",
+        "uv.lock",
+    }
+)
+BINARY_EXTENSIONS = frozenset(
+    {
+        ".so",
+        ".dylib",
+        ".dll",
+        ".exe",
+        ".bin",
+        ".o",
+        ".a",
+        ".lib",
+        ".class",
+        ".jar",
+        ".pyc",
+        ".pyo",
+        ".wasm",
+        ".node",
+        ".ko",
+        ".elf",
+    }
+)
+HOOK_DIR_NAMES = frozenset({".githooks", ".husky"})
+INSTALL_LIFECYCLE_HOOKS = ("preinstall", "install", "postinstall", "prepare")
+MANIFEST_NAMES = (
+    "requirements.txt",
+    "pyproject.toml",
+    "package.json",
+    "go.mod",
+    "Cargo.toml",
+    "Gemfile.lock",
+)
+
+TEST_TIMEOUT_SECONDS = 30
+MAX_TEST_COMMANDS = 50
+EXCLUDED_TEST_DIRS = frozenset(
+    {
+        ".git",
+        "node_modules",
+        "vendor",
+        ".venv",
+        "venv",
+        "dist",
+        "build",
+        "__pycache__",
+    }
+)
+SECRET_ENV_RE = re.compile(
+    r"(TOKEN|SECRET|PASSW|CREDENTIAL|AUTH|API_KEY|ACCESS_KEY|PRIVATE_KEY"
+    r"|^AWS_|^GITHUB_|^GH_|^OPENAI_|^ANTHROPIC_)",
+    re.IGNORECASE,
+)
+
+
+class UnsafeArchiveError(RuntimeError):
+    """Raised when a tarball contains paths or members we refuse to extract."""
+
+
+class InventoryError(RuntimeError):
+    """Raised when the inspected tree exceeds inventory limits."""
+
+
+class HttpFetchError(RuntimeError):
+    """Raised when an allowlisted HTTP fetch returns an unusable response."""
+
+
+class RedirectError(RuntimeError):
+    """Raised when a redirect leaves the allowlisted GitHub hosts."""
+
+
+# ---------------------------------------------------------------------------
+# Result helpers
+# ---------------------------------------------------------------------------
+
+
+def _result(number: int, passed: bool, evidence: dict) -> PhaseResult:
+    spec = PHASES[number - 1]
+    return PhaseResult(
+        number=spec.number,
+        name=spec.name,
+        passed=bool(passed),
+        condition=spec.condition_to_advance,
+        evidence=evidence,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Commit pinning and network policy
+# ---------------------------------------------------------------------------
+
+
+def is_pinned_commit(value: Any) -> bool:
+    return isinstance(value, str) and bool(COMMIT_RE.fullmatch(value))
+
+
+def normalize_commit(value: Any) -> str:
+    if isinstance(value, str) and COMMIT_RE.fullmatch(value):
+        return value.lower()
+    raise ValueError("commit must be a 40-hex commit SHA")
+
+
+def ensure_allowed_url(url: str) -> urllib.parse.SplitResult:
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme != "https":
+        raise ValueError(f"only https URLs are allowed: {url!r}")
+    hostname = (parts.hostname or "").lower()
+    if hostname not in ALLOWED_HOSTS:
+        raise ValueError(f"host is not allowlisted: {hostname!r}")
+    if parts.port not in (None, 443):
+        raise ValueError(f"non-standard port is not allowed: {parts.port}")
+    if parts.username or parts.password:
+        raise ValueError("credentials in URLs are not allowed")
+    return parts
+
+
+class RestrictedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follows only bounded redirects that stay on the allowlisted HTTPS hosts."""
+
+    max_redirections = MAX_REDIRECTS
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        try:
+            ensure_allowed_url(newurl)
+        except ValueError as exc:
+            raise RedirectError(f"redirect refused: {exc}") from exc
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _http_get(
+    url: str, *, timeout: float = DEFAULT_TIMEOUT, max_bytes: int = MAX_DOWNLOAD_BYTES
+) -> bytes:
+    ensure_allowed_url(url)
+    request = urllib.request.Request(
+        url,
+        method="GET",
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": USER_AGENT,
+        },
+    )
+    opener = urllib.request.build_opener(RestrictedRedirectHandler())
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            status = getattr(response, "status", None) or response.getcode()
+            if status != 200:
+                raise HttpFetchError(f"unexpected HTTP status {status} for {url}")
+            data = response.read(max_bytes + 1)
+    except HttpFetchError:
+        raise
+    except RedirectError:
+        raise
+    except Exception as exc:
+        raise HttpFetchError(f"request to {url} failed: {type(exc).__name__}: {exc}") from exc
+    if len(data) > max_bytes:
+        raise HttpFetchError(f"response from {url} exceeds {max_bytes} bytes")
+    return data
+
+
+# ---------------------------------------------------------------------------
+# Archive extraction (no execution, no links, no devices, no traversal)
+# ---------------------------------------------------------------------------
+
+
+def safe_extract(archive: Path | str, dest: Path | str) -> Path:
+    archive_path = Path(archive)
+    dest_path = Path(dest)
+    dest_path.mkdir(parents=True, exist_ok=True)
+    try:
+        tar = tarfile.open(archive_path, "r:*")
+    except (tarfile.TarError, OSError) as exc:
+        raise UnsafeArchiveError(f"cannot open archive: {exc}") from exc
+    with tar:
+        members = tar.getmembers()
+        if len(members) > MAX_ARCHIVE_MEMBERS:
+            raise UnsafeArchiveError(
+                f"archive has too many members: {len(members)}"
+            )
+        total = 0
+        for member in members:
+            name = member.name
+            if not name:
+                raise UnsafeArchiveError("archive member with empty name")
+            if name.startswith("/") or PurePosixPath(name).is_absolute():
+                raise UnsafeArchiveError(f"absolute path in archive: {name!r}")
+            parts = PurePosixPath(name).parts
+            if any(part == ".." for part in parts):
+                raise UnsafeArchiveError(f"path traversal in archive: {name!r}")
+            if member.issym():
+                raise UnsafeArchiveError(f"symlink in archive: {name!r}")
+            if member.islnk():
+                raise UnsafeArchiveError(f"hardlink in archive: {name!r}")
+            if member.ischr() or member.isblk() or member.isfifo():
+                raise UnsafeArchiveError(f"device or fifo in archive: {name!r}")
+            if not (member.isfile() or member.isdir()):
+                raise UnsafeArchiveError(
+                    f"unsupported member type in archive: {name!r}"
+                )
+            total += max(member.size, 0)
+            if total > MAX_ARCHIVE_BYTES:
+                raise UnsafeArchiveError(
+                    f"archive expands beyond {MAX_ARCHIVE_BYTES} bytes"
+                )
+        try:
+            tar.extractall(dest_path, members=members, filter="data")
+        except tarfile.FilterError as exc:
+            raise UnsafeArchiveError(f"archive rejected by data filter: {exc}") from exc
+        except tarfile.TarError as exc:
+            raise UnsafeArchiveError(f"cannot extract archive: {exc}") from exc
+    children = sorted(dest_path.iterdir())
+    if len(children) == 1 and children[0].is_dir():
+        return children[0]
+    return dest_path
+
+
+# ---------------------------------------------------------------------------
+# Phase 1: search
+# ---------------------------------------------------------------------------
+
+
+def adapter_search(ctx: PipelineContext) -> PhaseResult:
+    candidate = ctx.candidate
+    owner = candidate.owner.strip() if isinstance(candidate.owner, str) else ""
+    repo = candidate.repo.strip() if isinstance(candidate.repo, str) else ""
+    problems = []
+    if not OWNER_RE.fullmatch(owner):
+        problems.append(f"invalid owner: {candidate.owner!r}")
+    if not REPO_RE.fullmatch(repo) or repo in (".", ".."):
+        problems.append(f"invalid repo: {candidate.repo!r}")
+    if problems:
+        return _result(
+            1,
+            False,
+            {"error": "; ".join(problems), "query": candidate.query},
+        )
+    url = f"https://github.com/{owner}/{repo}"
+    return _result(
+        1,
+        True,
+        {"url": url, "query": candidate.query, "owner": owner, "repo": repo},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Phase 2: verify owner and repo via the GitHub API
+# ---------------------------------------------------------------------------
+
+
+def adapter_verify(ctx: PipelineContext) -> PhaseResult:
+    candidate = ctx.candidate
+    expected = f"{candidate.owner}/{candidate.repo}"
+    url = f"https://api.github.com/repos/{candidate.owner}/{candidate.repo}"
+    base = {"url": url, "expected": expected}
+    try:
+        payload = json.loads(_http_get(url).decode("utf-8"))
+    except Exception as exc:
+        return _result(
+            2,
+            False,
+            {
+                **base,
+                "error": f"github api request failed: {type(exc).__name__}: {exc}",
+            },
+        )
+    if not isinstance(payload, dict):
+        return _result(
+            2, False, {**base, "error": "unexpected github api payload"}
+        )
+    full_name = payload.get("full_name")
+    verified = isinstance(full_name, str) and full_name.lower() == expected.lower()
+    evidence = {
+        **base,
+        "full_name": full_name,
+        "html_url": payload.get("html_url"),
+        "default_branch": payload.get("default_branch"),
+        "private": bool(payload.get("private", False)),
+        "archived": bool(payload.get("archived", False)),
+        "size_kb": payload.get("size"),
+        "verified": verified,
+    }
+    if not verified:
+        evidence["error"] = (
+            f"full_name mismatch: expected {expected!r}, got {full_name!r}"
+        )
+    return _result(2, verified, evidence)
+
+
+# ---------------------------------------------------------------------------
+# Phase 3: download at a pinned commit, hash, safe extract
+# ---------------------------------------------------------------------------
+
+
+def adapter_download(ctx: PipelineContext) -> PhaseResult:
+    candidate = ctx.candidate
+    try:
+        commit = normalize_commit(candidate.commit)
+    except ValueError as exc:
+        return _result(
+            3,
+            False,
+            {"error": f"commit must be pinned: {exc}", "commit": candidate.commit},
+        )
+    url = (
+        f"https://api.github.com/repos/{candidate.owner}/{candidate.repo}"
+        f"/tarball/{commit}"
+    )
+    workdir = Path(ctx.workdir)
+    tarball_path = workdir / f"{candidate.repo}-{commit}.tar.gz"
+    try:
+        data = _http_get(url)
+    except Exception as exc:
+        return _result(
+            3,
+            False,
+            {
+                "error": f"tarball download failed: {type(exc).__name__}: {exc}",
+                "url": url,
+                "commit": commit,
+            },
+        )
+    digest = hashlib.sha256(data).hexdigest()
+    tarball_path.parent.mkdir(parents=True, exist_ok=True)
+    tarball_path.write_bytes(data)
+    dest = workdir / "extract"
+    try:
+        root = safe_extract(tarball_path, dest)
+    except UnsafeArchiveError as exc:
+        return _result(
+            3,
+            False,
+            {
+                "error": f"unsafe archive: {exc}",
+                "commit": commit,
+                "tarball_sha256": digest,
+                "tarball_url": url,
+                "tarball_path": str(tarball_path),
+                "executed": False,
+            },
+        )
+    files_extracted = sum(1 for path in root.rglob("*") if path.is_file())
+    return _result(
+        3,
+        True,
+        {
+            "commit": commit,
+            "tarball_url": url,
+            "tarball_path": str(tarball_path),
+            "tarball_bytes": len(data),
+            "tarball_sha256": digest,
+            "root": str(root),
+            "files_extracted": files_extracted,
+            "executed": False,
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Phase 4: read-only inspection inventory, no execution
+# ---------------------------------------------------------------------------
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _is_hook_path(parts: tuple[str, ...]) -> bool:
+    if ".git" in parts and "hooks" in parts:
+        return True
+    if any(part in HOOK_DIR_NAMES for part in parts):
+        return True
+    return False
+
+
+def _is_binary(path: Path, name_lower: str) -> bool:
+    if any(name_lower.endswith(extension) for extension in BINARY_EXTENSIONS):
+        return True
+    try:
+        with path.open("rb") as handle:
+            chunk = handle.read(8192)
+    except OSError:
+        return False
+    return b"\x00" in chunk
+
+
+def _is_ci_config(parts: tuple[str, ...], name_lower: str) -> bool:
+    if len(parts) >= 3 and parts[0] == ".github" and parts[1] == "workflows":
+        return name_lower.endswith((".yml", ".yaml"))
+    return False
+
+
+def build_inventory(root: Path | str) -> dict:
+    """Read-only inventory: relative path, size, sha256 and classification flags."""
+    root_path = Path(root)
+    entries: list[dict] = []
+    flags: dict[str, list[str]] = {
+        "install_scripts": [],
+        "python_build": [],
+        "hooks": [],
+        "binaries": [],
+        "config_manifests": [],
+        "executables": [],
+        "symlinks": [],
+        "path_traversal": [],
+    }
+    total_bytes = 0
+    config_names_lower = {name.lower() for name in CONFIG_MANIFEST_NAMES}
+    for current, dirnames, filenames in os.walk(root_path, followlinks=False):
+        dirnames.sort()
+        current_path = Path(current)
+        for name in sorted(filenames):
+            path = current_path / name
+            rel = path.relative_to(root_path).as_posix()
+            if len(entries) >= MAX_INVENTORY_FILES:
+                raise InventoryError(
+                    f"inventory exceeds {MAX_INVENTORY_FILES} files"
+                )
+            if path.is_symlink():
+                flags["symlinks"].append(rel)
+                entries.append(
+                    {
+                        "path": rel,
+                        "size": 0,
+                        "sha256": None,
+                        "executable": False,
+                        "symlink": True,
+                        "flags": ["symlink"],
+                    }
+                )
+                continue
+            try:
+                stat_result = path.stat()
+                digest = _sha256_file(path)
+            except OSError as exc:
+                raise InventoryError(f"cannot read {rel}: {exc}") from exc
+            size = stat_result.st_size
+            total_bytes += size
+            if total_bytes > MAX_INVENTORY_BYTES:
+                raise InventoryError(
+                    f"inventory exceeds {MAX_INVENTORY_BYTES} bytes"
+                )
+            name_lower = name.lower()
+            parts = PurePosixPath(rel).parts
+            entry_flags: list[str] = []
+            executable = bool(stat_result.st_mode & 0o111)
+            if executable:
+                flags["executables"].append(rel)
+                entry_flags.append("executable")
+            if name in INSTALL_SCRIPT_NAMES:
+                flags["install_scripts"].append(rel)
+                entry_flags.append("install_script")
+            elif name_lower in PYTHON_SETUP_NAMES:
+                flags["python_build"].append(rel)
+                entry_flags.append("python_build")
+            if _is_hook_path(parts):
+                flags["hooks"].append(rel)
+                entry_flags.append("hook")
+            if _is_binary(path, name_lower):
+                flags["binaries"].append(rel)
+                entry_flags.append("binary")
+            if (
+                name in CONFIG_MANIFEST_NAMES
+                or name_lower in config_names_lower
+                or _is_ci_config(parts, name_lower)
+            ):
+                flags["config_manifests"].append(rel)
+                entry_flags.append("config_manifest")
+            entries.append(
+                {
+                    "path": rel,
+                    "size": size,
+                    "sha256": digest,
+                    "executable": executable,
+                    "symlink": False,
+                    "flags": sorted(set(entry_flags)),
+                }
+            )
+    entries.sort(key=lambda entry: entry["path"])
+    sha256_manifest = {
+        entry["path"]: entry["sha256"]
+        for entry in entries
+        if entry["sha256"] is not None
+    }
+    return {
+        "inventory": entries,
+        "flags": flags,
+        "sha256_manifest": sha256_manifest,
+        "file_count": len(entries),
+        "total_bytes": total_bytes,
+    }
+
+
+def adapter_inspect(ctx: PipelineContext) -> PhaseResult:
+    root_value = (ctx.evidence.get("download") or {}).get("root")
+    if not root_value:
+        return _result(
+            4,
+            False,
+            {"error": "no downloaded root available for inspection",
+             "no_execution": True, "executed": False},
+        )
+    root = Path(root_value)
+    if not root.is_dir():
+        return _result(
+            4,
+            False,
+            {
+                "error": f"downloaded root is not a directory: {root}",
+                "root": str(root),
+                "no_execution": True,
+                "executed": False,
+            },
+        )
+    try:
+        summary = build_inventory(root)
+    except InventoryError as exc:
+        return _result(
+            4,
+            False,
+            {
+                "error": str(exc),
+                "root": str(root),
+                "no_execution": True,
+                "executed": False,
+            },
+        )
+    return _result(
+        4,
+        True,
+        {
+            "root": str(root),
+            "file_count": summary["file_count"],
+            "total_bytes": summary["total_bytes"],
+            "inventory": summary["inventory"],
+            "flags": summary["flags"],
+            # Security-gate compatible inspection shape (exact keys).
+            "sha256_manifest": summary["sha256_manifest"],
+            "install_scripts": summary["flags"]["install_scripts"],
+            "hooks": summary["flags"]["hooks"],
+            "binaries": summary["flags"]["binaries"],
+            "symlinks": summary["flags"]["symlinks"],
+            "path_traversal": summary["flags"]["path_traversal"],
+            "integrity_mismatches": [],
+            "no_execution": True,
+            "executed": False,
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Phase 5: static scan through the security gate (lazy imports)
+# ---------------------------------------------------------------------------
+
+
+def _scan_summary(scan: Any) -> dict:
+    return {
+        "name": getattr(scan, "name", "unknown"),
+        "available": bool(getattr(scan, "available", False)),
+        "ok": bool(getattr(scan, "ok", False)),
+        "findings": json_safe(getattr(scan, "findings", 0)),
+        "summary": json_safe(getattr(scan, "summary", "")),
+    }
+
+
+def adapter_static_scan(ctx: PipelineContext) -> PhaseResult:
+    root_value = (ctx.evidence.get("download") or {}).get("root") or (
+        ctx.evidence.get("inspect") or {}
+    ).get("root")
+    inspect_evidence = dict(ctx.evidence.get("inspect") or {})
+    try:
+        from harness.gate.scanners import run_all_scanners
+        from harness.gate.security_gate import evaluate_gate
+        from harness.probabilistic.interfaces import GateEvidence
+    except Exception as exc:
+        return _result(
+            5,
+            False,
+            {
+                "error": f"security gate unavailable: {type(exc).__name__}: {exc}",
+                "scanners": [],
+                "analysis_completed": False,
+            },
+        )
+    if not root_value:
+        return _result(
+            5,
+            False,
+            {
+                "error": "no downloaded root available for scanning",
+                "scanners": [],
+                "analysis_completed": False,
+            },
+        )
+    root = Path(root_value)
+    try:
+        scans = list(run_all_scanners(root, timeout=120))
+    except Exception as exc:
+        return _result(
+            5,
+            False,
+            {
+                "error": f"scanner execution failed: {type(exc).__name__}: {exc}",
+                "scanners": [],
+                "analysis_completed": False,
+            },
+        )
+    summaries = [_scan_summary(scan) for scan in scans]
+    try:
+        gate_evidence = GateEvidence(
+            inspection=inspect_evidence,
+            scans=tuple(scans),
+            dependencies={},
+        )
+        decision = evaluate_gate(gate_evidence)
+        allow = getattr(decision, "allow", False) is True
+        reasons = [
+            json_safe(reason)
+            for reason in (getattr(decision, "reasons", ()) or ())
+        ]
+    except Exception as exc:
+        return _result(
+            5,
+            False,
+            {
+                "error": f"gate evaluation failed: {type(exc).__name__}: {exc}",
+                "scanners": summaries,
+                "analysis_completed": False,
+            },
+        )
+    evidence = {
+        "root": str(root),
+        "scanners": summaries,
+        "gate": {"allow": allow, "reasons": reasons},
+        "analysis_completed": True,
+    }
+    if not allow:
+        evidence["error"] = "security gate denied"
+    return _result(5, allow, evidence)
+
+
+# ---------------------------------------------------------------------------
+# Phase 6: dependency review
+# ---------------------------------------------------------------------------
+
+
+def _risk(
+    kind: str, manifest: str, detail: str, severity: str, blocking: bool
+) -> dict:
+    return {
+        "kind": kind,
+        "manifest": manifest,
+        "detail": detail,
+        "severity": severity,
+        "blocking": blocking,
+    }
+
+
+def _declared(
+    manifest: str,
+    name: str,
+    spec: str,
+    pinned: bool,
+    source: str,
+    scope: str,
+) -> dict:
+    return {
+        "manifest": manifest,
+        "name": name,
+        "spec": spec,
+        "pinned": bool(pinned),
+        "source": source,
+        "scope": scope,
+    }
+
+
+def _classify_spec_source(spec: str, npm: bool = False) -> str:
+    value = (spec or "").strip().lower()
+    if not value:
+        return "registry"
+    if value.startswith(("git+", "git://", "ssh://", "hg+", "svn+", "bzr+")):
+        return "git"
+    if npm and value.startswith("github:"):
+        return "git"
+    if value.startswith(("http://", "https://")):
+        return "url"
+    if value.startswith(("file:", "link:", "workspace:")) or value.startswith(
+        (".", "/")
+    ):
+        return "local"
+    return "registry"
+
+
+def _requirement_pinned(spec: str) -> bool:
+    if not spec:
+        return False
+    return bool(re.search(r"(^|,)\s*==", spec))
+
+
+def _add_requirement(
+    manifest: str, raw: str, declared: list, risks: list, scope: str = "runtime"
+) -> None:
+    text = raw.strip()
+    if not text:
+        return
+    text = text.split(";", 1)[0].strip()
+    match = re.match(
+        r"^(?P<name>[A-Za-z0-9][A-Za-z0-9._-]*)(?P<extras>\[[^\]]*\])?\s*(?P<spec>.*)$",
+        text,
+    )
+    if not match:
+        risks.append(
+            _risk(
+                "unparsed_requirement",
+                manifest,
+                f"cannot parse requirement: {text}",
+                "medium",
+                False,
+            )
+        )
+        return
+    name = match.group("name")
+    spec = (match.group("spec") or "").strip()
+    if spec.startswith("@"):
+        target = spec[1:].strip()
+        source = _classify_spec_source(target)
+        declared.append(_declared(manifest, name, spec, False, source, scope))
+        if source in ("url", "git", "local"):
+            risks.append(
+                _risk(
+                    "url_dependency",
+                    manifest,
+                    f"{name} {spec}",
+                    "high",
+                    True,
+                )
+            )
+        return
+    pinned = _requirement_pinned(spec)
+    declared.append(_declared(manifest, name, spec, pinned, "registry", scope))
+    if not pinned:
+        risks.append(
+            _risk(
+                "unpinned_dependency",
+                manifest,
+                f"{name}: {spec or '(no version)'}",
+                "low",
+                False,
+            )
+        )
+
+
+def _parse_requirements_txt(
+    manifest: str, text: str, declared: list, risks: list, scope: str = "runtime"
+) -> None:
+    for raw_line in text.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("--hash"):
+            continue
+        if line.startswith("-"):
+            option = line.split()[0]
+            if option in ("-e", "--editable"):
+                risks.append(
+                    _risk(
+                        "editable_dependency",
+                        manifest,
+                        line,
+                        "high",
+                        True,
+                    )
+                )
+            elif option in (
+                "-i",
+                "--index-url",
+                "--extra-index-url",
+                "-f",
+                "--find-links",
+            ):
+                risks.append(
+                    _risk(
+                        "alternate_index",
+                        manifest,
+                        line,
+                        "high",
+                        True,
+                    )
+                )
+            else:
+                risks.append(
+                    _risk("options_line", manifest, line, "medium", False)
+                )
+            continue
+        _add_requirement(manifest, line, declared, risks, scope)
+
+
+def _parse_pyproject(
+    manifest: str, text: str, declared: list, risks: list
+) -> None:
+    data = tomllib.loads(text)
+    project = data.get("project") or {}
+    if isinstance(project, dict):
+        for raw in project.get("dependencies") or []:
+            if isinstance(raw, str):
+                _add_requirement(manifest, raw, declared, risks, "runtime")
+        optional = project.get("optional-dependencies") or {}
+        if isinstance(optional, dict):
+            for group, items in sorted(optional.items()):
+                for raw in items or []:
+                    if isinstance(raw, str):
+                        _add_requirement(
+                            manifest, raw, declared, risks, f"optional:{group}"
+                        )
+    build = data.get("build-system") or {}
+    if isinstance(build, dict):
+        for raw in build.get("requires") or []:
+            if isinstance(raw, str):
+                _add_requirement(manifest, raw, declared, risks, "build")
+    tool = data.get("tool") or {}
+    poetry = tool.get("poetry") if isinstance(tool, dict) else None
+    deps = poetry.get("dependencies") if isinstance(poetry, dict) else None
+    if isinstance(deps, dict):
+        for name, spec in sorted(deps.items()):
+            if name.lower() == "python":
+                continue
+            spec_text = spec if isinstance(spec, str) else ""
+            pinned = _requirement_pinned(spec_text)
+            declared.append(
+                _declared(manifest, name, spec_text, pinned, "registry", "runtime")
+            )
+            if not pinned:
+                risks.append(
+                    _risk(
+                        "unpinned_dependency",
+                        manifest,
+                        f"{name}: {spec_text or '(no version)'}",
+                        "low",
+                        False,
+                    )
+                )
+
+
+def _parse_package_json(
+    manifest: str, text: str, declared: list, risks: list
+) -> None:
+    data = json.loads(text)
+    if not isinstance(data, dict):
+        raise ValueError("package.json is not a JSON object")
+    for section, scope in (
+        ("dependencies", "runtime"),
+        ("devDependencies", "dev"),
+        ("peerDependencies", "peer"),
+        ("optionalDependencies", "optional"),
+    ):
+        deps = data.get(section) or {}
+        if not isinstance(deps, dict):
+            continue
+        for name, spec in sorted(deps.items()):
+            spec_text = spec if isinstance(spec, str) else ""
+            source = _classify_spec_source(spec_text, npm=True)
+            pinned = bool(PINNED_SEMVER_RE.fullmatch(spec_text))
+            declared.append(
+                _declared(manifest, name, spec_text, pinned, source, scope)
+            )
+            if source in ("url", "git"):
+                risks.append(
+                    _risk(
+                        "url_dependency",
+                        manifest,
+                        f"{name}: {spec_text}",
+                        "high",
+                        True,
+                    )
+                )
+            elif source == "local":
+                risks.append(
+                    _risk(
+                        "local_dependency",
+                        manifest,
+                        f"{name}: {spec_text}",
+                        "medium",
+                        False,
+                    )
+                )
+            elif not pinned:
+                risks.append(
+                    _risk(
+                        "unpinned_dependency",
+                        manifest,
+                        f"{name}: {spec_text or '(no version)'}",
+                        "low",
+                        False,
+                    )
+                )
+    scripts = data.get("scripts") or {}
+    if isinstance(scripts, dict):
+        for hook in INSTALL_LIFECYCLE_HOOKS:
+            if hook in scripts:
+                risks.append(
+                    _risk(
+                        "install_hook",
+                        manifest,
+                        f"npm lifecycle hook {hook}: {scripts[hook]}",
+                        "high",
+                        True,
+                    )
+                )
+
+
+def _parse_go_mod(manifest: str, text: str, declared: list, risks: list) -> None:
+    in_require = False
+    for raw_line in text.splitlines():
+        line = raw_line.split("//", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("require ("):
+            in_require = True
+            continue
+        if in_require and line == ")":
+            in_require = False
+            continue
+        if in_require or line.startswith("require "):
+            payload = (
+                line[len("require") :].strip()
+                if line.startswith("require ")
+                else line
+            )
+            parts = payload.split()
+            if len(parts) >= 2:
+                module, version = parts[0], parts[1]
+                pinned = bool(GO_VERSION_RE.fullmatch(version))
+                declared.append(
+                    _declared(manifest, module, version, pinned, "registry", "runtime")
+                )
+                if not pinned:
+                    risks.append(
+                        _risk(
+                            "unpinned_dependency",
+                            manifest,
+                            f"{module} {version}",
+                            "low",
+                            False,
+                        )
+                    )
+            continue
+        if line.startswith("replace "):
+            payload = line[len("replace ") :].strip()
+            if "=>" in payload:
+                risks.append(
+                    _risk(
+                        "replace_directive",
+                        manifest,
+                        payload,
+                        "medium",
+                        False,
+                    )
+                )
+
+
+def _parse_cargo_toml(
+    manifest: str, text: str, declared: list, risks: list
+) -> None:
+    data = tomllib.loads(text)
+    sections: list[tuple[str, dict]] = []
+    for key in ("dependencies", "dev-dependencies", "build-dependencies"):
+        if isinstance(data.get(key), dict):
+            sections.append((key, data[key]))
+    workspace = data.get("workspace") or {}
+    if isinstance(workspace, dict) and isinstance(
+        workspace.get("dependencies"), dict
+    ):
+        sections.append(("workspace.dependencies", workspace["dependencies"]))
+    target = data.get("target") or {}
+    if isinstance(target, dict):
+        for target_name, target_table in sorted(target.items()):
+            if not isinstance(target_table, dict):
+                continue
+            for key in ("dependencies", "dev-dependencies", "build-dependencies"):
+                if isinstance(target_table.get(key), dict):
+                    sections.append(
+                        (f"target.{target_name}.{key}", target_table[key])
+                    )
+    for section, deps in sections:
+        if "dev" in section:
+            scope = "dev"
+        elif "build" in section:
+            scope = "build"
+        else:
+            scope = "runtime"
+        for name, spec in sorted(deps.items()):
+            if isinstance(spec, dict):
+                version = spec.get("version") if isinstance(spec.get("version"), str) else ""
+                if isinstance(spec.get("git"), str):
+                    declared.append(
+                        _declared(
+                            manifest,
+                            name,
+                            f"git {spec['git']}",
+                            False,
+                            "git",
+                            scope,
+                        )
+                    )
+                    risks.append(
+                        _risk(
+                            "url_dependency",
+                            manifest,
+                            f"{name}: git {spec['git']}",
+                            "high",
+                            True,
+                        )
+                    )
+                    continue
+                if isinstance(spec.get("path"), str):
+                    declared.append(
+                        _declared(
+                            manifest,
+                            name,
+                            f"path {spec['path']}",
+                            False,
+                            "local",
+                            scope,
+                        )
+                    )
+                    risks.append(
+                        _risk(
+                            "local_dependency",
+                            manifest,
+                            f"{name}: path {spec['path']}",
+                            "medium",
+                            False,
+                        )
+                    )
+                    continue
+                spec_text = version
+            elif isinstance(spec, str):
+                spec_text = spec
+            else:
+                spec_text = ""
+            pinned = bool(re.match(r"^=\s*\d", spec_text))
+            declared.append(
+                _declared(manifest, name, spec_text, pinned, "registry", scope)
+            )
+            if not pinned:
+                risks.append(
+                    _risk(
+                        "unpinned_dependency",
+                        manifest,
+                        f"{name}: {spec_text or '(no version)'}",
+                        "low",
+                        False,
+                    )
+                )
+
+
+def _parse_gemfile_lock(
+    manifest: str, text: str, declared: list, risks: list
+) -> None:
+    section = None
+    for raw_line in text.splitlines():
+        if not raw_line.strip():
+            continue
+        if not raw_line.startswith(" "):
+            section = raw_line.strip()
+            if section == "GIT":
+                risks.append(
+                    _risk(
+                        "url_dependency",
+                        manifest,
+                        "Gemfile.lock declares a GIT source",
+                        "high",
+                        True,
+                    )
+                )
+            elif section == "PATH":
+                risks.append(
+                    _risk(
+                        "local_dependency",
+                        manifest,
+                        "Gemfile.lock declares a PATH source",
+                        "medium",
+                        False,
+                    )
+                )
+            continue
+        line = raw_line.strip()
+        if section != "GEM":
+            continue
+        if line.startswith("remote:"):
+            remote = line.split(":", 1)[1].strip()
+            if remote.startswith("http://"):
+                risks.append(
+                    _risk(
+                        "url_dependency",
+                        manifest,
+                        f"insecure gem remote {remote}",
+                        "high",
+                        True,
+                    )
+                )
+            continue
+        match = re.match(r"^(?P<name>[A-Za-z0-9._-]+)\s+\((?P<version>[^)]+)\)$", line)
+        if match:
+            declared.append(
+                _declared(
+                    manifest,
+                    match.group("name"),
+                    match.group("version"),
+                    True,
+                    "registry",
+                    "runtime",
+                )
+            )
+
+
+MANIFEST_PARSERS: dict[str, Callable[..., None]] = {
+    "requirements.txt": _parse_requirements_txt,
+    "pyproject.toml": _parse_pyproject,
+    "package.json": _parse_package_json,
+    "go.mod": _parse_go_mod,
+    "Cargo.toml": _parse_cargo_toml,
+    "Gemfile.lock": _parse_gemfile_lock,
+}
+
+
+def review_dependencies(
+    root: Path | str, inventory: list, flags: dict
+) -> dict:
+    """Parses manifests and flags install scripts, hooks and unpinned deps."""
+    root_path = Path(root)
+    declared: list[dict] = []
+    risks: list[dict] = []
+    manifests: list[str] = []
+    for rel in flags.get("install_scripts") or []:
+        risks.append(
+            _risk(
+                "install_script",
+                rel,
+                f"install script present: {rel}",
+                "high",
+                True,
+            )
+        )
+    for rel in flags.get("python_build") or []:
+        risks.append(
+            _risk(
+                "python_setup",
+                rel,
+                f"python build script present: {rel}",
+                "medium",
+                False,
+            )
+        )
+    for entry in sorted(
+        (item for item in inventory or [] if isinstance(item, dict)),
+        key=lambda item: str(item.get("path", "")),
+    ):
+        rel = entry.get("path")
+        if not isinstance(rel, str) or not rel or entry.get("symlink"):
+            continue
+        name = PurePosixPath(rel).name
+        parser = MANIFEST_PARSERS.get(name)
+        if parser is None:
+            continue
+        manifests.append(rel)
+        try:
+            text = (root_path / rel).read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            risks.append(
+                _risk(
+                    "unparsed_manifest",
+                    rel,
+                    f"cannot read {rel}: {exc}",
+                    "high",
+                    True,
+                )
+            )
+            continue
+        try:
+            parser(rel, text, declared, risks)
+        except Exception as exc:
+            risks.append(
+                _risk(
+                    "unparsed_manifest",
+                    rel,
+                    f"cannot parse {rel}: {type(exc).__name__}: {exc}",
+                    "high",
+                    True,
+                )
+            )
+    return {"manifests": manifests, "declared": declared, "risks": risks}
+
+
+def adapter_dependency_review(ctx: PipelineContext) -> PhaseResult:
+    root_value = (ctx.evidence.get("download") or {}).get("root") or (
+        ctx.evidence.get("inspect") or {}
+    ).get("root")
+    inspect_evidence = ctx.evidence.get("inspect") or {}
+    empty = {
+        "manifests": [],
+        "declared": [],
+        "risks": [],
+        "blocking": [],
+        "assessed": False,
+    }
+    if not root_value:
+        return _result(
+            6,
+            False,
+            {**empty, "error": "no inspected root available for dependency review"},
+        )
+    root = Path(root_value)
+    inventory = inspect_evidence.get("inventory")
+    if inventory is None:
+        try:
+            inventory = build_inventory(root)["inventory"]
+        except InventoryError as exc:
+            return _result(6, False, {**empty, "error": str(exc)})
+    facts = review_dependencies(root, inventory, inspect_evidence.get("flags") or {})
+    risks = facts["risks"]
+    blocking = [risk for risk in risks if risk["blocking"]]
+    assessed = not any(risk["kind"] == "unparsed_manifest" for risk in risks)
+    evidence = {
+        "manifests": facts["manifests"],
+        "declared": facts["declared"],
+        "risks": risks,
+        "blocking": blocking,
+        "assessed": assessed,
+    }
+    passed = assessed and not blocking
+    if not passed:
+        kinds = sorted({risk["kind"] for risk in blocking})
+        evidence["error"] = "blocking dependency risks: " + (
+            ", ".join(kinds) if kinds else "assessment incomplete"
+        )
+    return _result(6, passed, evidence)
+
+
+# ---------------------------------------------------------------------------
+# Phase 7: build the unprivileged sandbox
+# ---------------------------------------------------------------------------
+
+
+def adapter_build_sandbox(ctx: PipelineContext) -> PhaseResult:
+    root_value = (ctx.evidence.get("download") or {}).get("root") or (
+        ctx.evidence.get("inspect") or {}
+    ).get("root")
+    if not root_value:
+        return _result(
+            7,
+            False,
+            {
+                "error": "no inspected root available for sandbox",
+                "unprivileged": False,
+            },
+        )
+    uid = os.geteuid() if hasattr(os, "geteuid") else -1
+    if uid == 0:
+        return _result(
+            7,
+            False,
+            {
+                "error": "refusing to build sandbox as root (privileged)",
+                "uid": uid,
+                "unprivileged": False,
+            },
+        )
+    try:
+        sandbox = Sandbox(Path(root_value))
+    except SandboxError as exc:
+        return _result(
+            7,
+            False,
+            {
+                "error": f"sandbox setup failed: {exc}",
+                "uid": uid,
+                "unprivileged": False,
+            },
+        )
+    workdir = Path(ctx.workdir).resolve()
+    scratch = sandbox.scratch
+    if scratch == workdir or workdir in scratch.parents:
+        sandbox.destroy()
+        return _result(
+            7,
+            False,
+            {
+                "error": "sandbox scratch must live outside the workdir",
+                "uid": uid,
+                "unprivileged": False,
+            },
+        )
+    if "network" in sandbox.profile_text.lower():
+        sandbox.destroy()
+        return _result(
+            7,
+            False,
+            {
+                "error": "sandbox profile must deny network",
+                "uid": uid,
+                "unprivileged": False,
+            },
+        )
+    sandbox_exec_available = Path(sandbox.sandbox_exec).exists()
+    evidence = {
+        "sandbox": sandbox,
+        "scratch": str(scratch),
+        "root": str(sandbox.root),
+        "work": str(sandbox.work),
+        "profile_path": str(sandbox.profile_path),
+        "sandbox_exec": sandbox.sandbox_exec,
+        "sandbox_exec_available": sandbox_exec_available,
+        "limits": sandbox.limits.to_dict(),
+        "uid": uid,
+        "unprivileged": True,
+        "network": "denied",
+        "writes": "scratch-only",
+        "read_only_copy": True,
+    }
+    if not sandbox_exec_available:
+        evidence["error"] = (
+            f"sandbox-exec binary not found: {sandbox.sandbox_exec}"
+        )
+    return _result(7, sandbox_exec_available, evidence)
+
+
+# ---------------------------------------------------------------------------
+# Phase 8: trusted allowlisted test execution inside the sandbox
+# ---------------------------------------------------------------------------
+
+
+def build_test_commands(inventory: list, root: Path | str) -> list[dict]:
+    """Builds unittest discover commands only from our own inspection inventory.
+
+    Only ``test_*.py`` files are eligible; install scripts, build scripts, package
+    manager hooks and symlinks are never turned into commands.
+    """
+    root_path = Path(root)
+    commands: list[dict] = []
+    for entry in inventory or []:
+        if not isinstance(entry, dict):
+            continue
+        rel = entry.get("path")
+        if not isinstance(rel, str) or not rel:
+            continue
+        posix_path = PurePosixPath(rel)
+        if posix_path.is_absolute() or any(
+            part == ".." for part in posix_path.parts
+        ):
+            continue
+        if entry.get("symlink"):
+            continue
+        name = posix_path.name
+        if not (name.startswith("test_") and name.endswith(".py")):
+            continue
+        if any(part in EXCLUDED_TEST_DIRS for part in posix_path.parts[:-1]):
+            continue
+        parent_rel = posix_path.parent
+        if str(parent_rel) in (".", ""):
+            parent_dir = root_path
+        else:
+            parent_dir = root_path / Path(*parent_rel.parts)
+        argv = [
+            sys.executable,
+            "-m",
+            "unittest",
+            "discover",
+            "-s",
+            str(parent_dir),
+            "-p",
+            name,
+        ]
+        commands.append(
+            {
+                "path": rel,
+                "pattern": name,
+                "directory": str(parent_dir),
+                "argv": argv,
+            }
+        )
+    commands.sort(key=lambda command: command["path"])
+    return commands[:MAX_TEST_COMMANDS]
+
+
+def secret_env_keys(env: dict) -> list[str]:
+    return sorted(
+        str(key) for key in env if SECRET_ENV_RE.search(str(key))
+    )
+
+
+def _tail(text: Any, limit: int = 4000) -> str:
+    value = text if isinstance(text, str) else str(text or "")
+    return value[-limit:]
+
+
+def adapter_run_tests(ctx: PipelineContext) -> PhaseResult:
+    sandbox = (ctx.evidence.get("build_sandbox") or {}).get("sandbox")
+    if sandbox is None:
+        return _result(
+            8,
+            False,
+            {
+                "error": "sandbox was not built",
+                "no_secrets": False,
+                "commands": [],
+                "results": [],
+            },
+        )
+    try:
+        env = dict(sandbox.env())
+    except Exception as exc:
+        return _result(
+            8,
+            False,
+            {
+                "error": f"cannot read sandbox environment: {type(exc).__name__}: {exc}",
+                "no_secrets": False,
+                "commands": [],
+                "results": [],
+            },
+        )
+    leaked = secret_env_keys(env)
+    if leaked:
+        return _result(
+            8,
+            False,
+            {
+                "error": "secret-like environment keys present in sandbox environment",
+                "secret_env_keys": leaked,
+                "no_secrets": False,
+                "commands": [],
+                "results": [],
+            },
+        )
+    inventory = (ctx.evidence.get("inspect") or {}).get("inventory") or []
+    commands = build_test_commands(inventory, Path(sandbox.root))
+    results: list[dict] = []
+    for command in commands:
+        try:
+            outcome = sandbox.run(command["argv"], timeout=TEST_TIMEOUT_SECONDS)
+        except Exception as exc:
+            results.append(
+                {
+                    "argv": [str(part) for part in command["argv"]],
+                    "path": command["path"],
+                    "exit_code": None,
+                    "timed_out": False,
+                    "stdout": "",
+                    "stderr": f"sandbox error: {type(exc).__name__}: {exc}",
+                    "error": True,
+                }
+            )
+            continue
+        results.append(
+            {
+                "argv": [
+                    str(part)
+                    for part in getattr(outcome, "argv", command["argv"])
+                ],
+                "path": command["path"],
+                "exit_code": getattr(outcome, "exit_code", None),
+                "timed_out": bool(getattr(outcome, "timed_out", False)),
+                "stdout": _tail(getattr(outcome, "stdout", "")),
+                "stderr": _tail(getattr(outcome, "stderr", "")),
+            }
+        )
+    if results:
+        passed_tests = all(
+            result["exit_code"] == 0
+            and not result["timed_out"]
+            and not result.get("error")
+            for result in results
+        )
+    else:
+        passed_tests = True
+    evidence = {
+        "commands": commands,
+        "results": results,
+        "env_keys": sorted(env),
+        "no_secrets": True,
+        "passed_tests": passed_tests,
+        "trusted_runner": [sys.executable, "-m", "unittest", "discover"],
+        "timeout_seconds": TEST_TIMEOUT_SECONDS,
+    }
+    if not passed_tests:
+        evidence["error"] = "one or more allowlisted test commands failed"
+    return _result(8, passed_tests, evidence)
+
+
+# ---------------------------------------------------------------------------
+# Phase 9: verify all evidence and return the final verdict
+# ---------------------------------------------------------------------------
+
+
+def adapter_verify_outputs(ctx: PipelineContext) -> PhaseResult:
+    evidence = ctx.evidence
+    download = evidence.get("download") or {}
+    inspect_evidence = evidence.get("inspect") or {}
+    scan = evidence.get("scan") or {}
+    dependency = evidence.get("dependency_review") or {}
+    sandbox_evidence = evidence.get("build_sandbox") or {}
+    run_tests = evidence.get("run_tests") or {}
+    phase_conditions = list(evidence.get("phase_conditions") or [])
+    checks: list[dict] = []
+
+    expected_specs = PHASES[:8]
+    recorded_conditions = [entry.get("condition") for entry in phase_conditions]
+    recorded_numbers = [entry.get("number") for entry in phase_conditions]
+    conditions_ok = (
+        recorded_conditions == [spec.condition_to_advance for spec in expected_specs]
+        and recorded_numbers == [spec.number for spec in expected_specs]
+        and all(entry.get("passed") is True for entry in phase_conditions)
+    )
+    checks.append(
+        {
+            "name": "phase_conditions",
+            "ok": bool(conditions_ok),
+            "detail": f"{len(phase_conditions)} of 8 earlier conditions recorded and passed",
+        }
+    )
+
+    candidate_commit = (
+        ctx.candidate.commit.lower()
+        if isinstance(ctx.candidate.commit, str)
+        else ""
+    )
+    commit = str(download.get("commit") or "")
+    commit_ok = is_pinned_commit(commit) and commit == candidate_commit
+    checks.append(
+        {
+            "name": "commit_pinned",
+            "ok": commit_ok,
+            "detail": f"commit {commit or 'missing'} pinned at candidate commit",
+        }
+    )
+
+    recorded_sha = str(download.get("tarball_sha256") or "")
+    tarball_path_value = download.get("tarball_path")
+    integrity_ok = False
+    integrity_detail = "tarball sha256 missing"
+    if SHA256_RE.fullmatch(recorded_sha) and tarball_path_value:
+        try:
+            actual = hashlib.sha256(
+                Path(str(tarball_path_value)).read_bytes()
+            ).hexdigest()
+        except OSError as exc:
+            integrity_detail = f"cannot read tarball: {exc}"
+        else:
+            integrity_ok = actual == recorded_sha
+            integrity_detail = (
+                "sha256 matches downloaded tarball"
+                if integrity_ok
+                else f"sha256 mismatch: {actual} != {recorded_sha}"
+            )
+    checks.append(
+        {
+            "name": "tarball_integrity",
+            "ok": integrity_ok,
+            "detail": integrity_detail,
+        }
+    )
+
+    checks.append(
+        {
+            "name": "inspection_no_execution",
+            "ok": inspect_evidence.get("no_execution") is True,
+            "detail": "inspection performed without executing repository code",
+        }
+    )
+
+    gate = scan.get("gate") or {}
+    scanners = scan.get("scanners")
+    gate_ok = (
+        gate.get("allow") is True
+        and scan.get("analysis_completed") is True
+        and isinstance(scanners, list)
+    )
+    checks.append(
+        {
+            "name": "gate_decision",
+            "ok": gate_ok,
+            "detail": f"gate allow={gate.get('allow')!r}",
+        }
+    )
+
+    blocking = dependency.get("blocking") or []
+    dependency_ok = dependency.get("assessed") is True and blocking == []
+    checks.append(
+        {
+            "name": "dependency_review",
+            "ok": dependency_ok,
+            "detail": f"assessed={dependency.get('assessed')!r}, blocking={len(blocking)}",
+        }
+    )
+
+    sandbox_ok = (
+        sandbox_evidence.get("unprivileged") is True
+        and sandbox_evidence.get("network") == "denied"
+    )
+    checks.append(
+        {
+            "name": "sandbox_unprivileged",
+            "ok": sandbox_ok,
+            "detail": "unprivileged sandbox with network denied",
+        }
+    )
+
+    test_results = run_tests.get("results") or []
+    tests_ok = run_tests.get("no_secrets") is True and all(
+        result.get("exit_code") == 0 and not result.get("timed_out")
+        for result in test_results
+    )
+    checks.append(
+        {
+            "name": "tests",
+            "ok": tests_ok,
+            "detail": f"{len(test_results)} allowlisted test commands, all passed={tests_ok}",
+        }
+    )
+
+    all_ok = all(check["ok"] for check in checks)
+    verdict_label = "Evidence verified" if all_ok else "Evidence not verified"
+    recorded_by_number = {
+        entry.get("number"): entry for entry in phase_conditions
+    }
+    conditions = []
+    for spec in PHASES:
+        if spec.number == 9:
+            ok = all_ok
+        else:
+            entry = recorded_by_number.get(spec.number)
+            ok = (
+                entry is not None
+                and entry.get("passed") is True
+                and entry.get("condition") == spec.condition_to_advance
+            )
+        conditions.append(
+            {
+                "number": spec.number,
+                "name": spec.name,
+                "condition": spec.condition_to_advance,
+                "ok": bool(ok),
+            }
+        )
+    verdict = {
+        "verdict": verdict_label,
+        "ok": all_ok,
+        "checks": checks,
+        "checks_failed": [check["name"] for check in checks if not check["ok"]],
+        "conditions": conditions,
+        "commit": commit,
+        "tarball_sha256": recorded_sha,
+    }
+    return _result(9, all_ok, verdict)
+
+
+# ---------------------------------------------------------------------------
+# Adapter bundle
+# ---------------------------------------------------------------------------
+
+
+def default_adapters() -> PhaseAdapters:
+    return PhaseAdapters(
+        search=adapter_search,
+        verify=adapter_verify,
+        download=adapter_download,
+        inspect=adapter_inspect,
+        static_scan=adapter_static_scan,
+        dependency_review=adapter_dependency_review,
+        build_sandbox=adapter_build_sandbox,
+        run_tests=adapter_run_tests,
+        verify_outputs=adapter_verify_outputs,
+    )
