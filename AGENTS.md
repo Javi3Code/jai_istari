@@ -79,6 +79,8 @@ isolated sandbox.
 - No remote is added unless the user asks.
 - One commit per reviewable unit; commit only the paths that unit touched.
 - Never commit another unit's work in progress.
+- Work on `main` by default; create a branch only for parallelization (parallel work units or
+  isolated worktrees), and merge it back to `main` when the parallel work completes.
 
 ## Routing
 
