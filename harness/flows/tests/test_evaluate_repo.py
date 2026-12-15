@@ -392,6 +392,23 @@ class TestRenderEvidence(unittest.TestCase):
         self.assertIn("ModuleNotFoundError: No module named '_tkinter'", row[0])
         self.assertIn("FAILED (errors=1)", row[0])
 
+    def test_limitation_claim_requires_positive_allowlist_result(self):
+        claim = "only allowlisted `python -m unittest discover` commands ran inside"
+
+        def render(report):
+            return evaluate_repo.render_evidence(
+                report, command="cmd", scanner_versions={}, generated_at="2026-12-15T12:00:00Z"
+            )
+
+        self.assertIn(claim, render(sample_report()))
+        bad = sample_report()
+        bad["evidence"]["run_tests"]["results"][0]["argv"] = [
+            "/usr/bin/sandbox-exec", "-f", "/tmp/x/sandbox.sb", "/bin/sh", "-c", "install.sh"
+        ]
+        self.assertNotIn(claim, render(bad)); self.assertIn("Unverified", render(bad))
+        leaky = sample_report(); leaky["evidence"]["run_tests"]["no_secrets"] = False
+        self.assertNotIn(claim, render(leaky)); self.assertIn("Unverified", render(leaky))
+
     def test_partial_report_does_not_claim_unobserved_invariants(self):
         report = sample_report(phase_count=5, fail_at=5)
         text = evaluate_repo.render_evidence(

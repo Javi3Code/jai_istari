@@ -379,8 +379,11 @@ def _limitations(report: dict) -> list[str]:
         "- Phase 1 (search) is deterministic repository-URL identification that records "
         "the query; the GitHub Search API is not called by the adapter."
     )
-    run_tests = _evidence_by_key(report).get("run_tests") or {}
-    if isinstance(run_tests, dict) and run_tests:
+    rt = _evidence_by_key(report).get("run_tests") or {}
+    sandbox = _evidence_by_key(report).get("build_sandbox") or {}
+    allow = _allowlisted_commands(rt) if isinstance(rt, dict) and rt else None
+    network = sandbox.get("network") if isinstance(sandbox, dict) else None
+    if allow and rt.get("no_secrets") is True and network == "denied":
         lines.append(
             "- No `install.sh`, `setup.py`, `npm install`, build script or Git hook was "
             "executed; only allowlisted `python -m unittest discover` commands ran inside "
@@ -388,9 +391,8 @@ def _limitations(report: dict) -> list[str]:
         )
     else:
         lines.append(
-            "- Phase 8 (run tests) did not run: no allowlisted unittest command, "
-            "`install.sh`, `setup.py`, `npm install`, build script or Git hook was executed "
-            "in this flow."
+            f"- Unverified: allowlist=`{allow}`, network=`{network}`; no install-script, "
+            "Git-hook or allowlist invariant is claimed."
         )
     return lines
 

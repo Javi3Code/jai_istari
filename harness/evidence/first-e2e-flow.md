@@ -1,6 +1,6 @@
 # First end-to-end flow — mdshamsad1996/python-unittest-mocking-classroom@ffa14432bb7a130d1ac9caac4f75ecd7f314e933
 
-- Generated (UTC): 2026-12-15T20:29:51Z
+- Generated (UTC): 2026-12-15T21:04:42Z
 - Candidate: `mdshamsad1996/python-unittest-mocking-classroom` at commit `ffa14432bb7a130d1ac9caac4f75ecd7f314e933`
 - Query: `python-unittest-mocking-classroom Calculator`
 - Pipeline result: PASSED (9/9 phases executed)
@@ -47,8 +47,8 @@ python3 -m harness.flows.evaluate_repo --owner mdshamsad1996 --repo python-unitt
 - writes: `scratch-only`
 - read-only copy: `True`
 - sandbox-exec: `/usr/bin/sandbox-exec` (available: `True`)
-- scratch: `/private/var/folders/4g/9022lncs76v3v36wn__n5pyh0000gn/T/gp3YaqKB/gaOiOTtx/gandalf-sandbox-ebv3yker`
-- profile: `/private/var/folders/4g/9022lncs76v3v36wn__n5pyh0000gn/T/gp3YaqKB/gaOiOTtx/gandalf-sandbox-ebv3yker/sandbox.sb`
+- scratch: `/private/var/folders/4g/9022lncs76v3v36wn__n5pyh0000gn/T/gp3YaqKB/ga9E1GvW/gandalf-sandbox-kk82ic23`
+- profile: `/private/var/folders/4g/9022lncs76v3v36wn__n5pyh0000gn/T/gp3YaqKB/ga9E1GvW/gandalf-sandbox-kk82ic23/sandbox.sb`
 - limits: cpu=30s, address_space=4294967296 bytes, file_size=67108864 bytes, wall=30s
 - sandbox scratch removed after run: `True`
 - workdir removed after run: `True`
@@ -58,7 +58,7 @@ python3 -m harness.flows.evaluate_repo --owner mdshamsad1996 --repo python-unitt
 - Allowlisted test commands: `1`
 - Tests reported by unittest: `2`
 - `tests/test_calculator.py`: exit_code=`0`, Ran 2 tests, OK
-- argv: `/usr/bin/sandbox-exec -f /private/var/folders/4g/9022lncs76v3v36wn__n5pyh0000gn/T/gp3YaqKB/gaOiOTtx/gandalf-sandbox-ebv3yker/sandbox.sb /opt/homebrew/opt/python@3.15/bin/python3.15 -m unittest discover -s /private/var/folders/4g/9022lncs76v3v36wn__n5pyh0000gn/T/gp3YaqKB/gaOiOTtx/gandalf-sandbox-ebv3yker/repo/tests -p test_calculator.py`
+- argv: `/usr/bin/sandbox-exec -f /private/var/folders/4g/9022lncs76v3v36wn__n5pyh0000gn/T/gp3YaqKB/ga9E1GvW/gandalf-sandbox-kk82ic23/sandbox.sb /opt/homebrew/opt/python@3.15/bin/python3.15 -m unittest discover -s /private/var/folders/4g/9022lncs76v3v36wn__n5pyh0000gn/T/gp3YaqKB/ga9E1GvW/gandalf-sandbox-kk82ic23/repo/tests -p test_calculator.py`
 - stderr tail: `.. ---------------------------------------------------------------------- Ran 2 tests in 0.000s OK`
 - no_secrets: `True`
 - passed_tests: `True`
