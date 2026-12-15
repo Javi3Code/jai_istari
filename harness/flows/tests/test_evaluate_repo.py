@@ -438,6 +438,224 @@ class TestRenderEvidence(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertIn("a \\| b", rows[0])
 
+    def test_allowlist_accepts_legitimate_paths_and_patterns_containing_pip_or_make(self):
+        report = sample_report()
+        allowlisted_argv = [
+            "/usr/bin/python3",
+            "-m",
+            "unittest",
+            "discover",
+            "-s",
+            "/tmp/gandalf-sandbox-x/repo/pip_tests",
+            "-p",
+            "test_make_pip.py",
+        ]
+        report["evidence"]["run_tests"]["commands"][0]["argv"] = list(
+            allowlisted_argv
+        )
+        report["evidence"]["run_tests"]["results"][0]["argv"] = [
+            "/usr/bin/sandbox-exec",
+            "-f",
+            "/tmp/gandalf-sandbox-x/sandbox.sb",
+            *allowlisted_argv,
+        ]
+        text = evaluate_repo.render_evidence(
+            report, command="cmd", scanner_versions={}, generated_at="2026-12-15T12:00:00Z"
+        )
+        self.assertIn(
+            "Only trusted allowlisted unittest commands inside sandbox-exec: `True`",
+            text,
+        )
+        self.assertIn(
+            "only allowlisted `python -m unittest discover` commands ran inside", text
+        )
+        self.assertNotIn("Unverified", text)
+
+    def test_rejects_non_allowlisted_argv_shapes(self):
+        render = lambda report: evaluate_repo.render_evidence(
+            report, command="cmd", scanner_versions={}, generated_at="2026-12-15T12:00:00Z"
+        )
+        bad_argvs = (
+            ["/bin/sh", "-c", "install.sh"],
+            [
+                "/usr/bin/sandbox-exec",
+                "-f",
+                "/tmp/x/sandbox.sb",
+                "/bin/sh",
+                "-c",
+                "install.sh",
+            ],
+            ["/usr/bin/python3", "-m", "pip", "install", "requests"],
+            ["/bin/make"],
+            ["/usr/bin/python3", "setup.py", "install"],
+            ["/usr/bin/npm", "install"],
+            [
+                "/usr/bin/python3",
+                "-m",
+                "unittest",
+                "discover",
+                "-s",
+                "/tmp/x",
+                "-p",
+                "test_x.py",
+                "-k",
+                "pip",
+            ],
+            [
+                "/usr/bin/sandbox-exec",
+                "-f",
+                "/tmp/x/sandbox.sb",
+                "/usr/bin/python3",
+                "-m",
+                "unittest",
+                "discover",
+                "-s",
+                "/tmp/x",
+                "-p",
+                "test_x.py",
+                "extra",
+            ],
+            "python3 -m unittest discover -s /tmp/x -p test_x.py",
+            [],
+        )
+        for bad_argv in bad_argvs:
+            report = sample_report()
+            report["evidence"]["run_tests"]["results"][0]["argv"] = bad_argv
+            text = render(report)
+            with self.subTest(argv=bad_argv):
+                self.assertIn(
+                    "Only trusted allowlisted unittest commands inside sandbox-exec: `False`",
+                    text,
+                )
+                self.assertIn(
+                    "No install/build script or Git hook executed: `False`", text
+                )
+                self.assertNotIn(
+                    "only allowlisted `python -m unittest discover` commands ran inside",
+                    text,
+                )
+                self.assertIn("Unverified", text)
+
+    def test_unwrapped_argv_is_never_reported_as_sandbox_wrapped(self):
+        report = sample_report()
+        text = evaluate_repo.render_evidence(
+            report, command="cmd", scanner_versions={}, generated_at="2026-12-15T12:00:00Z"
+        )
+        self.assertNotIn(
+            "Only trusted allowlisted unittest commands inside sandbox-exec: `True`",
+            text,
+        )
+        self.assertIn(
+            "Only trusted allowlisted unittest commands inside sandbox-exec: `False` "
+            "(allowlist result: `True`).",
+            text,
+        )
+        self.assertIn("(sandbox-wrapped argv: `False`).", text)
+        self.assertIn(
+            "only allowlisted `python -m unittest discover` commands ran inside", text
+        )
+
+    def test_phase_8_summary_aggregates_every_test_result(self):
+        report = sample_report()
+        rt = report["phases"][7]["evidence"]
+        argv = rt["results"][0]["argv"]
+        rt["results"].append(
+            {
+                "argv": list(argv),
+                "path": "tests/test_broken.py",
+                "exit_code": 1,
+                "timed_out": False,
+                "stdout": "",
+                "stderr": "Ran 1 test in 0.001s\n\nFAILED (failures=1)\n",
+            }
+        )
+        rt["results"].append(
+            {
+                "argv": list(argv),
+                "path": "tests/test_hang.py",
+                "exit_code": None,
+                "timed_out": True,
+                "stdout": "",
+                "stderr": "Ran 1 test in 30.000s\n",
+            }
+        )
+        text = evaluate_repo.render_evidence(
+            report, command="cmd", scanner_versions={}, generated_at="2026-12-15T12:00:00Z"
+        )
+        rows = [line for line in text.splitlines() if line.startswith("| 8 |")]
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertIn("tests_ran=5", row)
+        self.assertIn("1/3 OK", row)
+        self.assertIn("FAILED (exit 1)", row)
+        self.assertIn("timed out", row)
+        self.assertNotIn("outcome=OK;", row)
+        self.assertNotIn("outcome=OK (", row)
+
+    def test_all_passing_results_keep_an_ok_summary(self):
+        report = sample_report()
+        single = evaluate_repo.render_evidence(
+            report, command="cmd", scanner_versions={}, generated_at="2026-12-15T12:00:00Z"
+        )
+        single_rows = [line for line in single.splitlines() if line.startswith("| 8 |")]
+        self.assertEqual(len(single_rows), 1)
+        self.assertIn("outcome=OK (1/1)", single_rows[0])
+        rt = report["phases"][7]["evidence"]
+        argv = rt["results"][0]["argv"]
+        rt["results"].append(
+            {
+                "argv": list(argv),
+                "path": "tests/test_second.py",
+                "exit_code": 0,
+                "timed_out": False,
+                "stdout": "",
+                "stderr": "Ran 2 tests in 0.001s\n\nOK\n",
+            }
+        )
+        text = evaluate_repo.render_evidence(
+            report, command="cmd", scanner_versions={}, generated_at="2026-12-15T12:00:00Z"
+        )
+        rows = [line for line in text.splitlines() if line.startswith("| 8 |")]
+        self.assertEqual(len(rows), 1)
+        self.assertIn("outcome=OK (2/2)", rows[0])
+        self.assertIn("tests_ran=5", rows[0])
+
+    def test_title_is_generic_and_overridable(self):
+        report = sample_report()
+        text = evaluate_repo.render_evidence(
+            report, command="cmd", scanner_versions={}, generated_at="2026-12-15T12:00:00Z"
+        )
+        self.assertEqual(
+            text.splitlines()[0],
+            f"# Repository evaluation — octocat/Hello-World@{COMMIT}",
+        )
+        self.assertNotIn("First end-to-end flow", text)
+        custom = evaluate_repo.render_evidence(
+            report,
+            command="cmd",
+            title="Custom evaluation title",
+            scanner_versions={},
+            generated_at="2026-12-15T12:00:00Z",
+        )
+        self.assertEqual(custom.splitlines()[0], "# Custom evaluation title")
+        self.assertNotIn("First end-to-end flow", custom)
+
+    def test_claims_absent_when_run_tests_present_but_argv_malformed(self):
+        report = sample_report()
+        report["evidence"]["run_tests"]["results"][0]["argv"] = None
+        report["evidence"]["run_tests"]["commands"][0]["argv"] = ["python3", "-m", "unittest", "discover"]
+        text = evaluate_repo.render_evidence(
+            report, command="cmd", scanner_versions={}, generated_at="2026-12-15T12:00:00Z"
+        )
+        self.assertIn("Unverified: allowlist=`False`", text)
+        self.assertIn(
+            "Only trusted allowlisted unittest commands inside sandbox-exec: `False`",
+            text,
+        )
+        self.assertNotIn(
+            "only allowlisted `python -m unittest discover` commands ran inside", text
+        )
+
 
 class TestRunEvaluation(unittest.TestCase):
     def setUp(self):
@@ -493,6 +711,90 @@ class TestRunEvaluation(unittest.TestCase):
             result = evaluate_repo.run_evaluation(candidate, adapters=adapters)
         self.assertFalse(result.passed)
         self.assertEqual(len(result.phases), 1)
+        self.assertFalse(workdir.exists())
+
+    def _candidate(self):
+        return Candidate(owner="octocat", repo="Hello-World", commit=COMMIT, query="q")
+
+    def test_cleans_up_when_pipeline_is_interrupted_after_phase_7(self):
+        scratch = self.base / "gandalf-sandbox-interrupt"
+        (scratch / "work").mkdir(parents=True)
+        sandbox = FakeSandbox(scratch)
+        adapters = fake_adapters({"sandbox": sandbox})
+
+        def interrupt(ctx):
+            raise KeyboardInterrupt("interrupted mid-run")
+
+        adapters.run_tests = interrupt
+        workdir = self.base / "gandalf-flow-interrupt"
+        workdir.mkdir()
+        with mock.patch.object(
+            evaluate_repo.tempfile, "mkdtemp", return_value=str(workdir)
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                evaluate_repo.run_evaluation(self._candidate(), adapters=adapters)
+        self.assertTrue(sandbox.destroyed)
+        self.assertFalse(scratch.exists())
+        self.assertFalse(workdir.exists())
+
+    def test_removes_owned_workdir_when_pipeline_raises(self):
+        workdir = self.base / "gandalf-flow-raise"
+        workdir.mkdir()
+        with mock.patch.object(
+            evaluate_repo.tempfile, "mkdtemp", return_value=str(workdir)
+        ), mock.patch.object(
+            evaluate_repo.Pipeline, "run", side_effect=RuntimeError("boom")
+        ):
+            with self.assertRaises(RuntimeError):
+                evaluate_repo.run_evaluation(
+                    self._candidate(), adapters=fake_adapters()
+                )
+        self.assertFalse(workdir.exists())
+
+    def test_destroy_exception_does_not_mask_pipeline_outcome(self):
+        class ExplodingSandbox(FakeSandbox):
+            def destroy(self):
+                self.destroyed = True
+                raise RuntimeError("destroy failed")
+
+        scratch = self.base / "gandalf-sandbox-explode"
+        (scratch / "work").mkdir(parents=True)
+        sandbox = ExplodingSandbox(scratch)
+        workdir = self.base / "gandalf-flow-explode"
+        workdir.mkdir()
+        with mock.patch.object(
+            evaluate_repo.tempfile, "mkdtemp", return_value=str(workdir)
+        ):
+            result = evaluate_repo.run_evaluation(
+                self._candidate(), adapters=fake_adapters({"sandbox": sandbox})
+            )
+        self.assertTrue(result.passed)
+        self.assertTrue(sandbox.destroyed)
+        self.assertFalse(workdir.exists())
+
+    def test_destroy_exception_does_not_mask_pipeline_interruption(self):
+        class ExplodingSandbox(FakeSandbox):
+            def destroy(self):
+                self.destroyed = True
+                raise RuntimeError("destroy failed")
+
+        scratch = self.base / "gandalf-sandbox-explode-interrupt"
+        (scratch / "work").mkdir(parents=True)
+        sandbox = ExplodingSandbox(scratch)
+        adapters = fake_adapters({"sandbox": sandbox})
+
+        def interrupt(ctx):
+            raise KeyboardInterrupt("interrupted mid-run")
+
+        adapters.run_tests = interrupt
+        workdir = self.base / "gandalf-flow-explode-interrupt"
+        workdir.mkdir()
+        with mock.patch.object(
+            evaluate_repo.tempfile, "mkdtemp", return_value=str(workdir)
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                evaluate_repo.run_evaluation(self._candidate(), adapters=adapters)
+        self.assertTrue(sandbox.destroyed)
         self.assertFalse(workdir.exists())
 
 
@@ -604,6 +906,32 @@ class TestCli(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(runner.call_args.args[0].query, "")
         self.assertEqual(json.loads(stdout.getvalue()), sample_report())
+
+    def test_evidence_title_option_overrides_derived_title(self):
+        evidence_path = self.base / "evidence.md"
+        with mock.patch.object(
+            evaluate_repo, "run_evaluation", return_value=self._fake_result(True)
+        ), mock.patch.object(
+            evaluate_repo, "probe_scanner_versions", return_value={}
+        ), redirect_stdout(io.StringIO()):
+            code = evaluate_repo.main(
+                [
+                    "--owner",
+                    "octocat",
+                    "--repo",
+                    "Hello-World",
+                    "--commit",
+                    COMMIT,
+                    "--evidence",
+                    str(evidence_path),
+                    "--title",
+                    "Pinned evaluation run",
+                ]
+            )
+        self.assertEqual(code, 0)
+        markdown = evidence_path.read_text(encoding="utf-8")
+        self.assertEqual(markdown.splitlines()[0], "# Pinned evaluation run")
+        self.assertNotIn("First end-to-end flow", markdown)
 
 
 if __name__ == "__main__":

@@ -7,9 +7,11 @@ disposable sandbox and never writes secrets.
 
 CLI:
     python3 -m harness.flows.evaluate_repo --owner OWNER --repo REPO \
-        --commit SHA [--query QUERY] [--report PATH] [--evidence PATH]
+        --commit SHA [--query QUERY] [--report PATH] [--evidence PATH] \
+        [--title TITLE]
 
-Exit code 0 only when all nine phases pass.
+Exit code 0 only when all nine phases pass. The evidence title defaults to a
+neutral title derived from the candidate (owner/repo + pinned commit).
 """
 
 from __future__ import annotations
@@ -23,31 +25,26 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from dataclasses import replace
 from datetime import datetime
 from datetime import timezone
 from pathlib import Path
 from typing import Any
 
 from harness.deterministic.adapters import default_adapters, normalize_commit
-from harness.deterministic.models import Candidate, PipelineResult
+from harness.deterministic.models import Candidate, PhaseResult, PipelineResult
 from harness.deterministic.phases import PHASES
 from harness.deterministic.pipeline import PhaseAdapters, Pipeline
 
 SCANNER_NAMES = ("semgrep", "gitleaks", "trivy")
+# Homebrew first on purpose: this host is macOS, where the priority-stack scanners
+# (semgrep, gitleaks, trivy) are installed through Homebrew. Apple Silicon keeps
+# them in /opt/homebrew/bin and Intel in /usr/local/bin, so both precede the
+# system paths (/usr/bin, /bin, /usr/sbin, /sbin) that stay as fallback.
 DEFAULT_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 RAN_RE = re.compile(r"Ran (\d+) tests?")
-FORBIDDEN_COMMAND_TOKENS = (
-    "install.sh",
-    "setup.py",
-    "setup.cfg",
-    "npm",
-    "yarn",
-    "pnpm",
-    "pip",
-    "make",
-    ".githooks",
-    ".husky",
-)
+PYTHON_BASENAME_RE = re.compile(r"python3?(\.\d+)?")
+SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 
 
 # ---------------------------------------------------------------------------
@@ -63,25 +60,46 @@ def run_evaluation(
     """Runs the pipeline for one candidate and destroys the disposable sandbox.
 
     When ``workdir`` is not supplied the driver owns a fresh system-temp workdir
-    and removes it after the run. The disposable sandbox scratch is always
-    destroyed, whether the pipeline passes or fails.
+    and removes it after the run. Cleanup is failure-safe: the sandbox built in
+    phase 7 is destroyed and the owned workdir removed even when the pipeline
+    raises or is interrupted. A ``destroy()`` failure is swallowed so it never
+    masks the pipeline outcome and never skips workdir removal.
     """
     owns_workdir = workdir is None
     if owns_workdir:
         workdir_path = Path(tempfile.mkdtemp(prefix="gandalf-flow-"))
     else:
         workdir_path = Path(workdir)
-    result: PipelineResult | None = None
+    base_adapters = adapters if adapters is not None else default_adapters()
+    sandboxes: list[Any] = []
+    original_build_sandbox = base_adapters.build_sandbox
+
+    def build_sandbox_with_capture(ctx: Any) -> Any:
+        phase_result = original_build_sandbox(ctx)
+        if isinstance(phase_result, PhaseResult):
+            evidence = (
+                phase_result.evidence
+                if isinstance(phase_result.evidence, dict)
+                else {}
+            )
+            sandbox = evidence.get("sandbox")
+            if sandbox is not None:
+                sandboxes.append(sandbox)
+        return phase_result
+
+    pipeline_adapters = replace(base_adapters, build_sandbox=build_sandbox_with_capture)
     try:
-        pipeline = Pipeline(adapters or default_adapters())
-        result = pipeline.run(candidate, workdir=workdir_path)
-        return result
+        pipeline = Pipeline(pipeline_adapters)
+        return pipeline.run(candidate, workdir=workdir_path)
     finally:
-        sandbox = None
-        if result is not None:
-            sandbox = (result.evidence.get("build_sandbox") or {}).get("sandbox")
-        if sandbox is not None and hasattr(sandbox, "destroy"):
-            sandbox.destroy()
+        for sandbox in sandboxes:
+            destroy = getattr(sandbox, "destroy", None)
+            if callable(destroy):
+                try:
+                    destroy()
+                except Exception:
+                    # Cleanup is best effort and must not mask the pipeline outcome.
+                    pass
         if owns_workdir:
             shutil.rmtree(workdir_path, ignore_errors=True)
 
@@ -189,38 +207,108 @@ def _test_outcomes(run_tests: dict) -> tuple[int, list[dict]]:
     return total, outcomes
 
 
-def _argv_allowlisted(argv: Any) -> bool:
-    if not isinstance(argv, list):
-        return False
+def _aggregate_outcome(outcomes: list[dict]) -> str:
+    """Summarizes every phase-8 test outcome, never only the first."""
+    if not outcomes:
+        return "no commands"
+    counts: dict[str, int] = {}
+    for item in outcomes:
+        status = str(item.get("status") or "unknown")
+        counts[status] = counts.get(status, 0) + 1
+    if list(counts) == ["OK"]:
+        return f"OK ({counts['OK']}/{len(outcomes)})"
+    parts = ", ".join(f"{status} x{count}" for status, count in counts.items())
+    ok = counts.get("OK", 0)
+    return f"{ok}/{len(outcomes)} OK; {parts}"
+
+
+def _validate_argv(argv: Any) -> tuple[bool, bool]:
+    """Structurally validates one argv against the trusted unittest shape.
+
+    Returns ``(allowlisted, sandbox_wrapped)``. Only the exact shapes built by
+    the pipeline are accepted:
+
+        [python, "-m", "unittest", "discover", "-s", <dir>, "-p", <pattern>]
+        ["/usr/bin/sandbox-exec", "-f", <profile>.sb, <the above>]
+
+    Every element is checked positionally; no substring scan of the joined
+    command is performed, so a legitimate path or pattern containing ``pip`` or
+    ``make`` stays allowlisted. Anything else (``sh -c``, ``install.sh``,
+    ``setup.py``, ``npm install``, ``make``, extra arguments) is rejected.
+    """
+    if not isinstance(argv, list) or not argv:
+        return False, False
     parts = [str(part) for part in argv]
-    if parts and parts[0] == "/usr/bin/sandbox-exec":
-        if len(parts) < 7 or parts[1] != "-f":
-            return False
+    if any(not part for part in parts):
+        return False, False
+    wrapped = False
+    if parts[0] == SANDBOX_EXEC:
+        if len(parts) < 4 or parts[1] != "-f":
+            return False, False
         if not parts[2].endswith(".sb"):
-            return False
+            return False, False
+        wrapped = True
         parts = parts[3:]
-    if len(parts) < 4:
-        return False
-    if parts[1:4] != ["-m", "unittest", "discover"]:
-        return False
-    joined = " ".join(parts)
-    if any(token in joined for token in FORBIDDEN_COMMAND_TOKENS):
-        return False
-    return True
+    if len(parts) != 8:
+        return False, False
+    python, m_flag, module, verb, s_flag, directory, p_flag, pattern = parts
+    if not PYTHON_BASENAME_RE.fullmatch(python.rsplit("/", 1)[-1]):
+        return False, False
+    if [m_flag, module, verb] != ["-m", "unittest", "discover"]:
+        return False, False
+    if s_flag != "-s" or p_flag != "-p":
+        return False, False
+    if "/" in pattern or not pattern.endswith(".py") or "\x00" in directory:
+        return False, False
+    return True, wrapped
 
 
-def _allowlisted_commands(run_tests: dict) -> bool:
+def _argv_allowlisted(argv: Any) -> bool:
+    return _validate_argv(argv)[0]
+
+
+def _argv_sandbox_wrapped(argv: Any) -> bool:
+    allowlisted, wrapped = _validate_argv(argv)
+    return allowlisted and wrapped
+
+
+def _allowlist_status(run_tests: Any) -> tuple[bool, bool]:
+    """Returns ``(allowlisted, sandbox_wrapped)`` for the phase-8 test commands.
+
+    ``allowlisted`` requires every recorded command and result argv to match the
+    trusted unittest shape. ``sandbox_wrapped`` additionally requires recorded
+    result argv(s) and that every one is the ``sandbox-exec -f <profile>``
+    wrapped form, so an unwrapped argv is never reported as sandbox-wrapped
+    execution.
+    """
+    if not isinstance(run_tests, dict):
+        return False, False
     commands = run_tests.get("commands") or []
     results = run_tests.get("results") or []
     checked = list(commands) + list(results)
     if not checked:
-        return False
+        return False, False
+    allowlisted = True
     for command in checked:
         if not isinstance(command, dict):
-            return False
-        if not _argv_allowlisted(command.get("argv")):
-            return False
-    return True
+            allowlisted = False
+            continue
+        allowlisted = allowlisted and _argv_allowlisted(command.get("argv"))
+    wrapped = bool(results)
+    for result_item in results:
+        if not isinstance(result_item, dict):
+            wrapped = False
+            continue
+        wrapped = wrapped and _argv_sandbox_wrapped(result_item.get("argv"))
+    return allowlisted, wrapped
+
+
+def _allowlisted_commands(run_tests: dict) -> bool:
+    return _allowlist_status(run_tests)[0]
+
+
+def _sandbox_wrapped_commands(run_tests: dict) -> bool:
+    return _allowlist_status(run_tests)[1]
 
 
 def _phase_evidence_text(number: int, evidence: dict) -> str:
@@ -290,7 +378,7 @@ def _phase_evidence_text(number: int, evidence: dict) -> str:
         text = (
             f"commands={len(ev.get('commands') or [])}; "
             f"tests_ran={total}; "
-            f"outcome={outcomes[0]['status'] if outcomes else 'no commands'}; "
+            f"outcome={_aggregate_outcome(outcomes)}; "
             f"no_secrets={ev.get('no_secrets')}; "
             f"passed_tests={ev.get('passed_tests')}"
         )
@@ -381,18 +469,22 @@ def _limitations(report: dict) -> list[str]:
     )
     rt = _evidence_by_key(report).get("run_tests") or {}
     sandbox = _evidence_by_key(report).get("build_sandbox") or {}
-    allow = _allowlisted_commands(rt) if isinstance(rt, dict) and rt else None
+    if isinstance(rt, dict) and rt:
+        allow, wrapped = _allowlist_status(rt)
+    else:
+        allow, wrapped = None, None
     network = sandbox.get("network") if isinstance(sandbox, dict) else None
-    if allow and rt.get("no_secrets") is True and network == "denied":
+    if allow is True and rt.get("no_secrets") is True and network == "denied":
         lines.append(
             "- No `install.sh`, `setup.py`, `npm install`, build script or Git hook was "
             "executed; only allowlisted `python -m unittest discover` commands ran inside "
-            "the disposable sandbox."
+            f"the disposable sandbox (sandbox-wrapped argv: `{wrapped}`)."
         )
     else:
         lines.append(
-            f"- Unverified: allowlist=`{allow}`, network=`{network}`; no install-script, "
-            "Git-hook or allowlist invariant is claimed."
+            f"- Unverified: allowlist=`{allow}`, sandbox_wrapped=`{wrapped}`, "
+            f"network=`{network}`; no install-script, Git-hook or allowlist invariant "
+            "is claimed."
         )
     return lines
 
@@ -405,6 +497,7 @@ def render_evidence(
     report: dict,
     *,
     command: str,
+    title: str | None = None,
     scanner_versions: dict[str, str] | None = None,
     observations: dict[str, Any] | None = None,
     generated_at: str | None = None,
@@ -432,7 +525,8 @@ def render_evidence(
     }
 
     lines: list[str] = []
-    lines.append(f"# First end-to-end flow — {owner}/{repo}@{commit}")
+    heading = title or f"Repository evaluation — {owner}/{repo}@{commit}"
+    lines.append("# " + " ".join(str(heading).split()))
     lines.append("")
     lines.append(f"- Generated (UTC): {timestamp}")
     lines.append(f"- Candidate: `{owner}/{repo}` at commit `{commit}`")
@@ -596,10 +690,10 @@ def render_evidence(
     run_tests_present = isinstance(run_tests, dict) and bool(run_tests)
     sandbox_present = isinstance(sandbox, dict) and bool(sandbox)
     if run_tests_present:
-        allowlisted = _allowlisted_commands(run_tests)
+        allowlisted, sandbox_wrapped = _allowlist_status(run_tests)
         lines.append(
             "- Only trusted allowlisted unittest commands inside sandbox-exec: "
-            f"`{allowlisted}`."
+            f"`{sandbox_wrapped}` (allowlist result: `{allowlisted}`)."
         )
         lines.append(
             "- No install/build script or Git hook executed: "
@@ -666,6 +760,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--evidence", default=None, help="Optional path to write the Markdown evidence"
     )
+    parser.add_argument(
+        "--title",
+        default=None,
+        help=(
+            "Optional Markdown evidence title (defaults to a neutral title "
+            "derived from owner/repo and the pinned commit)"
+        ),
+    )
     return parser
 
 
@@ -711,6 +813,7 @@ def main(argv: list[str] | None = None) -> int:
         markdown = render_evidence(
             report,
             command=_command_line(argv),
+            title=args.title,
             scanner_versions=versions,
             observations=_observations(report),
         )
