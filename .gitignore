@@ -1,0 +1,16 @@
+# AI working documents (not tracked)
+docs/ai/
+
+# ODD handoffs / feature documents (not tracked)
+odd/
+
+# Project skills (not tracked)
+.agents/
+
+# macOS metadata
+.DS_Store
+
+# Editor noise
+*.swp
+.idea/
+.vscode/
