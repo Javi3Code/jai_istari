@@ -60,12 +60,17 @@ The probabilistic layer is an interface boundary, never an authority.
     runner. Same process-boundary rules as the deterministic layer: `shell=False`, a
     strict argv allowlist (only the four fixed jq filters and `yq -o=json .`), a
     scrubbed minimal environment, and no file writes outside an explicit `--output`
-    path (the flow creates no temporary files at all). A missing binary, a missing
-    input file, an empty file or malformed input is a graceful explicit skip with a
-    reason — never a clean claim: `coverage_complete` is true only when all three
-    scanners were provided and parsed OK. Gitleaks secret values are redacted
-    (`[REDACTED]`) and never carried into the document. It never changes any gate
-    decision or verdict.
+    path. A missing binary, a missing input file, an empty file, an input over the
+    documented size ceiling (`MAX_INPUT_BYTES`, 10 MiB) or malformed input is a graceful
+    explicit skip with a reason — never a clean claim: `coverage_complete` is true only
+    when all three scanners were provided and parsed OK. Gitleaks secret values are
+    redacted (`[REDACTED]`) across every carried finding field of every scanner and out
+    of any stderr-derived skip reason, and never carried into the document. The
+    `--output` write is guarded and atomic: it is refused when it collides with any
+    input path or would silently overwrite an existing file (unless `--force` is given),
+    and it is written via a sibling temp file plus rename inside the output directory,
+    so an interrupted write can never leave a truncated evidence artifact and no temp
+    file survives the run. It never changes any gate decision or verdict.
 - `evidence/` — recorded evidence of executed flows.
 
 ## Deterministic 9-phase protocol
@@ -128,7 +133,9 @@ never carried into evidence.
   no URLs, no network.
 - CLI: `python3 -m harness.flows.normalize_report [--semgrep PATH] [--gitleaks PATH]
   [--trivy PATH] [--title TITLE] [--generated-at ISO8601] [--format json|markdown]
-  [--output PATH]` — merge already-produced scanner JSON into one normalized
+  [--output PATH] [--force]` — merge already-produced scanner JSON into one normalized
   evidence document via the installed `jq`/`yq`; paths only, no fetching, no
-  network, no writes outside an explicit `--output` path; missing binaries or
+  network, no writes outside an explicit `--output` path (atomic sibling temp + rename;
+  refused on input-path collision or silent overwrite of an existing file unless
+  `--force`); inputs over the 10 MiB ceiling are explicit skips; missing binaries or
   malformed input are explicit skips, never clean claims.

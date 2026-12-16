@@ -334,6 +334,71 @@ class RealToolNormalizationTests(unittest.TestCase):
             document["generated_at"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$"
         )
 
+    def test_secret_values_are_redacted_across_every_finding_field(self):
+        # The same secret value appears in semgrep path/message, in the
+        # gitleaks description/file and in a trivy title. Every carried
+        # finding field must be redacted, not only the gitleaks description.
+        semgrep = {"results": [{
+            "check_id": "python.lang.security.audit.eval",
+            "path": f"app_{FAKE_SECRET}.py",
+            "start": {"line": 12},
+            "extra": {"severity": "ERROR", "message": f"eval with {FAKE_SECRET}"},
+        }]}
+        gitleaks = [{
+            "RuleID": "github-pat",
+            "Description": f"github-pat token {FAKE_SECRET} found",
+            "File": f"config_{FAKE_SECRET}.yml",
+            "StartLine": 3,
+            "Secret": FAKE_SECRET,
+        }]
+        trivy = {"Results": [{
+            "Target": "go.mod",
+            "Vulnerabilities": [{
+                "VulnerabilityID": "CVE-2024-0001",
+                "PkgName": "example.com/pkg",
+                "Severity": "HIGH",
+                "Title": f"bad {FAKE_SECRET}",
+            }],
+            "Secrets": [],
+            "Misconfigurations": [],
+        }]}
+        argv = [
+            "--semgrep", write_fixture(self.scratch, "s2.json", semgrep),
+            "--gitleaks", write_fixture(self.scratch, "g2.json", gitleaks),
+            "--trivy", write_fixture(self.scratch, "t2.json", trivy),
+            "--generated-at", GENERATED_AT,
+        ]
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            exit_code = normalize_report.main(argv)
+        self.assertEqual(exit_code, 0)
+        text = buffer.getvalue()
+        self.assertNotIn(FAKE_SECRET, text)
+        document = json.loads(text)
+        semgrep_finding = document["findings"]["semgrep"][0]
+        self.assertIn(normalize_report.REDACTED_PLACEHOLDER, semgrep_finding["message"])
+        self.assertIn(normalize_report.REDACTED_PLACEHOLDER, semgrep_finding["path"])
+        gitleaks_finding = document["findings"]["gitleaks"][0]
+        self.assertIn(normalize_report.REDACTED_PLACEHOLDER, gitleaks_finding["description"])
+        self.assertIn(normalize_report.REDACTED_PLACEHOLDER, gitleaks_finding["file"])
+        trivy_finding = document["findings"]["trivy"][0]
+        self.assertIn(normalize_report.REDACTED_PLACEHOLDER, trivy_finding["title"])
+
+    def test_oversized_input_is_explicit_skip_never_a_clean_claim(self):
+        huge = self.scratch / "huge.json"
+        huge.write_bytes(b"[" + b"x" * normalize_report.MAX_INPUT_BYTES)
+        argv = ["--semgrep", str(huge), "--generated-at", GENERATED_AT]
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            exit_code = normalize_report.main(argv)
+        self.assertEqual(exit_code, 0)
+        document = json.loads(buffer.getvalue())
+        entry = document["inputs"]["semgrep"]
+        self.assertEqual(entry["status"], "skipped")
+        self.assertIn("ceiling", entry["reason"])
+        self.assertFalse(document["coverage_complete"])
+        self.assertEqual(document["findings"]["semgrep"], [])
+
 
 class FakeRunnerTests(unittest.TestCase):
     """Process-boundary behavior with an injected runner (no real binaries)."""
@@ -472,6 +537,64 @@ class FakeRunnerTests(unittest.TestCase):
                 f"argv rejected: {argv!r}",
             )
 
+    def test_stderr_derived_skip_reason_is_scrubbed_of_known_secrets(self):
+        # Gitleaks extraction succeeds and carries the secret value; the
+        # trivy extraction then fails and its stderr (which echoes the same
+        # secret) becomes the skip reason. The reason must be scrubbed.
+        responses = extraction_responses()
+        responses[normalize_report.GITLEAKS_FILTER] = (
+            0,
+            json.dumps({"findings": [{"rule": "github-pat", "file": "c.yml",
+                                      "line": 2, "description": "d"}],
+                        "secrets": [FAKE_SECRET]}),
+        )
+        responses[normalize_report.TRIVY_FILTER] = normalize_report.RunnerResult(
+            5, "", f"trivy boom: raw secret {FAKE_SECRET} in stderr"
+        )
+        runner = FakeRunner(responses, merge_handler=merge_response)
+        document = normalize_report.normalize_report(
+            self.sources(),
+            runner=runner,
+            which=lambda name, env: f"/fake/bin/{name}",
+            generated_at=GENERATED_AT,
+        )
+        reason = document["inputs"]["trivy"]["reason"]
+        self.assertNotIn(FAKE_SECRET, reason)
+        self.assertIn(normalize_report.REDACTED_PLACEHOLDER, reason)
+        self.assertNotIn(FAKE_SECRET, json.dumps(document))
+
+    def test_input_at_the_size_ceiling_is_still_processed(self):
+        # Boundary: exactly MAX_INPUT_BYTES is processed; one byte over is an
+        # explicit skip. The ceiling constant is patched to a small value so
+        # the boundary is observable without writing megabytes.
+        with mock.patch.object(normalize_report, "MAX_INPUT_BYTES", 64):
+            payload = json.dumps({"results": []})
+            self.assertLess(len(payload), 64)
+            exact = self.scratch / "exact.json"
+            exact.write_text(payload.ljust(64), encoding="utf-8")
+            oversized = self.scratch / "over.json"
+            oversized.write_text(payload.ljust(65), encoding="utf-8")
+            runner = FakeRunner(
+                {normalize_report.SEMGREP_FILTER: (0, "[]")},
+                merge_handler=merge_response,
+            )
+            document = normalize_report.normalize_report(
+                {"semgrep": str(exact), "gitleaks": None, "trivy": None},
+                runner=runner,
+                which=lambda name, env: "/fake/bin/jq" if name == "jq" else None,
+                generated_at=GENERATED_AT,
+            )
+            self.assertEqual(document["inputs"]["semgrep"]["status"], "ok")
+            document = normalize_report.normalize_report(
+                {"semgrep": str(oversized), "gitleaks": None, "trivy": None},
+                runner=runner,
+                which=lambda name, env: "/fake/bin/jq" if name == "jq" else None,
+                generated_at=GENERATED_AT,
+            )
+            entry = document["inputs"]["semgrep"]
+            self.assertEqual(entry["status"], "skipped")
+            self.assertIn("ceiling", entry["reason"])
+
     def test_default_runner_uses_shell_false_and_list_argv(self):
         # The default runner is exercised through subprocess with a real
         # allowlisted argv (jq is installed on this host); a non-allowlisted
@@ -488,6 +611,84 @@ class FakeRunnerTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0)
         self.assertEqual(json.loads(result.stdout)[0]["rule"], "python.lang.security.audit.eval")
+
+
+class OutputSafetyTests(unittest.TestCase):
+    """--output guards: input collision, silent overwrite, atomic write."""
+
+    def setUp(self):
+        self.scratch = Path(tempfile.mkdtemp(prefix="gandalf-normalize-output-"))
+        self.addCleanup(shutil.rmtree, self.scratch, True)
+        self.semgrep_path = write_fixture(self.scratch, "semgrep.json", SEMGREP_FIXTURE)
+
+    def run_main(self, *extra):
+        argv = [
+            "--semgrep", self.semgrep_path,
+            "--generated-at", GENERATED_AT,
+            *extra,
+        ]
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            exit_code = normalize_report.main(argv)
+        return exit_code, buffer.getvalue()
+
+    def test_output_colliding_with_input_path_is_rejected_and_input_untouched(self):
+        original = Path(self.semgrep_path).read_text(encoding="utf-8")
+        with self.assertRaises(SystemExit) as ctx:
+            with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                self.run_main("--output", self.semgrep_path)
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("input path", err.getvalue())
+        self.assertEqual(Path(self.semgrep_path).read_text(encoding="utf-8"), original)
+
+    def test_output_collision_is_detected_through_path_aliases(self):
+        aliased = str(self.scratch / "sub" / ".." / "semgrep.json")
+        with self.assertRaises(SystemExit) as ctx:
+            with mock.patch("sys.stderr", new_callable=io.StringIO):
+                self.run_main("--output", aliased)
+        self.assertEqual(ctx.exception.code, 2)
+
+    def test_existing_output_is_not_silently_overwritten(self):
+        out = self.scratch / "normalized.json"
+        out.write_text("PREVIOUS EVIDENCE", encoding="utf-8")
+        with self.assertRaises(SystemExit) as ctx:
+            with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                self.run_main("--output", str(out))
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("force", err.getvalue())
+        self.assertEqual(out.read_text(encoding="utf-8"), "PREVIOUS EVIDENCE")
+
+    def test_force_flag_overwrites_existing_output(self):
+        out = self.scratch / "normalized.json"
+        out.write_text("PREVIOUS EVIDENCE", encoding="utf-8")
+        exit_code, _ = self.run_main("--output", str(out), "--force")
+        self.assertEqual(exit_code, 0)
+        document = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(document["schema"], normalize_report.SCHEMA)
+
+    def test_interrupted_write_leaves_previous_output_intact_and_no_temp_artifact(self):
+        out = self.scratch / "normalized.json"
+        out.write_text("PREVIOUS EVIDENCE", encoding="utf-8")
+        with mock.patch("os.replace", side_effect=OSError("disk on fire")):
+            with self.assertRaises(OSError):
+                self.run_main("--output", str(out), "--force")
+        self.assertEqual(out.read_text(encoding="utf-8"), "PREVIOUS EVIDENCE")
+        self.assertEqual(
+            sorted(p.name for p in self.scratch.iterdir()),
+            ["normalized.json", "semgrep.json"],
+        )
+
+    def test_interrupted_write_to_new_path_leaves_nothing_behind(self):
+        out = self.scratch / "fresh" / "normalized.json"
+        with mock.patch("os.replace", side_effect=OSError("disk on fire")):
+            with self.assertRaises(OSError):
+                self.run_main("--output", str(out))
+        self.assertFalse(out.exists())
+        fresh = self.scratch / "fresh"
+        # The parent directory may exist (mkdir is pre-existing behavior),
+        # but it must hold no leftover temp artifact.
+        if fresh.exists():
+            self.assertEqual(list(fresh.iterdir()), [])
 
 
 class CliTests(unittest.TestCase):

@@ -14,16 +14,23 @@ Process boundary (same rules as the deterministic layer):
   runner is called.
 - Scrubbed minimal environment (PATH, HOME, locale, TMPDIR only): tokens,
   proxies and any other ambient variables are dropped.
-- No file writes outside an explicit ``--output`` path: the flow creates no
-  temporary files at all.
+- No file writes outside an explicit ``--output`` path, and that write is
+  guarded: ``--output`` may not collide with any input path, an existing
+  output file is never overwritten silently (``--force`` opts in), and the
+  write itself is atomic — a sibling temp file plus rename inside the output
+  directory — so an interrupted write can never leave a truncated evidence
+  artifact and no temp file survives the run.
 - Graceful explicit skip: a missing binary, a missing input file, an empty
-  file or malformed input produces an explicit ``skipped``/``not-provided``
-  entry with a reason — never a clean claim. ``coverage_complete`` is true
-  only when all three scanners were provided and parsed OK.
+  file, an input over the documented size ceiling or malformed input produces
+  an explicit ``skipped``/``not-provided`` entry with a reason — never a
+  clean claim. ``coverage_complete`` is true only when all three scanners
+  were provided and parsed OK.
 
 Gitleaks secret values are redacted: the jq extraction returns raw ``Secret``
-values separately, Python scrubs them out of descriptions (replacing them with
-``[REDACTED]``) and discards them; they never reach the document.
+values separately, Python scrubs them out of every carried finding field of
+every scanner (not only the gitleaks ``description``) and out of any
+stderr-derived skip reason, replacing them with ``[REDACTED]``, and discards
+them; they never reach the document.
 
 This is a Level-1 (Research) flow: it only reads and normalizes data. It
 never executes downloaded code, never fetches and never changes any gate
@@ -33,11 +40,13 @@ CLI:
     python3 -m harness.flows.normalize_report \
         [--semgrep PATH] [--gitleaks PATH] [--trivy PATH] \
         [--title TITLE] [--generated-at ISO8601] \
-        [--format json|markdown] [--output PATH]
+        [--format json|markdown] [--output PATH] [--force]
 
 The normalized document is written to ``--output`` when given (the only file
-this flow ever writes), otherwise to stdout. Exit code is always 0 for a
-successful run, including runs with explicit skips.
+this flow ever writes; atomic via sibling temp file plus rename, refused when
+it collides with an input path or would silently overwrite an existing file
+unless ``--force`` is given), otherwise to stdout. Exit code is always 0 for
+a successful run, including runs with explicit skips.
 """
 
 from __future__ import annotations
@@ -58,6 +67,9 @@ SCANNER_NAMES = ("semgrep", "gitleaks", "trivy")
 SCHEMA = "gandalf.normalized-evidence.v1"
 REDACTED_PLACEHOLDER = "[REDACTED]"
 MAX_FINDINGS_PER_SCANNER = 200
+# Documented input ceiling: any single report larger than this is an explicit
+# skip, never a clean claim (guards against unbounded reads of hostile input).
+MAX_INPUT_BYTES = 10 * 1024 * 1024  # 10 MiB
 TIMEOUT_SECONDS = 30
 DEFAULT_TITLE = "Normalized scanner evidence"
 # Homebrew first on purpose (macOS host); system paths stay as fallback.
@@ -280,22 +292,30 @@ def assemble_document(
     }
 
 
-def scrub_secret_values(findings: list, secrets: list) -> list:
-    """Replace every raw secret value inside finding descriptions, then drop them.
+def _scrub_text(text: str, secret_values: list) -> str:
+    """Replace every known raw secret value inside one string."""
+    for secret in secret_values:
+        if secret in text:
+            text = text.replace(secret, REDACTED_PLACEHOLDER)
+    return text
 
-    The secret values themselves are never returned or stored: only the
-    ``[REDACTED]`` placeholder survives in the descriptions.
+
+def scrub_secret_values(findings: list, secrets: list) -> list:
+    """Replace every raw secret value inside every carried finding field.
+
+    Every string field of every finding dict is scrubbed (not only the
+    gitleaks ``description``), so a secret value can never survive in a
+    path, message, title, target or any other carried field. The secret
+    values themselves are never returned or stored: only the
+    ``[REDACTED]`` placeholder survives.
     """
     secret_values = [s for s in secrets if isinstance(s, str) and s]
     for finding in findings:
         if not isinstance(finding, dict):
             continue
-        description = finding.get("description", "")
-        if isinstance(description, str):
-            for secret in secret_values:
-                if secret in description:
-                    description = description.replace(secret, REDACTED_PLACEHOLDER)
-            finding["description"] = description
+        for key, value in finding.items():
+            if isinstance(value, str):
+                finding[key] = _scrub_text(value, secret_values)
     return findings
 
 
@@ -306,14 +326,34 @@ def _cap_findings(findings: list) -> tuple[list, bool]:
 
 
 def _read_input(path: str) -> tuple[str | None, str | None]:
-    """Read one already-produced input file; returns ``(text, None)`` or ``(None, reason)``."""
+    """Read one already-produced input file; returns ``(text, None)`` or ``(None, reason)``.
+
+    Inputs larger than ``MAX_INPUT_BYTES`` are an explicit skip, never a
+    clean claim: the ceiling bounds the read before any parsing happens.
+    """
     candidate = Path(path)
     if not candidate.is_file():
         return None, f"input file not found: {candidate}"
     try:
-        text = candidate.read_text(encoding="utf-8", errors="replace")
+        size = candidate.stat().st_size
     except OSError as exc:
         return None, f"input file unreadable: {type(exc).__name__}: {exc}"
+    if size > MAX_INPUT_BYTES:
+        return None, (
+            f"input file exceeds the {MAX_INPUT_BYTES}-byte input ceiling "
+            f"({size} bytes); explicit skip, never a clean claim"
+        )
+    try:
+        with candidate.open("rb") as handle:
+            raw = handle.read(MAX_INPUT_BYTES + 1)
+    except OSError as exc:
+        return None, f"input file unreadable: {type(exc).__name__}: {exc}"
+    if len(raw) > MAX_INPUT_BYTES:
+        return None, (
+            f"input file exceeds the {MAX_INPUT_BYTES}-byte input ceiling; "
+            "explicit skip, never a clean claim"
+        )
+    text = raw.decode("utf-8", errors="replace")
     if not text.strip():
         return None, "input file is empty (no JSON content)"
     return text, None
@@ -393,6 +433,7 @@ def normalize_report(
     notes: list[str] = []
     inputs: dict = {}
     findings: dict = {name: [] for name in SCANNER_NAMES}
+    known_secrets: list[str] = []
 
     for name in SCANNER_NAMES:
         path = sources.get(name)
@@ -419,7 +460,11 @@ def normalize_report(
             continue
         if name == "gitleaks":
             scanner_findings = payload.get("findings") or []
-            scrub_secret_values(scanner_findings, payload.get("secrets") or [])
+            known_secrets = [
+                s for s in (payload.get("secrets") or [])
+                if isinstance(s, str) and s
+            ]
+            scrub_secret_values(scanner_findings, known_secrets)
         else:
             scanner_findings = payload
         scanner_findings, capped = _cap_findings(scanner_findings)
@@ -427,6 +472,17 @@ def normalize_report(
             notes.append(f"{name} findings capped at {MAX_FINDINGS_PER_SCANNER}")
         findings[name] = scanner_findings
         inputs[name] = {"path": str(path), "status": "ok", "reason": None}
+
+    # Redaction is a final pass over everything carried: every finding field
+    # of every scanner and every stderr-derived skip reason/notes, so a secret
+    # value seen in one scanner can never survive in another scanner's text.
+    if known_secrets:
+        for name in SCANNER_NAMES:
+            scrub_secret_values(findings[name], known_secrets)
+            entry = inputs[name]
+            if isinstance(entry.get("reason"), str):
+                entry["reason"] = _scrub_text(entry["reason"], known_secrets)
+        notes[:] = [_scrub_text(note, known_secrets) for note in notes]
 
     merge_input = {
         "generated_at": timestamp,
@@ -691,10 +747,51 @@ def build_parser() -> argparse.ArgumentParser:
         "--output", default=None,
         help=(
             "Optional path to write the normalized document (defaults to "
-            "stdout). This is the only file the flow ever writes."
+            "stdout). This is the only file the flow ever writes; the write "
+            "is atomic (sibling temp file plus rename). Refused when it "
+            "collides with an input path, or when it would silently "
+            "overwrite an existing file (use --force to overwrite)."
+        ),
+    )
+    parser.add_argument(
+        "--force", action="store_true",
+        help=(
+            "Allow overwriting an existing --output file (by default an "
+            "existing output file is never overwritten silently)"
         ),
     )
     return parser
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    """Write ``text`` to ``path`` atomically: sibling temp file plus rename.
+
+    The temp file lives inside the output directory (a sibling of the
+    target), is flushed and fsynced, then renamed over the target. An
+    interrupted write therefore can never leave a truncated evidence
+    artifact: either the old content or the complete new content is on disk,
+    and the temp file is removed on any failure.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(
+        dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _resolve_path(path: str) -> str:
+    return os.path.realpath(os.path.abspath(path))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -706,6 +803,20 @@ def main(argv: list[str] | None = None) -> int:
             "derived default title"
         )
     sources = {"semgrep": args.semgrep, "gitleaks": args.gitleaks, "trivy": args.trivy}
+    if args.output:
+        output_resolved = _resolve_path(args.output)
+        for name in SCANNER_NAMES:
+            input_path = sources.get(name)
+            if input_path and _resolve_path(input_path) == output_resolved:
+                parser.error(
+                    f"--output must not collide with the {name} input path: "
+                    f"{args.output}"
+                )
+        if os.path.exists(output_resolved) and not args.force:
+            parser.error(
+                f"--output already exists: {args.output}; refusing to "
+                "overwrite silently (pass --force to overwrite)"
+            )
     document = normalize_report(
         sources, generated_at=args.generated_at, title=args.title
     )
@@ -714,9 +825,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         text = json.dumps(document, indent=2, sort_keys=True) + "\n"
     if args.output:
-        path = Path(args.output)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
+        _write_atomic(Path(args.output), text)
     else:
         sys.stdout.write(text)
     return 0
