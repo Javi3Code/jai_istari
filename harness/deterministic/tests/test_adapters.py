@@ -1362,6 +1362,67 @@ class TestGovulncheckBridge(unittest.TestCase):
         self.assertEqual(result["status"], "skipped")
         self.assertNotIn("findings", result)
 
+    def test_multibyte_stream_beyond_byte_cap_degrades_to_skip(self):
+        # The documented 8 MiB budget is raw UTF-8 bytes, not decoded
+        # characters: a multibyte stream that fits the character count but
+        # exceeds the byte budget must degrade to an explicit skip.
+        cap = getattr(adapters, "GOVULNCHECK_MAX_PARSE_BYTES", None)
+        self.assertIsNotNone(cap, "GOVULNCHECK_MAX_PARSE_BYTES bound is not defined")
+        # 2.9M CJK characters: ~8.7M raw UTF-8 bytes (> cap) but well under
+        # the cap when counted as decoded characters.
+        pad = "\u6f22" * 2_900_000
+        stream = json.dumps(
+            {"config": {"protocol_version": "1.11.0", "pad": pad}},
+            ensure_ascii=False,
+        ) + "\n"
+        self.assertLess(len(stream), cap)
+        self.assertGreater(len(stream.encode("utf-8")), cap)
+        runner = FakeGovulncheckRunner(exit_code=3, stdout=stream)
+        result = self._run(runner)
+        self.assertEqual(result["status"], "skipped")
+        self.assertNotIn("findings", result)
+
+    def test_finding_cap_plus_byte_cap_combination_degrades_to_skip(self):
+        # Combination proof: the finding cap reached AND the raw stream
+        # longer than the byte cap must degrade to an explicit skip, never
+        # an advisory claim of completeness.
+        cap = getattr(adapters, "GOVULNCHECK_MAX_PARSE_BYTES", None)
+        self.assertIsNotNone(cap, "GOVULNCHECK_MAX_PARSE_BYTES bound is not defined")
+        pad = "x" * 65_536
+        messages = [
+            json.dumps({"config": {"protocol_version": "1.11.0"}}),
+        ] + [
+            json.dumps(
+                {"finding": {"osv": f"GO-2024-{index:04d}", "pad": pad}}
+            )
+            for index in range(adapters.GOVULNCHECK_MAX_FINDINGS + 50)
+        ]
+        stream = "\n".join(messages) + "\n"
+        self.assertGreater(len(stream.encode("utf-8")), cap)
+        runner = FakeGovulncheckRunner(exit_code=3, stdout=stream)
+        result = self._run(runner)
+        self.assertEqual(result["status"], "skipped")
+        self.assertNotIn("findings", result)
+
+    def test_trailing_flag_pair_is_value_checked(self):
+        # The last flag/value pair before the fixed package pattern is
+        # validated like every other pair: a bad trailing value is rejected,
+        # and a trailing flag with no value before the pattern is rejected
+        # too (never trusted, never value-unchecked).
+        db_uri = self.db.resolve().as_uri()
+        bad_trailing = [
+            [self.binary, "-db", db_uri, "-format", "json", "-C", "relative/root", "./..."],
+            [self.binary, "-db", db_uri, "-format", "text", "-C", str(self.root), "./..."],
+            [self.binary, "-db", db_uri, "-format", "json", "-C"],
+            [self.binary, "-db", db_uri, "-format", "json", "-C", "./..."],
+            [self.binary, "-db", db_uri, "-format"],
+        ]
+        for argv in bad_trailing:
+            with self.subTest(argv=argv):
+                self.assertFalse(adapters.govulncheck_argv_allowed(argv))
+        good = [self.binary, "-db", db_uri, "-format", "json", "-C", str(self.root), "./..."]
+        self.assertTrue(adapters.govulncheck_argv_allowed(good))
+
     def test_clean_exit_with_empty_stream_never_claims_clean(self):
         runner = FakeGovulncheckRunner(exit_code=0, stdout="")
         result = self._run(runner)
@@ -1442,12 +1503,21 @@ class TestGovulncheckBinConfiguration(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     adapters.validate_govulncheck_bin(value)
 
-    def test_env_unset_or_empty_resolves_to_none_without_error(self):
-        for env in ({}, {"GOVULNCHECK_BIN": ""}, {"GOVULNCHECK_BIN": "   "}):
+    def test_env_unset_resolves_to_none_without_error(self):
+        # Truly unset means "not configured": an explicit skip, not an error.
+        path, error = adapters.resolve_govulncheck_bin({})
+        self.assertIsNone(path)
+        self.assertIsNone(error)
+
+    def test_env_set_but_empty_or_whitespace_reports_invalid_config(self):
+        # Set-but-empty/whitespace is an operator misconfiguration, not
+        # "unset": it must surface as an explicit invalid-config error.
+        for env in ({"GOVULNCHECK_BIN": ""}, {"GOVULNCHECK_BIN": "   "}):
             with self.subTest(env=env):
                 path, error = adapters.resolve_govulncheck_bin(env)
                 self.assertIsNone(path)
-                self.assertIsNone(error)
+                self.assertIsInstance(error, str)
+                self.assertTrue(error)
 
     def test_env_valid_path_resolves(self):
         path, error = adapters.resolve_govulncheck_bin(
@@ -1619,6 +1689,28 @@ class TestGovulncheckDbDirConfiguration(unittest.TestCase):
                 self.assertIs(bridge["executed"], False)
                 self.assertIn("GOVULNCHECK_DB_DIR", bridge["reason"])
                 self.assertEqual(self.runner.calls, [])
+
+    def test_adapter_reports_both_invalid_db_dir_and_bin_together(self):
+        # When both env vars are invalid, one skip must name both problems
+        # in a stable order (DB dir first, then binary), with no duplicates.
+        self.runner.calls.clear()
+        result = self._review(
+            self._env(
+                GOVULNCHECK_DB_DIR="https://vuln.go.dev",
+                GOVULNCHECK_BIN="https://example.com/govulncheck",
+            ),
+            runner=self.runner,
+        )
+        bridge = result.evidence["govulncheck"]
+        self.assertEqual(bridge["status"], "skipped")
+        self.assertIs(bridge["executed"], False)
+        reason = bridge["reason"]
+        self.assertIn("GOVULNCHECK_DB_DIR", reason)
+        self.assertIn("GOVULNCHECK_BIN", reason)
+        self.assertEqual(reason.count("GOVULNCHECK_DB_DIR"), 1)
+        self.assertEqual(reason.count("GOVULNCHECK_BIN"), 1)
+        self.assertLess(reason.index("GOVULNCHECK_DB_DIR"), reason.index("GOVULNCHECK_BIN"))
+        self.assertEqual(self.runner.calls, [])
 
     def test_executed_findings_stay_advisory_and_never_change_verdict(self):
         result = self._review(

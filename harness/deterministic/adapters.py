@@ -1769,10 +1769,12 @@ GOVULNCHECK_TIMEOUT_SECONDS = 120
 GOVULNCHECK_MAX_FINDINGS = 100
 GOVULNCHECK_MAX_TEXT = 400
 # Bounded post-subprocess work: the 120s subprocess timeout bounds the run,
-# but parsing the captured stdout must also stay bounded. The parser never
-# decodes beyond this many bytes and stops as soon as the finding cap is
-# reached; a stream truncated by the byte cap degrades to an explicit skip
-# rather than an unbounded scan or a false clean claim.
+# but parsing the captured stdout must also stay bounded. The budget is raw
+# UTF-8 bytes, not decoded characters: a multibyte stream must not slip
+# through by character count. The parser never scans beyond this many raw
+# bytes and stops as soon as the finding cap is reached; a stream that
+# exceeds the byte cap degrades to an explicit skip rather than an unbounded
+# scan or a false clean claim.
 GOVULNCHECK_MAX_PARSE_BYTES = 8 * 1024 * 1024
 # Exit codes from x/vuln internal/scan/errors.go: 0 = no findings, 3 =
 # vulnerabilities found, 2 = usage error. Anything else is a failure.
@@ -1904,16 +1906,17 @@ def resolve_govulncheck_bin(
     """Reads GOVULNCHECK_BIN at call time and validates it strictly.
 
     Returns ``(resolved_path, None)`` for a valid executable, ``(None, None)``
-    when unset or empty (explicit skip: the harness never searches PATH or the
-    home directory), and ``(None, error)`` when the configured value fails
-    strict validation.
+    only when the variable is truly unset (explicit skip: the harness never
+    searches PATH or the home directory), and ``(None, error)`` when the
+    configured value fails strict validation. A set-but-empty or
+    whitespace-only value is an operator misconfiguration and is reported as
+    an explicit invalid-config error, never collapsed into "unset".
     """
     source = os.environ if env is None else env
-    raw = source.get(GOVULNCHECK_BIN_ENV)
-    if raw is None or not raw.strip():
+    if GOVULNCHECK_BIN_ENV not in source:
         return None, None
     try:
-        return validate_govulncheck_bin(raw), None
+        return validate_govulncheck_bin(source[GOVULNCHECK_BIN_ENV]), None
     except ValueError as exc:
         return None, str(exc)
 
@@ -1954,13 +1957,18 @@ def govulncheck_argv_allowed(argv: Any) -> bool:
         return False
     if not (Path(binary).is_file() and os.access(binary, os.X_OK)):
         return False
+    # Every token between the binary and the fixed trailing package pattern
+    # must be a validated flag/value pair, including the last pair: a flag
+    # with no value before the pattern is rejected, never trusted.
+    pattern_index = len(argv) - 1
     index = 1
     saw_db = False
-    while index < len(argv) - 1:
+    while index < pattern_index:
         token = argv[index]
         if not isinstance(token, str) or token not in GOVULNCHECK_ALLOWED_FLAGS:
             return False
-        if index + 1 >= len(argv):
+        if index + 1 >= pattern_index:
+            # Trailing flag with no value before the fixed package pattern.
             return False
         value = argv[index + 1]
         if not isinstance(value, str):
@@ -1974,6 +1982,9 @@ def govulncheck_argv_allowed(argv: Any) -> bool:
         if token == "-C" and not os.path.isabs(value):
             return False
         index += 2
+    if index != pattern_index:
+        # Odd number of flag tokens: the last flag has no value.
+        return False
     # A local file:// database is mandatory (never the remote default), and the
     # final token must be the fixed package pattern, never arbitrary input.
     return saw_db and argv[-1] == GOVULNCHECK_PATTERN
@@ -2005,6 +2016,41 @@ def _govulncheck_finding_summary(finding: Any) -> dict | None:
     return summary
 
 
+def _utf8_byte_cost(code_point: int) -> int:
+    """Raw UTF-8 encoding width of a single code point (lone surrogates as 3)."""
+    if code_point < 0x80:
+        return 1
+    if code_point < 0x800:
+        return 2
+    if code_point < 0x10000:
+        return 3
+    return 4
+
+
+def _utf8_prefix_within(text: str, limit: int) -> tuple[str, bool]:
+    """Longest prefix of ``text`` whose raw UTF-8 encoding fits in ``limit`` bytes.
+
+    Returns ``(prefix, exceeded)``: ``exceeded`` is True when the full text
+    needs more than ``limit`` raw UTF-8 bytes. The scan stops at the limit,
+    so the work stays bounded even for huge streams; ASCII runs are accounted
+    at C speed via ``str.isascii()``.
+    """
+    if limit <= 0:
+        return ("", bool(text))
+    if text.isascii():
+        return (text[:limit], len(text) > limit)
+    consumed = 0
+    index = 0
+    length = len(text)
+    while index < length:
+        cost = _utf8_byte_cost(ord(text[index]))
+        if consumed + cost > limit:
+            return text[:index], True
+        consumed += cost
+        index += 1
+    return text, False
+
+
 def _parse_govulncheck_stream(stdout: Any) -> list[dict] | None:
     """Parses govulncheck's JSON message stream.
 
@@ -2014,17 +2060,24 @@ def _parse_govulncheck_stream(stdout: Any) -> list[dict] | None:
     summaries, or None when the output is not a parseable stream (an empty or
     garbage stream never claims clean).
 
-    Post-subprocess work is bounded: decoding stops as soon as the finding cap
-    is reached, and never scans beyond GOVULNCHECK_MAX_PARSE_BYTES. A stream
-    truncated by the byte cap before the finding cap is reached is treated as
-    unparseable (explicit skip) rather than silently claiming completeness.
+    Post-subprocess work is bounded by GOVULNCHECK_MAX_PARSE_BYTES raw UTF-8
+    bytes (never decoded characters): decoding stops as soon as the finding
+    cap is reached, and a stream exceeding the byte cap is treated as
+    unparseable (explicit skip) even when the finding cap was reached first,
+    so it can never silently claim completeness.
     """
-    text = str(stdout or "")
+    text, exceeded = _utf8_prefix_within(
+        str(stdout or ""), GOVULNCHECK_MAX_PARSE_BYTES
+    )
+    if exceeded:
+        # The raw stream exceeds the documented byte budget: never claim
+        # completeness, even if the finding cap was reached first.
+        return None
     decoder = json.JSONDecoder()
     findings: list[dict] = []
     saw_message = False
     index = 0
-    scan_end = min(len(text), GOVULNCHECK_MAX_PARSE_BYTES)
+    scan_end = len(text)
     while index < scan_end:
         if len(findings) >= GOVULNCHECK_MAX_FINDINGS:
             break
@@ -2046,9 +2099,6 @@ def _parse_govulncheck_stream(stdout: Any) -> list[dict] | None:
             if summary is not None:
                 findings.append(summary)
     if not saw_message:
-        return None
-    if len(text) > GOVULNCHECK_MAX_PARSE_BYTES and len(findings) < GOVULNCHECK_MAX_FINDINGS:
-        # The byte cap cut the stream short: never claim completeness.
         return None
     return findings
 
@@ -2238,21 +2288,25 @@ def adapter_dependency_review(
     # testable and cannot hang.
     db_dir, db_error = resolve_govulncheck_db_dir()
     binary, bin_error = resolve_govulncheck_bin()
+    # Report every invalid configuration together, in a stable order (DB dir
+    # first, then binary), so one skip names every problem at once instead of
+    # letting the DB error shadow the binary error.
+    config_problems: list[str] = []
     if db_error is not None:
+        config_problems.append(
+            f"{GOVULNCHECK_DB_DIR_ENV} rejected by strict validation: {db_error}"
+        )
+    if bin_error is not None:
+        config_problems.append(
+            f"{GOVULNCHECK_BIN_ENV} rejected by strict validation: {bin_error}"
+        )
+    if config_problems:
         govulncheck = {
             "tool": "govulncheck",
             "advisory_only": True,
             "executed": False,
             "status": "skipped",
-            "reason": f"{GOVULNCHECK_DB_DIR_ENV} rejected by strict validation: {db_error}",
-        }
-    elif bin_error is not None:
-        govulncheck = {
-            "tool": "govulncheck",
-            "advisory_only": True,
-            "executed": False,
-            "status": "skipped",
-            "reason": f"{GOVULNCHECK_BIN_ENV} rejected by strict validation: {bin_error}",
+            "reason": "; ".join(config_problems),
         }
     else:
         govulncheck = govulncheck_advisory(
