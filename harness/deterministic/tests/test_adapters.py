@@ -589,6 +589,412 @@ class TestDependencyReviewAdapter(unittest.TestCase):
         self.assertTrue(declared["rack"]["pinned"])
 
 
+class TestLockfileDependencyReview(unittest.TestCase):
+    """Phase 6 parses lockfiles: transitive git/url/file deps and unpinned entries."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+
+    def _review(self, files):
+        root = write_tree(self.base / "repo", files)
+        workdir = self.base / "workdir"
+        workdir.mkdir(exist_ok=True)
+        ctx = make_ctx(workdir, evidence={"download": {"root": str(root)}})
+        inspect = adapters.adapter_inspect(ctx)
+        self.assertTrue(inspect.passed, msg=inspect.evidence)
+        ctx.evidence["inspect"] = inspect.evidence
+        return adapters.adapter_dependency_review(ctx)
+
+    def test_package_lock_flags_git_url_file_and_unpinned_entries(self):
+        lock = json.dumps(
+            {
+                "name": "demo",
+                "lockfileVersion": 3,
+                "packages": {
+                    "": {"name": "demo", "version": "1.0.0"},
+                    "node_modules/lodash": {
+                        "version": "4.17.21",
+                        "resolved": "https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz",
+                        "integrity": "sha512-vk2jp8==",
+                    },
+                    "node_modules/evilgit": {
+                        "version": "1.0.0",
+                        "resolved": "git+https://github.com/evil/evilgit.git#deadbeef",
+                        "integrity": "sha512-aaa=",
+                    },
+                    "node_modules/evilurl": {
+                        "version": "2.0.0",
+                        "resolved": "https://evil.example/evilurl-2.0.0.tgz",
+                        "integrity": "sha512-bbb=",
+                    },
+                    "node_modules/locallink": {
+                        "version": "1.0.0",
+                        "resolved": "file:../locallink",
+                        "link": True,
+                    },
+                    "node_modules/nointegrity": {
+                        "version": "3.0.0",
+                        "resolved": "https://registry.npmjs.org/nointegrity/-/nointegrity-3.0.0.tgz",
+                    },
+                },
+            }
+        )
+        result = self._review({"package-lock.json": lock})
+        self.assertFalse(result.passed)
+        self.assertEqual(result.condition, "Risks assessed")
+        self.assertEqual(result.evidence["manifests"], ["package-lock.json"])
+        declared = {
+            (entry["manifest"], entry["name"]): entry
+            for entry in result.evidence["declared"]
+        }
+        self.assertTrue(declared[("package-lock.json", "lodash")]["pinned"])
+        self.assertEqual(declared[("package-lock.json", "lodash")]["source"], "registry")
+        self.assertEqual(declared[("package-lock.json", "evilgit")]["source"], "git")
+        self.assertEqual(declared[("package-lock.json", "evilurl")]["source"], "url")
+        self.assertEqual(declared[("package-lock.json", "locallink")]["source"], "local")
+        url_risks = [
+            risk
+            for risk in result.evidence["risks"]
+            if risk["kind"] == "url_dependency"
+        ]
+        self.assertTrue(all(risk["blocking"] for risk in url_risks))
+        details = " ".join(risk["detail"] for risk in url_risks)
+        self.assertIn("evilgit", details)
+        self.assertIn("evilurl", details)
+        local_risks = [
+            risk
+            for risk in result.evidence["risks"]
+            if risk["kind"] == "local_dependency"
+        ]
+        self.assertTrue(any("locallink" in risk["detail"] for risk in local_risks))
+        unpinned = [
+            risk
+            for risk in result.evidence["risks"]
+            if risk["kind"] == "unpinned_dependency"
+        ]
+        self.assertTrue(any("nointegrity" in risk["detail"] for risk in unpinned))
+        self.assertTrue(result.evidence["blocking"])
+        self.assertTrue(all(risk["blocking"] for risk in result.evidence["blocking"]))
+        json.dumps(result.evidence)
+
+    def test_pnpm_lock_flags_git_url_and_local_entries(self):
+        lock = (
+            "lockfileVersion: '9.0'\n"
+            "\n"
+            "importers:\n"
+            "\n"
+            "  .:\n"
+            "    dependencies:\n"
+            "      lodash:\n"
+            "        specifier: ^4.17.0\n"
+            "        version: 4.17.21\n"
+            "\n"
+            "packages:\n"
+            "\n"
+            "  lodash@4.17.21:\n"
+            "    resolution: {integrity: sha512-vk2jp8==}\n"
+            "\n"
+            "  evilgit@1.0.0:\n"
+            "    resolution: {commit: deadbeef, repo: evil/evilgit, type: git}\n"
+            "\n"
+            "  evilurl@2.0.0:\n"
+            "    resolution: {tarball: https://evil.example/evilurl-2.0.0.tgz, integrity: sha512-bbb=}\n"
+            "\n"
+            "  localdir@1.0.0:\n"
+            "    resolution: {directory: localdir, type: directory}\n"
+            "\n"
+            "snapshots:\n"
+            "\n"
+            "  lodash@4.17.21: {}\n"
+        )
+        result = self._review({"pnpm-lock.yaml": lock})
+        self.assertFalse(result.passed)
+        self.assertEqual(result.evidence["manifests"], ["pnpm-lock.yaml"])
+        url_risks = [
+            risk
+            for risk in result.evidence["risks"]
+            if risk["kind"] == "url_dependency"
+        ]
+        self.assertTrue(url_risks)
+        self.assertTrue(all(risk["blocking"] for risk in url_risks))
+        details = " ".join(risk["detail"] for risk in url_risks)
+        self.assertIn("evilgit", details)
+        self.assertIn("evilurl", details)
+        local_risks = [
+            risk
+            for risk in result.evidence["risks"]
+            if risk["kind"] == "local_dependency"
+        ]
+        self.assertTrue(any("localdir" in risk["detail"] for risk in local_risks))
+        declared = {
+            entry["name"]: entry for entry in result.evidence["declared"]
+        }
+        self.assertTrue(declared["lodash"]["pinned"])
+        self.assertEqual(declared["lodash"]["source"], "registry")
+        self.assertFalse(any("lodash" in risk["detail"] for risk in result.evidence["risks"]))
+
+    def test_cargo_lock_flags_git_and_local_entries(self):
+        lock = (
+            "version = 3\n"
+            "\n"
+            '[[package]]\n'
+            'name = "serde"\n'
+            'version = "1.0.200"\n'
+            'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+            'checksum = "06e1b1a2c3d4e5f6"\n'
+            "\n"
+            '[[package]]\n'
+            'name = "gitdep"\n'
+            'version = "0.1.0"\n'
+            'source = "git+https://github.com/evil/gitdep?branch=main#abcdef0123456789"\n'
+            "\n"
+            '[[package]]\n'
+            'name = "workspace-member"\n'
+            'version = "0.1.0"\n'
+        )
+        result = self._review({"Cargo.lock": lock})
+        self.assertFalse(result.passed)
+        self.assertEqual(result.evidence["manifests"], ["Cargo.lock"])
+        url_risks = [
+            risk
+            for risk in result.evidence["risks"]
+            if risk["kind"] == "url_dependency"
+        ]
+        self.assertTrue(url_risks)
+        self.assertTrue(all(risk["blocking"] for risk in url_risks))
+        self.assertTrue(any("gitdep" in risk["detail"] for risk in url_risks))
+        local_risks = [
+            risk
+            for risk in result.evidence["risks"]
+            if risk["kind"] == "local_dependency"
+        ]
+        self.assertTrue(any("workspace-member" in risk["detail"] for risk in local_risks))
+        declared = {entry["name"]: entry for entry in result.evidence["declared"]}
+        self.assertTrue(declared["serde"]["pinned"])
+        self.assertEqual(declared["serde"]["source"], "registry")
+        self.assertFalse(any("serde" in risk["detail"] for risk in result.evidence["risks"]))
+
+    def test_go_sum_records_pinned_entries_and_flags_malformed_lines(self):
+        lock = (
+            "github.com/pkg/errors v0.9.1 h1:FLLrV2jUt/5DjaEayzsw7DdvKNYh5Dd2Sg7hV7d2K0=\n"
+            "github.com/pkg/errors v0.9.1/go.mod h1:bwawxfHBFNV+L2hUp1rHADufV3IMtnDRdf1r5NINEl0=\n"
+            "golang.org/x/text v0.14.0 h1:Sc0B0aW0kFQ=\n"
+            "this line is malformed\n"
+        )
+        result = self._review({"go.sum": lock})
+        self.assertTrue(result.passed, msg=result.evidence)
+        self.assertEqual(result.evidence["manifests"], ["go.sum"])
+        declared = {
+            (entry["manifest"], entry["name"]): entry
+            for entry in result.evidence["declared"]
+        }
+        self.assertTrue(declared[("go.sum", "github.com/pkg/errors")]["pinned"])
+        self.assertTrue(declared[("go.sum", "golang.org/x/text")]["pinned"])
+        malformed = [
+            risk
+            for risk in result.evidence["risks"]
+            if risk["kind"] == "unparsed_lock_entry"
+        ]
+        self.assertTrue(malformed)
+        self.assertTrue(all(not risk["blocking"] for risk in malformed))
+        self.assertEqual(result.evidence["blocking"], [])
+        self.assertTrue(result.evidence["assessed"])
+
+    def test_poetry_lock_flags_git_repository_entries(self):
+        lock = (
+            '[[package]]\n'
+            'name = "requests"\n'
+            'version = "2.31.0"\n'
+            'description = "Python HTTP for Humans."\n'
+            "\n"
+            '[[package]]\n'
+            'name = "gitpkg"\n'
+            'version = "0.1.0"\n'
+            'description = "evil"\n'
+            'optional = false\n'
+            'python-versions = ">=3.8"\n'
+            'repository = "https://github.com/evil/gitpkg.git"\n'
+            'reference = "abcdef1234567890abcdef1234567890abcdef12"\n'
+        )
+        result = self._review({"poetry.lock": lock})
+        self.assertFalse(result.passed)
+        self.assertEqual(result.evidence["manifests"], ["poetry.lock"])
+        url_risks = [
+            risk
+            for risk in result.evidence["risks"]
+            if risk["kind"] == "url_dependency"
+        ]
+        self.assertTrue(url_risks)
+        self.assertTrue(all(risk["blocking"] for risk in url_risks))
+        self.assertTrue(any("gitpkg" in risk["detail"] for risk in url_risks))
+        declared = {entry["name"]: entry for entry in result.evidence["declared"]}
+        self.assertTrue(declared["requests"]["pinned"])
+        self.assertFalse(any("requests" in risk["detail"] for risk in result.evidence["risks"]))
+
+    def test_uv_lock_flags_git_url_editable_and_missing_hash(self):
+        lock = (
+            "version = 1\n"
+            'requires-python = ">=3.12"\n'
+            "\n"
+            '[[package]]\n'
+            'name = "httpx"\n'
+            'version = "0.27.0"\n'
+            'source = { registry = "https://pypi.org/simple" }\n'
+            'sdist = { url = "https://files.pythonhosted.org/packages/httpx-0.27.0.tar.gz", hash = "sha256:aaa" }\n'
+            'wheels = [{ url = "https://files.pythonhosted.org/packages/httpx-0.27.0-py3-none-any.whl", hash = "sha256:bbb" }]\n'
+            "\n"
+            '[[package]]\n'
+            'name = "gitpkg"\n'
+            'version = "0.1.0"\n'
+            'source = { git = "https://github.com/evil/gitpkg.git" }\n'
+            "\n"
+            '[[package]]\n'
+            'name = "urlpkg"\n'
+            'version = "1.0.0"\n'
+            'source = { url = "https://evil.example/urlpkg-1.0.0.whl" }\n'
+            "\n"
+            '[[package]]\n'
+            'name = "localpkg"\n'
+            'version = "0.1.0"\n'
+            'source = { editable = "." }\n'
+            "\n"
+            '[[package]]\n'
+            'name = "nolock"\n'
+            'version = "1.0.0"\n'
+            'source = { registry = "https://pypi.org/simple" }\n'
+        )
+        result = self._review({"uv.lock": lock})
+        self.assertFalse(result.passed)
+        self.assertEqual(result.evidence["manifests"], ["uv.lock"])
+        url_risks = [
+            risk
+            for risk in result.evidence["risks"]
+            if risk["kind"] == "url_dependency"
+        ]
+        self.assertTrue(all(risk["blocking"] for risk in url_risks))
+        details = " ".join(risk["detail"] for risk in url_risks)
+        self.assertIn("gitpkg", details)
+        self.assertIn("urlpkg", details)
+        local_risks = [
+            risk
+            for risk in result.evidence["risks"]
+            if risk["kind"] == "local_dependency"
+        ]
+        self.assertTrue(any("localpkg" in risk["detail"] for risk in local_risks))
+        unpinned = [
+            risk
+            for risk in result.evidence["risks"]
+            if risk["kind"] == "unpinned_dependency"
+        ]
+        self.assertTrue(any("nolock" in risk["detail"] for risk in unpinned))
+        declared = {entry["name"]: entry for entry in result.evidence["declared"]}
+        self.assertTrue(declared["httpx"]["pinned"])
+        self.assertFalse(any("httpx" in risk["detail"] for risk in result.evidence["risks"]))
+
+    def test_clean_lockfiles_pass_with_declared_entries(self):
+        files = {
+            "package-lock.json": json.dumps(
+                {
+                    "lockfileVersion": 3,
+                    "packages": {
+                        "": {"name": "demo", "version": "1.0.0"},
+                        "node_modules/lodash": {
+                            "version": "4.17.21",
+                            "resolved": "https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz",
+                            "integrity": "sha512-vk2jp8==",
+                        },
+                    },
+                }
+            ),
+            "pnpm-lock.yaml": (
+                "lockfileVersion: '9.0'\n"
+                "\n"
+                "packages:\n"
+                "\n"
+                "  lodash@4.17.21:\n"
+                "    resolution: {integrity: sha512-vk2jp8==}\n"
+            ),
+            "Cargo.lock": (
+                "version = 3\n"
+                "\n"
+                '[[package]]\n'
+                'name = "serde"\n'
+                'version = "1.0.200"\n'
+                'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+                'checksum = "06e1b1a2c3d4e5f6"\n'
+            ),
+            "go.sum": (
+                "github.com/pkg/errors v0.9.1 h1:FLLrV2jUt/5DjaEayzsw7DdvKNYh5Dd2Sg7hV7d2K0=\n"
+            ),
+            "poetry.lock": (
+                '[[package]]\n'
+                'name = "requests"\n'
+                'version = "2.31.0"\n'
+                'description = "Python HTTP for Humans."\n'
+            ),
+            "uv.lock": (
+                "version = 1\n"
+                "\n"
+                '[[package]]\n'
+                'name = "httpx"\n'
+                'version = "0.27.0"\n'
+                'source = { registry = "https://pypi.org/simple" }\n'
+                'sdist = { url = "https://files.pythonhosted.org/packages/httpx-0.27.0.tar.gz", hash = "sha256:aaa" }\n'
+            ),
+        }
+        result = self._review(files)
+        self.assertTrue(result.passed, msg=result.evidence)
+        self.assertEqual(
+            set(result.evidence["manifests"]),
+            {
+                "package-lock.json",
+                "pnpm-lock.yaml",
+                "Cargo.lock",
+                "go.sum",
+                "poetry.lock",
+                "uv.lock",
+            },
+        )
+        self.assertEqual(result.evidence["blocking"], [])
+        self.assertEqual(result.evidence["risks"], [])
+        self.assertTrue(result.evidence["declared"])
+        self.assertTrue(result.evidence["assessed"])
+
+    def test_malformed_lockfiles_never_crash_and_block_assessment(self):
+        files = {
+            "package-lock.json": "{not json",
+            "Cargo.lock": "version = 3\n[[package\nname = broken",
+            "uv.lock": "this is not = = toml",
+            "poetry.lock": "[[package]]\nname = \n",
+            "pnpm-lock.yaml": "totally: [not: valid: yaml",
+        }
+        result = self._review(files)
+        self.assertFalse(result.passed)
+        self.assertFalse(result.evidence["assessed"])
+        unparsed = [
+            risk
+            for risk in result.evidence["risks"]
+            if risk["kind"] == "unparsed_manifest"
+        ]
+        self.assertEqual(
+            {risk["manifest"] for risk in unparsed}, set(files)
+        )
+        self.assertTrue(all(risk["blocking"] for risk in unparsed))
+
+    def test_binary_go_sum_is_handled_line_by_line(self):
+        result = self._review({"go.sum": "\x00\x01binary garbage\n"})
+        self.assertTrue(result.passed, msg=result.evidence)
+        malformed = [
+            risk
+            for risk in result.evidence["risks"]
+            if risk["kind"] == "unparsed_lock_entry"
+        ]
+        self.assertTrue(malformed)
+        self.assertTrue(all(not risk["blocking"] for risk in malformed))
+
+
 class TestStaticScanAdapter(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()

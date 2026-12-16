@@ -1187,6 +1187,483 @@ def _parse_gemfile_lock(
             )
 
 
+# ---------------------------------------------------------------------------
+# Phase 6: lockfile parsers (transitive review; stdlib only, no network,
+# no package managers ever executed)
+# ---------------------------------------------------------------------------
+
+NPM_REGISTRY_PREFIXES = (
+    "https://registry.npmjs.org/",
+    "https://registry.yarnpkg.com/",
+)
+
+
+def _classify_npm_resolved(resolved: str) -> str:
+    value = (resolved or "").strip().lower()
+    if value.startswith(("git+", "git://", "ssh://", "hg+", "svn+", "bzr+")):
+        return "git"
+    if value.startswith(("file:", "link:")):
+        return "local"
+    if value.startswith(("http://", "https://")):
+        if value.startswith(NPM_REGISTRY_PREFIXES):
+            return "registry"
+        return "url"
+    return "registry"
+
+
+def _add_npm_lock_entry(
+    manifest: str, key: str, entry: Any, declared: list, risks: list
+) -> None:
+    if not isinstance(entry, dict):
+        risks.append(
+            _risk(
+                "unparsed_lock_entry",
+                manifest,
+                f"{key or '(unnamed)'}: entry is not an object",
+                "medium",
+                False,
+            )
+        )
+        return
+    name = key.rsplit("node_modules/", 1)[-1] if key else ""
+    name = name or (entry.get("name") if isinstance(entry.get("name"), str) else "")
+    version = entry.get("version") if isinstance(entry.get("version"), str) else ""
+    resolved = entry.get("resolved") if isinstance(entry.get("resolved"), str) else ""
+    if entry.get("link") or resolved.lower().startswith(("file:", "link:")):
+        spec = resolved or "link"
+        declared.append(_declared(manifest, name, spec, False, "local", "transitive"))
+        risks.append(
+            _risk("local_dependency", manifest, f"{name}: {spec}", "medium", False)
+        )
+        return
+    source = _classify_npm_resolved(resolved)
+    if source in ("git", "url"):
+        declared.append(
+            _declared(manifest, name, resolved, False, source, "transitive")
+        )
+        risks.append(
+            _risk(
+                "url_dependency",
+                manifest,
+                f"{name}: {resolved}",
+                "high",
+                True,
+            )
+        )
+        return
+    pinned = bool(version) and bool(entry.get("integrity"))
+    spec = version or resolved or "(no version)"
+    declared.append(
+        _declared(manifest, name, spec, pinned, "registry", "transitive")
+    )
+    if not pinned:
+        risks.append(
+            _risk(
+                "unpinned_dependency",
+                manifest,
+                f"{name}: {spec}",
+                "low",
+                False,
+            )
+        )
+
+
+def _walk_npm_legacy(
+    manifest: str, deps: dict, declared: list, risks: list
+) -> None:
+    for name in sorted(deps):
+        entry = deps[name]
+        _add_npm_lock_entry(manifest, name, entry, declared, risks)
+        nested = entry.get("dependencies") if isinstance(entry, dict) else None
+        if isinstance(nested, dict):
+            _walk_npm_legacy(manifest, nested, declared, risks)
+
+
+def _parse_package_lock(
+    manifest: str, text: str, declared: list, risks: list
+) -> None:
+    data = json.loads(text)
+    if not isinstance(data, dict):
+        raise ValueError("package-lock.json is not a JSON object")
+    packages = data.get("packages")
+    if isinstance(packages, dict):
+        for key in sorted(packages):
+            if key == "":
+                continue
+            _add_npm_lock_entry(manifest, key, packages[key], declared, risks)
+        return
+    legacy = data.get("dependencies")
+    if isinstance(legacy, dict):
+        _walk_npm_legacy(manifest, legacy, declared, risks)
+
+
+def _strip_yaml_quotes(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+        return value[1:-1]
+    return value
+
+
+def _parse_pnpm_lock(
+    manifest: str, text: str, declared: list, risks: list
+) -> None:
+    """Minimal line-based reader for the pnpm-lock.yaml packages section.
+
+    pnpm-lock.yaml is YAML, but the stdlib has no YAML parser; the lockfile's
+    rigid two-space indentation lets us read resolutions without one. Anything
+    we cannot make sense of becomes a risk, never a crash.
+    """
+    lines = text.splitlines()
+    if not any(re.match(r"^lockfileVersion\s*:", line) for line in lines):
+        raise ValueError("not a pnpm-lock.yaml file: lockfileVersion missing")
+    section = None
+    entry_key = None
+    resolution_lines: list[str] = []
+
+    def flush_entry() -> None:
+        if entry_key is None:
+            return
+        resolution = " ".join(resolution_lines)
+        if re.search(r"type\s*:\s*'?git'?|\brepo\s*:", resolution):
+            source = "git"
+        elif re.search(r"\btarball\s*:", resolution):
+            source = "url"
+        elif re.search(
+            r"type\s*:\s*'?directory'?|\blink\s*:|\bdirectory\s*:", resolution
+        ):
+            source = "local"
+        elif re.search(r"\bintegrity\s*:", resolution):
+            source = "registry"
+        else:
+            source = "unknown"
+        name = entry_key.rsplit("@", 1)[0].strip("'\"") or entry_key
+        if source in ("git", "url"):
+            declared.append(
+                _declared(manifest, name, entry_key, False, source, "transitive")
+            )
+            risks.append(
+                _risk(
+                    "url_dependency",
+                    manifest,
+                    f"{name}: {entry_key}",
+                    "high",
+                    True,
+                )
+            )
+        elif source == "local":
+            declared.append(
+                _declared(manifest, name, entry_key, False, "local", "transitive")
+            )
+            risks.append(
+                _risk(
+                    "local_dependency",
+                    manifest,
+                    f"{name}: {entry_key}",
+                    "medium",
+                    False,
+                )
+            )
+        elif source == "registry":
+            declared.append(
+                _declared(manifest, name, entry_key, True, "registry", "transitive")
+            )
+        else:
+            declared.append(
+                _declared(manifest, name, entry_key, False, "unknown", "transitive")
+            )
+            risks.append(
+                _risk(
+                    "unpinned_dependency",
+                    manifest,
+                    f"{name}: {entry_key} (no resolution)",
+                    "low",
+                    False,
+                )
+            )
+
+    for raw_line in lines:
+        if not raw_line.strip() or raw_line.lstrip().startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        stripped = raw_line.strip()
+        if indent == 0:
+            flush_entry()
+            entry_key = None
+            resolution_lines = []
+            match = re.match(r"^([A-Za-z][\w-]*):", stripped)
+            section = match.group(1) if match else None
+            continue
+        if section != "packages":
+            continue
+        if indent == 2 and stripped.endswith(":"):
+            flush_entry()
+            entry_key = _strip_yaml_quotes(stripped[:-1])
+            resolution_lines = []
+            continue
+        if indent >= 4 and entry_key is not None:
+            if stripped.startswith("resolution:"):
+                payload = stripped[len("resolution:") :].strip()
+                resolution_lines.append(payload)
+            elif indent > 4 and resolution_lines:
+                # continuation of a block-style resolution mapping
+                resolution_lines.append(stripped)
+            continue
+    flush_entry()
+
+
+def _parse_cargo_lock(
+    manifest: str, text: str, declared: list, risks: list
+) -> None:
+    data = tomllib.loads(text)
+    packages = data.get("package")
+    if not isinstance(packages, list):
+        raise ValueError("Cargo.lock has no [[package]] entries")
+    for pkg in packages:
+        if not isinstance(pkg, dict):
+            continue
+        name = pkg.get("name") if isinstance(pkg.get("name"), str) else ""
+        version = pkg.get("version") if isinstance(pkg.get("version"), str) else ""
+        source = pkg.get("source") if isinstance(pkg.get("source"), str) else ""
+        checksum = pkg.get("checksum") if isinstance(pkg.get("checksum"), str) else ""
+        if source.startswith("git+"):
+            declared.append(
+                _declared(manifest, name, source, False, "git", "transitive")
+            )
+            risks.append(
+                _risk(
+                    "url_dependency",
+                    manifest,
+                    f"{name}: {source}",
+                    "high",
+                    True,
+                )
+            )
+        elif source.startswith(("registry+", "sparse+")):
+            pinned = bool(version) and bool(checksum)
+            declared.append(
+                _declared(manifest, name, version, pinned, "registry", "transitive")
+            )
+            if not pinned:
+                risks.append(
+                    _risk(
+                        "unpinned_dependency",
+                        manifest,
+                        f"{name}: {version or '(no version)'}",
+                        "low",
+                        False,
+                    )
+                )
+        elif source:
+            declared.append(
+                _declared(manifest, name, source, False, "url", "transitive")
+            )
+            risks.append(
+                _risk(
+                    "url_dependency",
+                    manifest,
+                    f"{name}: {source}",
+                    "high",
+                    True,
+                )
+            )
+        else:
+            # No source: a workspace member or path dependency.
+            declared.append(
+                _declared(
+                    manifest, name, version or "(workspace)", False, "local", "transitive"
+                )
+            )
+            risks.append(
+                _risk(
+                    "local_dependency",
+                    manifest,
+                    f"{name}: workspace member (no source)",
+                    "medium",
+                    False,
+                )
+            )
+
+
+def _parse_go_sum(
+    manifest: str, text: str, declared: list, risks: list
+) -> None:
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        module = parts[0]
+        version = parts[1] if len(parts) > 1 else ""
+        digest = parts[2] if len(parts) > 2 else ""
+        if (
+            len(parts) < 3
+            or not version.startswith("v")
+            or not digest.startswith("h1:")
+        ):
+            risks.append(
+                _risk(
+                    "unparsed_lock_entry",
+                    manifest,
+                    f"cannot parse go.sum line: {line}",
+                    "medium",
+                    False,
+                )
+            )
+            continue
+        declared.append(
+            _declared(
+                manifest,
+                module,
+                version.split("/", 1)[0],
+                True,
+                "registry",
+                "transitive",
+            )
+        )
+
+
+def _parse_poetry_lock(
+    manifest: str, text: str, declared: list, risks: list
+) -> None:
+    data = tomllib.loads(text)
+    packages = data.get("package")
+    if not isinstance(packages, list):
+        raise ValueError("poetry.lock has no [[package]] entries")
+    for pkg in packages:
+        if not isinstance(pkg, dict):
+            continue
+        name = pkg.get("name") if isinstance(pkg.get("name"), str) else ""
+        version = pkg.get("version") if isinstance(pkg.get("version"), str) else ""
+        repository = (
+            pkg.get("repository") if isinstance(pkg.get("repository"), str) else ""
+        )
+        reference = (
+            pkg.get("reference") if isinstance(pkg.get("reference"), str) else ""
+        )
+        if repository or reference:
+            spec = repository or reference
+            declared.append(
+                _declared(manifest, name, spec, False, "git", "transitive")
+            )
+            risks.append(
+                _risk(
+                    "url_dependency",
+                    manifest,
+                    f"{name}: {spec}",
+                    "high",
+                    True,
+                )
+            )
+            continue
+        pinned = bool(version)
+        spec = version or "(no version)"
+        declared.append(
+            _declared(manifest, name, spec, pinned, "registry", "transitive")
+        )
+        if not pinned:
+            risks.append(
+                _risk(
+                    "unpinned_dependency",
+                    manifest,
+                    f"{name}: (no version)",
+                    "low",
+                    False,
+                )
+            )
+
+
+def _parse_uv_lock(
+    manifest: str, text: str, declared: list, risks: list
+) -> None:
+    data = tomllib.loads(text)
+    packages = data.get("package")
+    if not isinstance(packages, list):
+        raise ValueError("uv.lock has no [[package]] entries")
+    for pkg in packages:
+        if not isinstance(pkg, dict):
+            continue
+        name = pkg.get("name") if isinstance(pkg.get("name"), str) else ""
+        version = pkg.get("version") if isinstance(pkg.get("version"), str) else ""
+        source = pkg.get("source") if isinstance(pkg.get("source"), dict) else {}
+        if "git" in source:
+            spec = str(source.get("git"))
+            declared.append(
+                _declared(manifest, name, spec, False, "git", "transitive")
+            )
+            risks.append(
+                _risk(
+                    "url_dependency",
+                    manifest,
+                    f"{name}: git {spec}",
+                    "high",
+                    True,
+                )
+            )
+            continue
+        if "url" in source:
+            spec = str(source.get("url"))
+            declared.append(
+                _declared(manifest, name, spec, False, "url", "transitive")
+            )
+            risks.append(
+                _risk(
+                    "url_dependency",
+                    manifest,
+                    f"{name}: {spec}",
+                    "high",
+                    True,
+                )
+            )
+            continue
+        if any(key in source for key in ("path", "editable", "virtual")):
+            kind = next(key for key in ("path", "editable", "virtual") if key in source)
+            spec = str(source.get(kind))
+            declared.append(
+                _declared(manifest, name, spec, False, "local", "transitive")
+            )
+            risks.append(
+                _risk(
+                    "local_dependency",
+                    manifest,
+                    f"{name}: {kind} {spec}",
+                    "medium",
+                    False,
+                )
+            )
+            continue
+        if "registry" in source:
+            sdist = pkg.get("sdist") if isinstance(pkg.get("sdist"), dict) else {}
+            wheels = pkg.get("wheels") if isinstance(pkg.get("wheels"), list) else []
+            has_hash = bool(sdist.get("hash")) or any(
+                isinstance(wheel, dict) and wheel.get("hash") for wheel in wheels
+            )
+            pinned = bool(version) and has_hash
+            spec = version or "(no version)"
+            declared.append(
+                _declared(manifest, name, spec, pinned, "registry", "transitive")
+            )
+            if not pinned:
+                risks.append(
+                    _risk(
+                        "unpinned_dependency",
+                        manifest,
+                        f"{name}: {spec}",
+                        "low",
+                        False,
+                    )
+                )
+            continue
+        risks.append(
+            _risk(
+                "unparsed_lock_entry",
+                manifest,
+                f"{name}: unrecognized source {source!r}",
+                "medium",
+                False,
+            )
+        )
+
+
 MANIFEST_PARSERS: dict[str, Callable[..., None]] = {
     "requirements.txt": _parse_requirements_txt,
     "pyproject.toml": _parse_pyproject,
@@ -1194,6 +1671,12 @@ MANIFEST_PARSERS: dict[str, Callable[..., None]] = {
     "go.mod": _parse_go_mod,
     "Cargo.toml": _parse_cargo_toml,
     "Gemfile.lock": _parse_gemfile_lock,
+    "package-lock.json": _parse_package_lock,
+    "pnpm-lock.yaml": _parse_pnpm_lock,
+    "Cargo.lock": _parse_cargo_lock,
+    "go.sum": _parse_go_sum,
+    "poetry.lock": _parse_poetry_lock,
+    "uv.lock": _parse_uv_lock,
 }
 
 
