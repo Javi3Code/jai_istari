@@ -1333,6 +1333,164 @@ class TestGovulncheckBridge(unittest.TestCase):
             self.assertEqual(adapters.find_govulncheck(), str(fallback))
 
 
+class TestGovulncheckDbDirConfiguration(unittest.TestCase):
+    """GOVULNCHECK_DB_DIR: operator-configured, read at call time, strictly validated."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+        self.root = write_tree(
+            self.base / "repo",
+            {
+                "go.mod": "module example.com/x\n\ngo 1.22\n",
+                "main.go": "package main\n\nfunc main() {}\n",
+            },
+        )
+        binary = self.base / "bin" / "govulncheck"
+        binary.parent.mkdir(parents=True)
+        binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        binary.chmod(0o755)
+        self.binary = str(binary)
+        self.db = self.base / "vulndb"
+        (self.db / "index").mkdir(parents=True)
+        (self.db / "index" / "modules.json").write_text("[]\n", encoding="utf-8")
+        self.runner = FakeGovulncheckRunner(exit_code=3, stdout=GOVULNCHECK_STREAM)
+
+    def _review(self, env, **kwargs):
+        workdir = self.base / "workdir"
+        workdir.mkdir(exist_ok=True)
+        ctx = make_ctx(workdir, evidence={"download": {"root": str(self.root)}})
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            adapters, "find_govulncheck", return_value=self.binary
+        ):
+            return adapters.adapter_dependency_review(ctx, **kwargs)
+
+    def test_validator_accepts_existing_local_directory(self):
+        resolved = adapters.validate_govulncheck_db_dir(str(self.db))
+        self.assertEqual(resolved, self.db.resolve())
+        self.assertTrue(resolved.is_dir())
+
+    def test_validator_rejects_urls_schemes_modules_and_bad_paths(self):
+        plain_file = self.base / "plain.txt"
+        plain_file.write_text("x", encoding="utf-8")
+        rejected = [
+            "https://vuln.go.dev",  # remote db URL
+            "http://example.com/db",  # remote db URL
+            "file:///tmp/db",  # file URL, not a plain path
+            "git+ssh://git@host/db",  # network scheme
+            "example.com/db@v1.0.0",  # module specification
+            "db@latest",  # module specification
+            "-db",  # flag injection
+            "--db=/tmp/db",  # flag injection
+            "",  # empty
+            "   ",  # whitespace only
+            str(self.base / "no-such-db"),  # does not exist
+            str(plain_file),  # not a directory
+            "db\x00dir",  # NUL byte
+            "db\ndir",  # control character
+            None,  # not a string
+            123,  # not a string
+        ]
+        for value in rejected:
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    adapters.validate_govulncheck_db_dir(value)
+
+    def test_env_unset_or_empty_resolves_to_none_without_error(self):
+        for env in ({}, {"GOVULNCHECK_DB_DIR": ""}, {"GOVULNCHECK_DB_DIR": "   "}):
+            with self.subTest(env=env):
+                path, error = adapters.resolve_govulncheck_db_dir(env)
+                self.assertIsNone(path)
+                self.assertIsNone(error)
+
+    def test_env_valid_directory_resolves_to_path(self):
+        path, error = adapters.resolve_govulncheck_db_dir(
+            {"GOVULNCHECK_DB_DIR": str(self.db)}
+        )
+        self.assertIsNone(error)
+        self.assertEqual(path, self.db.resolve())
+
+    def test_env_invalid_directory_reports_validation_error(self):
+        path, error = adapters.resolve_govulncheck_db_dir(
+            {"GOVULNCHECK_DB_DIR": "https://vuln.go.dev"}
+        )
+        self.assertIsNone(path)
+        self.assertIsInstance(error, str)
+        self.assertTrue(error)
+
+    def test_adapter_reads_db_dir_env_at_call_time(self):
+        # Unset: explicit skip, nothing executed.
+        result = self._review({}, runner=self.runner)
+        bridge = result.evidence["govulncheck"]
+        self.assertEqual(bridge["status"], "skipped")
+        self.assertIn("GOVULNCHECK_DB_DIR", bridge["reason"])
+        self.assertIn("offline", bridge["reason"])
+        self.assertIs(bridge["executed"], False)
+        self.assertEqual(self.runner.calls, [])
+        # Same process, now configured: the executed path runs with the
+        # validated db dir, the injected runner and the injected timeout.
+        result = self._review(
+            {"GOVULNCHECK_DB_DIR": str(self.db)}, runner=self.runner, timeout=7
+        )
+        bridge = result.evidence["govulncheck"]
+        self.assertEqual(bridge["status"], "advisory")
+        self.assertIs(bridge["executed"], True)
+        self.assertIs(bridge["offline"], True)
+        self.assertEqual(len(self.runner.calls), 1)
+        call = self.runner.calls[0]
+        self.assertTrue(call["argv"][2].startswith("file://"))
+        self.assertEqual(call["cwd"], str(self.root))
+        self.assertEqual(call["timeout"], 7)
+        self.assertEqual(adapters.secret_env_keys(call["env"]), [])
+
+    def test_adapter_invalid_db_dir_skips_without_running(self):
+        invalid = [
+            "https://vuln.go.dev",
+            "file:///tmp/db",
+            "example.com/db@v1.0.0",
+            str(self.base / "no-such-db"),
+        ]
+        for value in invalid:
+            with self.subTest(value=value):
+                self.runner.calls.clear()
+                result = self._review(
+                    {"GOVULNCHECK_DB_DIR": value}, runner=self.runner
+                )
+                bridge = result.evidence["govulncheck"]
+                self.assertEqual(bridge["status"], "skipped")
+                self.assertIs(bridge["executed"], False)
+                self.assertIn("GOVULNCHECK_DB_DIR", bridge["reason"])
+                self.assertEqual(self.runner.calls, [])
+
+    def test_executed_findings_stay_advisory_and_never_change_verdict(self):
+        result = self._review(
+            {"GOVULNCHECK_DB_DIR": str(self.db)}, runner=self.runner
+        )
+        self.assertTrue(result.passed, msg=result.evidence)
+        self.assertEqual(result.evidence["blocking"], [])
+        self.assertEqual(result.evidence["risks"], [])
+        bridge = result.evidence["govulncheck"]
+        self.assertEqual(bridge["status"], "advisory")
+        self.assertEqual(bridge["finding_count"], 2)
+        self.assertIs(bridge["advisory_only"], True)
+
+    def test_advisory_validates_string_db_dir_as_well(self):
+        # Defense in depth: the bridge itself rejects URL/module db_dir values.
+        for value in ("https://vuln.go.dev", "file:///tmp/db", "db@v1"):
+            with self.subTest(value=value):
+                self.runner.calls.clear()
+                result = adapters.govulncheck_advisory(
+                    self.root,
+                    runner=self.runner,
+                    binary=self.binary,
+                    db_dir=value,
+                )
+                self.assertEqual(result["status"], "skipped")
+                self.assertIn("offline", result["reason"])
+                self.assertEqual(self.runner.calls, [])
+
+
 class TestDependencyReviewGovulncheck(unittest.TestCase):
     """Phase 6 carries the govulncheck bridge as advisory metadata only."""
 
@@ -1340,6 +1498,11 @@ class TestDependencyReviewGovulncheck(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.base = Path(self._tmp.name)
+        binary = self.base / "bin" / "govulncheck"
+        binary.parent.mkdir(parents=True)
+        binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        binary.chmod(0o755)
+        self.binary = str(binary)
 
     def _review(self, files):
         root = write_tree(self.base / "repo", files)
@@ -1352,13 +1515,22 @@ class TestDependencyReviewGovulncheck(unittest.TestCase):
         return adapters.adapter_dependency_review(ctx)
 
     def test_go_repo_review_records_explicit_offline_skip(self):
-        result = self._review(
-            {"go.mod": "module example.com/x\n\ngo 1.22\n", "main.go": "package main\n"}
-        )
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if key != "GOVULNCHECK_DB_DIR"
+        }
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            adapters, "find_govulncheck", return_value=self.binary
+        ):
+            result = self._review(
+                {"go.mod": "module example.com/x\n\ngo 1.22\n", "main.go": "package main\n"}
+            )
         self.assertTrue(result.passed, msg=result.evidence)
         bridge = result.evidence["govulncheck"]
         self.assertEqual(bridge["status"], "skipped")
         self.assertIn("offline", bridge["reason"])
+        self.assertIn("GOVULNCHECK_DB_DIR", bridge["reason"])
         self.assertIs(bridge["advisory_only"], True)
         self.assertEqual(result.evidence["blocking"], [])
 

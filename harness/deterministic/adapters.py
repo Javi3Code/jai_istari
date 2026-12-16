@@ -7,7 +7,9 @@ the disposable sandbox, and only allowlisted unittest commands built from our ow
 inspection inventory are ever run. The phase-6 govulncheck bridge is advisory
 only: it runs an installed binary offline against a local vulnerability database
 with a strict argv allowlist, a scrubbed environment and ``shell=False``, and it
-never changes an allow/deny verdict.
+never changes an allow/deny verdict. The local database directory is
+operator-configured via ``GOVULNCHECK_DB_DIR`` (read at call time, strictly
+validated); unconfigured or invalid degrades to an explicit skip.
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ import tarfile
 import tomllib
 import urllib.parse
 import urllib.request
+from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
@@ -1790,9 +1793,62 @@ GOVULNCHECK_ENV_OVERRIDES = {
     "GOTOOLCHAIN": "local",
     "GO_TELEMETRY_CHILD": "2",
 }
-# Local offline vulnerability database directory (a ``file://`` source for
-# govulncheck -db). None means no local database: the bridge skips explicitly.
-GOVULNCHECK_DB_DIR: Path | None = None
+# Operator-configured local offline vulnerability database directory (a
+# ``file://`` source for govulncheck -db), read from the environment at call
+# time. Unset or invalid means no local database: the bridge skips explicitly.
+GOVULNCHECK_DB_DIR_ENV = "GOVULNCHECK_DB_DIR"
+_DB_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*:")
+
+
+def validate_govulncheck_db_dir(value: Any) -> Path:
+    """Strictly validates an operator-provided offline DB directory.
+
+    The value must be a plain local path: it must exist and be a directory,
+    and it must never carry a URL/network scheme (``http://``, ``file://``,
+    ``git+ssh://``, ...), a module specification (``module@version``, which
+    could be resolved as a module to download or execute), a leading dash
+    (flag injection) or control characters. Returns the resolved directory;
+    raises ValueError with an operator-readable reason otherwise.
+    """
+    if not isinstance(value, str):
+        raise ValueError("db dir must be a string path")
+    text = value.strip()
+    if not text:
+        raise ValueError("db dir is empty")
+    if any(ord(char) < 32 or ord(char) == 127 for char in text):
+        raise ValueError("db dir contains control characters")
+    if text.startswith("-"):
+        raise ValueError("db dir must not start with '-' (flag injection)")
+    if _DB_SCHEME_RE.match(text) or "://" in text:
+        raise ValueError("db dir must be a local path, not a URL or network scheme")
+    if "@" in text:
+        raise ValueError("db dir must be a local path, not a module specification")
+    path = Path(text)
+    if not path.exists():
+        raise ValueError(f"db dir does not exist: {text}")
+    resolved = path.resolve()
+    if not resolved.is_dir():
+        raise ValueError(f"db dir is not a directory: {text}")
+    return resolved
+
+
+def resolve_govulncheck_db_dir(
+    env: Mapping[str, str] | None = None,
+) -> tuple[Path | None, str | None]:
+    """Reads GOVULNCHECK_DB_DIR at call time and validates it strictly.
+
+    Returns ``(resolved_path, None)`` for a valid local directory,
+    ``(None, None)`` when unset or empty, and ``(None, error)`` when the
+    configured value fails strict validation.
+    """
+    source = os.environ if env is None else env
+    raw = source.get(GOVULNCHECK_DB_DIR_ENV)
+    if raw is None or not raw.strip():
+        return None, None
+    try:
+        return validate_govulncheck_db_dir(raw), None
+    except ValueError as exc:
+        return None, str(exc)
 
 
 def find_govulncheck() -> str | None:
@@ -1986,13 +2042,25 @@ def govulncheck_advisory(
             "status": "skipped",
             "reason": "no local vulnerability DB available offline (GOVULNCHECK_DB_DIR not set)",
         }
-    db_path = Path(db_dir)
-    if not db_path.is_dir():
-        return {
-            **base,
-            "status": "skipped",
-            "reason": f"no local vulnerability DB available offline: {db_dir} is not a directory",
-        }
+    if isinstance(db_dir, str):
+        # Defense in depth: validate the configured directory strictly here
+        # too, so a URL or module value can never reach the argv builder.
+        try:
+            db_path = validate_govulncheck_db_dir(db_dir)
+        except ValueError as exc:
+            return {
+                **base,
+                "status": "skipped",
+                "reason": f"no local vulnerability DB available offline: {exc}",
+            }
+    else:
+        db_path = Path(db_dir)
+        if not db_path.is_dir():
+            return {
+                **base,
+                "status": "skipped",
+                "reason": f"no local vulnerability DB available offline: {db_dir} is not a directory",
+            }
     argv = build_govulncheck_argv(binary, db_path, root_path)
     if not govulncheck_argv_allowed(argv):
         return {
@@ -2050,7 +2118,12 @@ def govulncheck_advisory(
     }
 
 
-def adapter_dependency_review(ctx: PipelineContext) -> PhaseResult:
+def adapter_dependency_review(
+    ctx: PipelineContext,
+    *,
+    runner: Callable[..., CommandResult] | None = None,
+    timeout: float = GOVULNCHECK_TIMEOUT_SECONDS,
+) -> PhaseResult:
     root_value = (ctx.evidence.get("download") or {}).get("root") or (
         ctx.evidence.get("inspect") or {}
     ).get("root")
@@ -2079,14 +2152,30 @@ def adapter_dependency_review(ctx: PipelineContext) -> PhaseResult:
     risks = facts["risks"]
     blocking = [risk for risk in risks if risk["blocking"]]
     assessed = not any(risk["kind"] == "unparsed_manifest" for risk in risks)
+    # Advisory metadata only: never feeds passed/blocking/assessed above.
+    # The DB directory is read from the environment at call time and strictly
+    # validated; an invalid value degrades to an explicit skip. The runner and
+    # timeout are injectable so the executed path is testable and cannot hang.
+    db_dir, db_error = resolve_govulncheck_db_dir()
+    if db_error is not None:
+        govulncheck = {
+            "tool": "govulncheck",
+            "advisory_only": True,
+            "executed": False,
+            "status": "skipped",
+            "reason": f"GOVULNCHECK_DB_DIR rejected by strict validation: {db_error}",
+        }
+    else:
+        govulncheck = govulncheck_advisory(
+            root, db_dir=db_dir, runner=runner, timeout=timeout
+        )
     evidence = {
         "manifests": facts["manifests"],
         "declared": facts["declared"],
         "risks": risks,
         "blocking": blocking,
         "assessed": assessed,
-        # Advisory metadata only: never feeds passed/blocking/assessed above.
-        "govulncheck": govulncheck_advisory(root, db_dir=GOVULNCHECK_DB_DIR),
+        "govulncheck": govulncheck,
     }
     passed = assessed and not blocking
     if not passed:
