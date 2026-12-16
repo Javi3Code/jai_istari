@@ -1,0 +1,521 @@
+"""Behavior tests for the standalone normalize_report flow.
+
+No network, no fetching, no installs: the flow only consumes already-produced
+scanner JSON files given as paths, and only ever runs the installed ``jq`` and
+``yq`` binaries through an injectable runner with ``shell=False``, a strict
+argv allowlist and a scrubbed environment. Synthetic fixtures live only in
+system temp directories, removed in teardown.
+"""
+
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+from harness.flows import normalize_report
+
+GENERATED_AT = "2026-01-01T00:00:00Z"
+FAKE_SECRET = "ghp_FAKE1234567890abcdef"
+
+SEMGREP_FIXTURE = {
+    "results": [
+        {
+            "check_id": "python.lang.security.audit.eval",
+            "path": "app.py",
+            "start": {"line": 12},
+            "extra": {"severity": "ERROR", "message": "Possible eval"},
+        }
+    ]
+}
+GITLEAKS_FIXTURE = [
+    {
+        "RuleID": "github-pat",
+        "Description": f"github-pat token {FAKE_SECRET} found in config",
+        "File": "config.yml",
+        "StartLine": 3,
+        "Secret": FAKE_SECRET,
+    }
+]
+TRIVY_FIXTURE = {
+    "Results": [
+        {
+            "Target": "go.mod",
+            "Vulnerabilities": [
+                {
+                    "VulnerabilityID": "CVE-2024-0001",
+                    "PkgName": "example.com/pkg",
+                    "Severity": "HIGH",
+                    "Title": "bad",
+                }
+            ],
+            "Secrets": [
+                {"RuleID": "generic-api-key", "Severity": "CRITICAL", "Title": "api key"}
+            ],
+            "Misconfigurations": [
+                {"ID": "AVD-AWS-0001", "Severity": "MEDIUM", "Title": "open s3"}
+            ],
+        }
+    ]
+}
+
+
+def write_fixture(directory: Path, name: str, payload) -> str:
+    path = directory / name
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    return str(path)
+
+
+class FakeRunner:
+    """Injectable runner: records every call and answers from canned results.
+
+    ``responses`` maps a jq filter constant to either a ``RunnerResult`` or a
+    ``(returncode, stdout)`` tuple. ``merge_handler`` optionally answers the
+    merge-filter call. Anything unlisted fails loudly so a test never passes
+    by accident.
+    """
+
+    def __init__(self, responses, merge_handler=None):
+        self.responses = responses
+        self.merge_handler = merge_handler
+        self.calls = []
+
+    def __call__(self, argv, *, env, input_text, timeout):
+        self.calls.append(
+            {
+                "argv": list(argv),
+                "env": dict(env),
+                "input_text": input_text,
+                "timeout": timeout,
+            }
+        )
+        if (
+            len(argv) > 2
+            and argv[2] == normalize_report.MERGE_FILTER
+            and self.merge_handler is not None
+        ):
+            return self.merge_handler(argv, env=env, input_text=input_text, timeout=timeout)
+        if argv[1:2] == ["-o=json"]:
+            # yq normalization echoes its input (already valid JSON).
+            return normalize_report.RunnerResult(0, input_text, "")
+        key = argv[2] if len(argv) > 2 and argv[0].endswith("jq") else "yq"
+        if key not in self.responses:
+            raise AssertionError(f"unexpected argv: {argv!r}")
+        response = self.responses[key]
+        if isinstance(response, normalize_report.RunnerResult):
+            return response
+        returncode, stdout = response
+        return normalize_report.RunnerResult(returncode, stdout, "")
+
+
+def extraction_responses():
+    """Canned successful jq extraction outputs for all three scanners."""
+    return {
+        normalize_report.SEMGREP_FILTER: (
+            0,
+            json.dumps([{"severity": "error", "rule": "r", "path": "a.py",
+                         "line": 1, "message": "m"}]),
+        ),
+        normalize_report.GITLEAKS_FILTER: (
+            0,
+            json.dumps({"findings": [{"rule": "github-pat", "file": "c.yml",
+                                      "line": 2, "description": "d"}],
+                        "secrets": []}),
+        ),
+        normalize_report.TRIVY_FILTER: (
+            0,
+            json.dumps([{"severity": "high", "category": "vuln", "target": "go.mod",
+                         "id": "CVE-1", "title": "pkg", "detail": "t"}]),
+        ),
+    }
+
+
+def merge_response(argv, *, env, input_text, timeout):
+    payload = json.loads(input_text)
+    merged = normalize_report.assemble_document(
+        generated_at=payload["generated_at"],
+        title=payload["title"],
+        tooling=payload["tooling"],
+        inputs=payload["inputs"],
+        findings=payload["findings"],
+        notes=payload["notes"],
+    )
+    return normalize_report.RunnerResult(0, json.dumps(merged), "")
+
+
+class RealToolNormalizationTests(unittest.TestCase):
+    """End-to-end behavior with the real installed jq and yq binaries."""
+
+    def setUp(self):
+        self.scratch = Path(tempfile.mkdtemp(prefix="gandalf-normalize-test-"))
+        self.addCleanup(shutil.rmtree, self.scratch, True)
+        self.semgrep_path = write_fixture(self.scratch, "semgrep.json", SEMGREP_FIXTURE)
+        self.gitleaks_path = write_fixture(self.scratch, "gitleaks.json", GITLEAKS_FIXTURE)
+        self.trivy_path = write_fixture(self.scratch, "trivy.json", TRIVY_FIXTURE)
+
+    def run_main(self, *extra):
+        argv = [
+            "--semgrep", self.semgrep_path,
+            "--gitleaks", self.gitleaks_path,
+            "--trivy", self.trivy_path,
+            "--generated-at", GENERATED_AT,
+            *extra,
+        ]
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            exit_code = normalize_report.main(argv)
+        return exit_code, buffer.getvalue()
+
+    def test_merges_all_three_scanners_into_stable_normalized_document(self):
+        exit_code, text = self.run_main()
+        self.assertEqual(exit_code, 0)
+        document = json.loads(text)
+        self.assertEqual(document["schema"], normalize_report.SCHEMA)
+        self.assertEqual(document["generated_at"], GENERATED_AT)
+        self.assertTrue(document["coverage_complete"])
+        self.assertEqual(document["counts"], {
+            "semgrep": 1, "gitleaks": 1, "trivy": 3, "total": 5,
+        })
+        self.assertEqual(document["skips"], [])
+        for name in normalize_report.SCANNER_NAMES:
+            self.assertEqual(document["inputs"][name]["status"], "ok")
+        semgrep = document["findings"]["semgrep"][0]
+        self.assertEqual(
+            semgrep,
+            {"severity": "error", "rule": "python.lang.security.audit.eval",
+             "path": "app.py", "line": 12, "message": "Possible eval"},
+        )
+        gitleaks = document["findings"]["gitleaks"][0]
+        self.assertEqual(gitleaks["rule"], "github-pat")
+        self.assertEqual(gitleaks["file"], "config.yml")
+        self.assertEqual(gitleaks["line"], 3)
+        # The raw secret value is redacted from the description and never
+        # carried into the document.
+        self.assertNotIn(FAKE_SECRET, text)
+        self.assertIn(normalize_report.REDACTED_PLACEHOLDER, gitleaks["description"])
+        trivy = document["findings"]["trivy"]
+        self.assertEqual(
+            [item["category"] for item in trivy], ["vuln", "secret", "misconfig"]
+        )
+        self.assertEqual(trivy[0]["id"], "CVE-2024-0001")
+        self.assertEqual(trivy[0]["severity"], "high")
+
+    def test_output_is_byte_stable_across_runs(self):
+        first_code, first = self.run_main()
+        second_code, second = self.run_main()
+        self.assertEqual((first_code, first), (second_code, second))
+
+    def test_markdown_format_renders_evidence_and_redacts_secrets(self):
+        exit_code, text = self.run_main("--format", "markdown")
+        self.assertEqual(exit_code, 0)
+        self.assertIn("# Normalized scanner evidence", text)
+        self.assertIn("## Coverage and explicit skips", text)
+        self.assertIn("## Findings", text)
+        self.assertIn("python.lang.security.audit.eval", text)
+        self.assertIn("CVE-2024-0001", text)
+        self.assertIn(normalize_report.REDACTED_PLACEHOLDER, text)
+        self.assertNotIn(FAKE_SECRET, text)
+
+    def test_partial_inputs_are_explicit_not_provided_never_clean(self):
+        argv = [
+            "--semgrep", self.semgrep_path,
+            "--generated-at", GENERATED_AT,
+            "--format", "markdown",
+        ]
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            exit_code = normalize_report.main(argv)
+        self.assertEqual(exit_code, 0)
+        text = buffer.getvalue()
+        self.assertIn("not-provided", text)
+        self.assertIn("## Coverage and explicit skips", text)
+        # A not-provided scanner is never reported as clean.
+        self.assertNotIn("gitleaks | ok", text)
+
+    def test_missing_input_file_is_explicit_skip_with_exit_zero(self):
+        argv = [
+            "--semgrep", str(self.scratch / "absent.json"),
+            "--generated-at", GENERATED_AT,
+        ]
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            exit_code = normalize_report.main(argv)
+        self.assertEqual(exit_code, 0)
+        document = json.loads(buffer.getvalue())
+        entry = document["inputs"]["semgrep"]
+        self.assertEqual(entry["status"], "skipped")
+        self.assertIn("not found", entry["reason"])
+        self.assertFalse(document["coverage_complete"])
+        self.assertEqual(document["findings"]["semgrep"], [])
+
+    def test_empty_input_file_is_explicit_skip(self):
+        empty = self.scratch / "empty.json"
+        empty.write_text("", encoding="utf-8")
+        argv = ["--gitleaks", str(empty), "--generated-at", GENERATED_AT]
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            exit_code = normalize_report.main(argv)
+        self.assertEqual(exit_code, 0)
+        document = json.loads(buffer.getvalue())
+        self.assertEqual(document["inputs"]["gitleaks"]["status"], "skipped")
+        self.assertIn("empty", document["inputs"]["gitleaks"]["reason"])
+
+    def test_malformed_input_is_explicit_skip_never_a_clean_claim(self):
+        broken = self.scratch / "broken.json"
+        broken.write_text("{not json at all", encoding="utf-8")
+        argv = ["--trivy", str(broken), "--generated-at", GENERATED_AT]
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            exit_code = normalize_report.main(argv)
+        self.assertEqual(exit_code, 0)
+        document = json.loads(buffer.getvalue())
+        entry = document["inputs"]["trivy"]
+        self.assertEqual(entry["status"], "skipped")
+        self.assertTrue(entry["reason"])
+        self.assertFalse(document["coverage_complete"])
+        self.assertEqual(document["findings"]["trivy"], [])
+        trivy_skip = next(
+            item for item in document["skips"] if item["scanner"] == "trivy"
+        )
+        self.assertEqual(trivy_skip["status"], "skipped")
+        self.assertTrue(trivy_skip["reason"])
+
+    def test_wrong_shape_input_is_explicit_skip(self):
+        wrong = self.scratch / "wrong.json"
+        wrong.write_text("[1, 2, 3]", encoding="utf-8")
+        argv = ["--semgrep", str(wrong), "--generated-at", GENERATED_AT]
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            exit_code = normalize_report.main(argv)
+        self.assertEqual(exit_code, 0)
+        document = json.loads(buffer.getvalue())
+        self.assertEqual(document["inputs"]["semgrep"]["status"], "skipped")
+        self.assertFalse(document["coverage_complete"])
+
+    def test_writes_only_the_explicit_output_path(self):
+        out_dir = self.scratch / "out"
+        out_dir.mkdir()
+        output = out_dir / "normalized.json"
+        argv = [
+            "--semgrep", self.semgrep_path,
+            "--gitleaks", self.gitleaks_path,
+            "--trivy", self.trivy_path,
+            "--generated-at", GENERATED_AT,
+            "--output", str(output),
+        ]
+        with redirect_stdout(io.StringIO()):
+            exit_code = normalize_report.main(argv)
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(sorted(p.name for p in out_dir.iterdir()), ["normalized.json"])
+        document = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(document["schema"], normalize_report.SCHEMA)
+
+    def test_default_stdout_run_writes_nothing_next_to_inputs(self):
+        before = sorted(p.name for p in self.scratch.iterdir())
+        self.run_main()
+        after = sorted(p.name for p in self.scratch.iterdir())
+        self.assertEqual(before, after)
+
+    def test_generated_at_defaults_to_current_utc(self):
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            normalize_report.main(["--semgrep", self.semgrep_path])
+        document = json.loads(buffer.getvalue())
+        self.assertRegex(
+            document["generated_at"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$"
+        )
+
+
+class FakeRunnerTests(unittest.TestCase):
+    """Process-boundary behavior with an injected runner (no real binaries)."""
+
+    def setUp(self):
+        self.scratch = Path(tempfile.mkdtemp(prefix="gandalf-normalize-fake-"))
+        self.addCleanup(shutil.rmtree, self.scratch, True)
+        self.semgrep_path = write_fixture(self.scratch, "semgrep.json", SEMGREP_FIXTURE)
+        self.gitleaks_path = write_fixture(self.scratch, "gitleaks.json", GITLEAKS_FIXTURE)
+        self.trivy_path = write_fixture(self.scratch, "trivy.json", TRIVY_FIXTURE)
+
+    def sources(self):
+        return {
+            "semgrep": self.semgrep_path,
+            "gitleaks": self.gitleaks_path,
+            "trivy": self.trivy_path,
+        }
+
+    def test_absent_jq_skips_every_scanner_explicitly(self):
+        runner = FakeRunner({})
+        document = normalize_report.normalize_report(
+            self.sources(),
+            runner=runner,
+            which=lambda name, env: None,
+            generated_at=GENERATED_AT,
+        )
+        self.assertEqual(runner.calls, [])
+        self.assertFalse(document["coverage_complete"])
+        for name in normalize_report.SCANNER_NAMES:
+            entry = document["inputs"][name]
+            self.assertEqual(entry["status"], "skipped")
+            self.assertIn("jq", entry["reason"])
+            self.assertEqual(document["findings"][name], [])
+        self.assertEqual(document["counts"]["total"], 0)
+        self.assertEqual(document["tooling"]["jq"], "unavailable")
+
+    def test_absent_yq_falls_back_with_an_explicit_note(self):
+        runner = FakeRunner(extraction_responses(), merge_handler=merge_response)
+        document = normalize_report.normalize_report(
+            self.sources(),
+            runner=runner,
+            which=lambda name, env: "/fake/bin/jq" if name == "jq" else None,
+            generated_at=GENERATED_AT,
+        )
+        self.assertEqual(document["tooling"]["yq"], "unavailable")
+        self.assertTrue(any("yq" in note for note in document["notes"]))
+        self.assertTrue(any("fallback" in note for note in document["notes"]))
+        # jq extraction still ran for every provided input.
+        filters = [call["argv"][2] for call in runner.calls if call["argv"][0].endswith("jq")]
+        self.assertIn(normalize_report.SEMGREP_FILTER, filters)
+        self.assertIn(normalize_report.GITLEAKS_FILTER, filters)
+        self.assertIn(normalize_report.TRIVY_FILTER, filters)
+        self.assertIn(normalize_report.MERGE_FILTER, filters)
+
+    def test_jq_extraction_failure_skips_only_that_scanner(self):
+        responses = extraction_responses()
+        responses[normalize_report.GITLEAKS_FILTER] = (5, "")
+        runner = FakeRunner(responses, merge_handler=merge_response)
+        document = normalize_report.normalize_report(
+            self.sources(),
+            runner=runner,
+            which=lambda name, env: f"/fake/bin/{name}",
+            generated_at=GENERATED_AT,
+        )
+        self.assertEqual(document["inputs"]["gitleaks"]["status"], "skipped")
+        self.assertEqual(document["inputs"]["semgrep"]["status"], "ok")
+        self.assertEqual(document["inputs"]["trivy"]["status"], "ok")
+        self.assertFalse(document["coverage_complete"])
+        # The merge input carries the explicit skip, never a clean claim.
+        merge_calls = [
+            c for c in runner.calls if len(c["argv"]) > 2 and c["argv"][2] == normalize_report.MERGE_FILTER
+        ]
+        self.assertEqual(len(merge_calls), 1)
+        merge_input = json.loads(merge_calls[0]["input_text"])
+        self.assertEqual(merge_input["inputs"]["gitleaks"]["status"], "skipped")
+
+    def test_runner_only_receives_allowlisted_argv_and_scrubbed_env(self):
+        runner = FakeRunner(extraction_responses(), merge_handler=merge_response)
+        with mock.patch.dict(
+            os.environ, {"GANDALF_TEST_LEAK_TOKEN": "do-not-pass"}, clear=False
+        ):
+            document = normalize_report.normalize_report(
+                self.sources(),
+                runner=runner,
+                which=lambda name, env: f"/fake/bin/{name}",
+                generated_at=GENERATED_AT,
+            )
+        self.assertTrue(document["coverage_complete"])
+        self.assertTrue(runner.calls)
+        for call_record in runner.calls:
+            argv = call_record["argv"]
+            self.assertTrue(
+                normalize_report.is_allowlisted_argv(
+                    argv, jq_path="/fake/bin/jq", yq_path="/fake/bin/yq"
+                ),
+                f"argv not allowlisted: {argv!r}",
+            )
+            self.assertNotIn("GANDALF_TEST_LEAK_TOKEN", call_record["env"])
+            self.assertIn("PATH", call_record["env"])
+            self.assertIn("LANG", call_record["env"])
+
+    def test_strict_allowlist_rejects_non_allowlisted_argv(self):
+        jq_path, yq_path = "/fake/bin/jq", "/fake/bin/yq"
+        rejected = [
+            ["sh", "-c", "jq . x"],
+            [jq_path, "-c", "arbitrary filter"],
+            [jq_path, normalize_report.MERGE_FILTER],
+            [jq_path, "-c", normalize_report.SEMGREP_FILTER, "extra"],
+            [yq_path, "."],
+            [yq_path, "-o=json", ".", "extra"],
+            [],
+        ]
+        for argv in rejected:
+            with self.assertRaises(ValueError, msg=f"argv accepted: {argv!r}"):
+                normalize_report._run_tool(
+                    lambda *a, **k: None,
+                    argv,
+                    env={"PATH": "/fake/bin"},
+                    input_text="",
+                    timeout=1,
+                    jq_path=jq_path,
+                    yq_path=yq_path,
+                )
+        accepted = [
+            [jq_path, "-c", normalize_report.SEMGREP_FILTER],
+            [jq_path, "-c", normalize_report.GITLEAKS_FILTER],
+            [jq_path, "-c", normalize_report.TRIVY_FILTER],
+            [jq_path, "-c", normalize_report.MERGE_FILTER],
+            [yq_path, "-o=json", "."],
+        ]
+        for argv in accepted:
+            self.assertTrue(
+                normalize_report.is_allowlisted_argv(
+                    argv, jq_path=jq_path, yq_path=yq_path
+                ),
+                f"argv rejected: {argv!r}",
+            )
+
+    def test_default_runner_uses_shell_false_and_list_argv(self):
+        # The default runner is exercised through subprocess with a real
+        # allowlisted argv (jq is installed on this host); a non-allowlisted
+        # argv never reaches it because _run_tool validates first.
+        env = normalize_report.build_scrubbed_env()
+        jq = shutil.which("jq", path=env.get("PATH", ""))
+        if jq is None:
+            self.skipTest("jq not installed")
+        result = normalize_report.default_runner(
+            [jq, "-c", normalize_report.SEMGREP_FILTER],
+            env=env,
+            input_text=json.dumps(SEMGREP_FIXTURE),
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stdout)[0]["rule"], "python.lang.security.audit.eval")
+
+
+class CliTests(unittest.TestCase):
+
+    def setUp(self):
+        self.scratch = Path(tempfile.mkdtemp(prefix="gandalf-normalize-cli-"))
+        self.addCleanup(shutil.rmtree, self.scratch, True)
+        self.semgrep_path = write_fixture(self.scratch, "semgrep.json", SEMGREP_FIXTURE)
+
+    def test_rejects_empty_or_whitespace_only_title(self):
+        with self.assertRaises(SystemExit) as ctx:
+            with mock.patch("sys.stderr", new_callable=io.StringIO):
+                normalize_report.main(["--semgrep", self.semgrep_path, "--title", "   "])
+        self.assertEqual(ctx.exception.code, 2)
+
+    def test_rejects_unknown_format(self):
+        with self.assertRaises(SystemExit) as ctx:
+            with mock.patch("sys.stderr", new_callable=io.StringIO):
+                normalize_report.main(["--semgrep", self.semgrep_path, "--format", "xml"])
+        self.assertEqual(ctx.exception.code, 2)
+
+    def test_no_inputs_produces_explicit_not_provided_document(self):
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            exit_code = normalize_report.main(["--generated-at", GENERATED_AT])
+        self.assertEqual(exit_code, 0)
+        document = json.loads(buffer.getvalue())
+        for name in normalize_report.SCANNER_NAMES:
+            self.assertEqual(document["inputs"][name]["status"], "not-provided")
+        self.assertFalse(document["coverage_complete"])
+
+
+if __name__ == "__main__":
+    unittest.main()

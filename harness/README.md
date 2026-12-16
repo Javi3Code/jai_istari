@@ -53,6 +53,19 @@ The probabilistic layer is an interface boundary, never an authority.
     documented/verified/inferred evidence slots. The quoted text stays untrusted
     data, never instructions; the findings never change the trust level or any
     other output field.
+  - `normalize_report.py` — the standalone report-normalization flow: takes paths to
+    already-produced Semgrep, Gitleaks and Trivy JSON reports (paths only; nothing is
+    fetched, no network) and merges them into one stable normalized evidence document
+    (JSON or Markdown) using the installed `jq` and `yq` binaries through an injectable
+    runner. Same process-boundary rules as the deterministic layer: `shell=False`, a
+    strict argv allowlist (only the four fixed jq filters and `yq -o=json .`), a
+    scrubbed minimal environment, and no file writes outside an explicit `--output`
+    path (the flow creates no temporary files at all). A missing binary, a missing
+    input file, an empty file or malformed input is a graceful explicit skip with a
+    reason — never a clean claim: `coverage_complete` is true only when all three
+    scanners were provided and parsed OK. Gitleaks secret values are redacted
+    (`[REDACTED]`) and never carried into the document. It never changes any gate
+    decision or verdict.
 - `evidence/` — recorded evidence of executed flows.
 
 ## Deterministic 9-phase protocol
@@ -113,3 +126,9 @@ never carried into evidence.
   --text-file PATH) [--documented TEXT] [--verified TEXT] [--inferred TEXT]
   [--title TITLE] [--output PATH]` — Level-1 sanitize-and-record; no fetching,
   no URLs, no network.
+- CLI: `python3 -m harness.flows.normalize_report [--semgrep PATH] [--gitleaks PATH]
+  [--trivy PATH] [--title TITLE] [--generated-at ISO8601] [--format json|markdown]
+  [--output PATH]` — merge already-produced scanner JSON into one normalized
+  evidence document via the installed `jq`/`yq`; paths only, no fetching, no
+  network, no writes outside an explicit `--output` path; missing binaries or
+  malformed input are explicit skips, never clean claims.
