@@ -675,6 +675,40 @@ class TestRenderEvidence(unittest.TestCase):
         self.assertEqual(custom.splitlines()[0], "# Custom evaluation title")
         self.assertNotIn("First end-to-end flow", custom)
 
+    def test_render_rejects_empty_or_whitespace_only_title(self):
+        # Direct callers of render_evidence get the same explicit signal the
+        # CLI gives: an empty or whitespace-only title is rejected, never
+        # silently replaced by the derived default title.
+        report = sample_report()
+        for bad_title in ("", "   ", "\t\n ", "\u00a0"):
+            with self.subTest(title=bad_title):
+                with self.assertRaises(ValueError):
+                    evaluate_repo.render_evidence(
+                        report,
+                        command="cmd",
+                        title=bad_title,
+                        scanner_versions={},
+                        generated_at="2026-12-15T12:00:00Z",
+                    )
+        # The rejection happens before any rendering work and leaves the
+        # report untouched.
+        self.assertEqual(report, sample_report())
+
+    def test_render_accepts_none_title_and_falls_back_to_derived_default(self):
+        # PRESERVE: an omitted (None) title keeps the derived default heading.
+        report = sample_report()
+        text = evaluate_repo.render_evidence(
+            report,
+            command="cmd",
+            title=None,
+            scanner_versions={},
+            generated_at="2026-12-15T12:00:00Z",
+        )
+        self.assertEqual(
+            text.splitlines()[0],
+            f"# Repository evaluation — octocat/Hello-World@{COMMIT}",
+        )
+
     def test_render_falls_back_to_report_cleanup_failures(self):
         report = sample_report()
         report["cleanup_failures"] = [

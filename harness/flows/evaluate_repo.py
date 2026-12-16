@@ -578,6 +578,11 @@ def render_evidence(
     observations: dict[str, Any] | None = None,
     generated_at: str | None = None,
 ) -> str:
+    if title is not None and not title.strip():
+        raise ValueError(
+            "title must not be empty or whitespace-only; pass None to use "
+            "the derived default title"
+        )
     candidate = report.get("candidate") or {}
     owner = candidate.get("owner")
     repo = candidate.get("repo")
@@ -604,8 +609,9 @@ def render_evidence(
     heading = title or f"Repository evaluation — {owner}/{repo}@{commit}"
     # The title is whitespace-collapsed here (runs of whitespace become single
     # spaces and leading/trailing whitespace is stripped) so the Markdown H1
-    # stays a single line. An explicitly empty or whitespace-only --title is
-    # rejected by the CLI before a run starts (see main()).
+    # stays a single line. An empty or whitespace-only title is rejected both
+    # here (ValueError, for direct callers) and by the CLI before a run starts
+    # (see main()), so both entry points give the same explicit signal.
     lines.append("# " + " ".join(str(heading).split()))
     lines.append("")
     lines.append(f"- Generated (UTC): {timestamp}")
