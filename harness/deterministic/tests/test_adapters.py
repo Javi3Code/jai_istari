@@ -1108,15 +1108,58 @@ class TestGovulncheckBridge(unittest.TestCase):
         self.assertIs(result["advisory_only"], True)
         self.assertEqual(runner.calls, [])
 
-    def test_skips_when_binary_missing(self):
+    def test_skips_when_binary_not_configured(self):
         runner = FakeGovulncheckRunner()
-        with mock.patch.object(adapters, "find_govulncheck", return_value=None):
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if key != "GOVULNCHECK_BIN"
+        }
+        with mock.patch.dict(os.environ, env, clear=True):
             result = adapters.govulncheck_advisory(
                 self.root, runner=runner, db_dir=str(self.db)
             )
         self.assertEqual(result["status"], "skipped")
-        self.assertIn("binary", result["reason"])
+        self.assertIn("GOVULNCHECK_BIN", result["reason"])
         self.assertEqual(runner.calls, [])
+
+    def test_invalid_binary_env_skips_without_running(self):
+        runner = FakeGovulncheckRunner()
+        invalid = [
+            "govulncheck",  # relative: never resolved from PATH
+            "./govulncheck",
+            str(self.base / "no-such-bin"),  # does not exist
+            "https://example.com/govulncheck",  # URL/network scheme
+            "-govulncheck",  # flag injection
+            "",
+        ]
+        for value in invalid:
+            with self.subTest(value=value):
+                runner.calls.clear()
+                with mock.patch.dict(
+                    os.environ, {"GOVULNCHECK_BIN": value}, clear=True
+                ):
+                    result = adapters.govulncheck_advisory(
+                        self.root, runner=runner, db_dir=str(self.db)
+                    )
+                self.assertEqual(result["status"], "skipped")
+                self.assertIn("GOVULNCHECK_BIN", result["reason"])
+                self.assertEqual(runner.calls, [])
+
+    def test_advisory_uses_binary_configured_via_env(self):
+        runner = FakeGovulncheckRunner(
+            exit_code=0,
+            stdout=json.dumps({"config": {"protocol_version": "1.11.0"}}) + "\n",
+        )
+        with mock.patch.dict(
+            os.environ, {"GOVULNCHECK_BIN": self.binary}, clear=True
+        ):
+            result = adapters.govulncheck_advisory(
+                self.root, runner=runner, db_dir=str(self.db)
+            )
+        self.assertEqual(result["status"], "advisory")
+        self.assertEqual(len(runner.calls), 1)
+        self.assertEqual(runner.calls[0]["argv"][0], str(Path(self.binary).resolve()))
 
     def test_skips_when_no_local_db_available_offline(self):
         runner = FakeGovulncheckRunner()
@@ -1282,6 +1325,43 @@ class TestGovulncheckBridge(unittest.TestCase):
         self.assertEqual(result["status"], "advisory")
         self.assertEqual(result["finding_count"], adapters.GOVULNCHECK_MAX_FINDINGS)
 
+    def test_parsing_stops_at_finding_cap_and_ignores_trailing_garbage(self):
+        # Bounded post-subprocess work: once the finding cap is reached the
+        # parser must stop decoding, so garbage after the cap can never turn
+        # a capped advisory into an unparseable skip.
+        messages = [
+            json.dumps({"config": {"protocol_version": "1.11.0"}}),
+        ] + [
+            json.dumps({"finding": {"osv": f"GO-2024-{index:04d}"}})
+            for index in range(adapters.GOVULNCHECK_MAX_FINDINGS)
+        ] + [
+            "this is not json and must never be decoded",
+        ]
+        runner = FakeGovulncheckRunner(
+            exit_code=3, stdout="\n".join(messages) + "\n"
+        )
+        result = self._run(runner)
+        self.assertEqual(result["status"], "advisory")
+        self.assertEqual(result["finding_count"], adapters.GOVULNCHECK_MAX_FINDINGS)
+
+    def test_stream_beyond_parse_byte_cap_degrades_to_skip(self):
+        # A captured stream larger than the documented parse bound is never
+        # claimed complete: it degrades to an explicit skip instead of
+        # unbounded parsing or a false clean claim.
+        cap = getattr(adapters, "GOVULNCHECK_MAX_PARSE_BYTES", None)
+        self.assertIsNotNone(cap, "GOVULNCHECK_MAX_PARSE_BYTES bound is not defined")
+        pad = "x" * 1024
+        messages = [
+            json.dumps({"config": {"protocol_version": "1.11.0", "pad": pad}})
+            for _ in range(8000)
+        ]
+        stream = "\n".join(messages) + "\n"
+        self.assertGreater(len(stream), cap)
+        runner = FakeGovulncheckRunner(exit_code=3, stdout=stream)
+        result = self._run(runner)
+        self.assertEqual(result["status"], "skipped")
+        self.assertNotIn("findings", result)
+
     def test_clean_exit_with_empty_stream_never_claims_clean(self):
         runner = FakeGovulncheckRunner(exit_code=0, stdout="")
         result = self._run(runner)
@@ -1315,22 +1395,96 @@ class TestGovulncheckBridge(unittest.TestCase):
         self.assertEqual(result["status"], "skipped")
         self.assertNotIn("findings", result)
 
-    def test_find_govulncheck_resolves_path_then_home_bin(self):
-        with mock.patch("shutil.which", return_value="/opt/bin/govulncheck"):
-            self.assertEqual(adapters.find_govulncheck(), "/opt/bin/govulncheck")
-        with mock.patch("shutil.which", return_value=None), mock.patch.object(
-            Path, "home", return_value=self.base / "empty-home"
-        ):
-            self.assertIsNone(adapters.find_govulncheck())
-        home_bin = self.base / "go-home" / "go" / "bin"
+
+class TestGovulncheckBinConfiguration(unittest.TestCase):
+    """GOVULNCHECK_BIN: operator-configured absolute path, strictly validated,
+    read at call time; the harness never searches PATH or the home directory."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+        self.binary = self.base / "bin" / "govulncheck"
+        self.binary.parent.mkdir(parents=True)
+        self.binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        self.binary.chmod(0o755)
+
+    def test_validator_accepts_existing_executable_file(self):
+        resolved = adapters.validate_govulncheck_bin(str(self.binary))
+        self.assertEqual(resolved, self.binary.resolve())
+        self.assertTrue(resolved.is_file())
+
+    def test_validator_rejects_bad_values(self):
+        directory = self.base / "adir"
+        directory.mkdir()
+        not_exec = self.base / "not-exec"
+        not_exec.write_text("#!/bin/sh\n", encoding="utf-8")
+        not_exec.chmod(0o644)
+        rejected = [
+            "govulncheck",  # relative: never resolved from PATH
+            "./govulncheck",
+            str(self.base / "no-such-bin"),  # does not exist
+            str(directory),  # not a regular file
+            str(not_exec),  # not executable
+            "https://example.com/govulncheck",  # URL/network scheme
+            "file:///usr/local/bin/govulncheck",  # file URL
+            "-govulncheck",  # flag injection
+            "--bin=/x",  # flag injection
+            "",  # empty
+            "   ",  # whitespace only
+            "bin\x00",  # NUL byte
+            "bin\ndir",  # control character
+            None,  # not a string
+            123,  # not a string
+        ]
+        for value in rejected:
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    adapters.validate_govulncheck_bin(value)
+
+    def test_env_unset_or_empty_resolves_to_none_without_error(self):
+        for env in ({}, {"GOVULNCHECK_BIN": ""}, {"GOVULNCHECK_BIN": "   "}):
+            with self.subTest(env=env):
+                path, error = adapters.resolve_govulncheck_bin(env)
+                self.assertIsNone(path)
+                self.assertIsNone(error)
+
+    def test_env_valid_path_resolves(self):
+        path, error = adapters.resolve_govulncheck_bin(
+            {"GOVULNCHECK_BIN": str(self.binary)}
+        )
+        self.assertIsNone(error)
+        self.assertEqual(path, self.binary.resolve())
+
+    def test_env_invalid_path_reports_validation_error(self):
+        path, error = adapters.resolve_govulncheck_bin(
+            {"GOVULNCHECK_BIN": "govulncheck"}
+        )
+        self.assertIsNone(path)
+        self.assertIsInstance(error, str)
+        self.assertTrue(error)
+
+    def test_never_searches_path_or_home_directory(self):
+        # A govulncheck on PATH and one in ~/go/bin must both be ignored:
+        # only GOVULNCHECK_BIN configures the binary.
+        path_bin = self.base / "path-bin"
+        path_bin.mkdir()
+        on_path = path_bin / "govulncheck"
+        on_path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        on_path.chmod(0o755)
+        home = self.base / "home"
+        home_bin = home / "go" / "bin"
         home_bin.mkdir(parents=True)
-        fallback = home_bin / "govulncheck"
-        fallback.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        fallback.chmod(0o755)
-        with mock.patch("shutil.which", return_value=None), mock.patch.object(
-            Path, "home", return_value=self.base / "go-home"
+        in_home = home_bin / "govulncheck"
+        in_home.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        in_home.chmod(0o755)
+        env = {"PATH": str(path_bin), "HOME": str(home)}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            Path, "home", return_value=home
         ):
-            self.assertEqual(adapters.find_govulncheck(), str(fallback))
+            path, error = adapters.resolve_govulncheck_bin()
+        self.assertIsNone(path)
+        self.assertIsNone(error)
 
 
 class TestGovulncheckDbDirConfiguration(unittest.TestCase):
@@ -1361,10 +1515,13 @@ class TestGovulncheckDbDirConfiguration(unittest.TestCase):
         workdir = self.base / "workdir"
         workdir.mkdir(exist_ok=True)
         ctx = make_ctx(workdir, evidence={"download": {"root": str(self.root)}})
-        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
-            adapters, "find_govulncheck", return_value=self.binary
-        ):
+        with mock.patch.dict(os.environ, env, clear=True):
             return adapters.adapter_dependency_review(ctx, **kwargs)
+
+    def _env(self, **overrides):
+        env = {"GOVULNCHECK_BIN": self.binary}
+        env.update(overrides)
+        return env
 
     def test_validator_accepts_existing_local_directory(self):
         resolved = adapters.validate_govulncheck_db_dir(str(self.db))
@@ -1421,7 +1578,7 @@ class TestGovulncheckDbDirConfiguration(unittest.TestCase):
 
     def test_adapter_reads_db_dir_env_at_call_time(self):
         # Unset: explicit skip, nothing executed.
-        result = self._review({}, runner=self.runner)
+        result = self._review(self._env(), runner=self.runner)
         bridge = result.evidence["govulncheck"]
         self.assertEqual(bridge["status"], "skipped")
         self.assertIn("GOVULNCHECK_DB_DIR", bridge["reason"])
@@ -1431,7 +1588,7 @@ class TestGovulncheckDbDirConfiguration(unittest.TestCase):
         # Same process, now configured: the executed path runs with the
         # validated db dir, the injected runner and the injected timeout.
         result = self._review(
-            {"GOVULNCHECK_DB_DIR": str(self.db)}, runner=self.runner, timeout=7
+            self._env(GOVULNCHECK_DB_DIR=str(self.db)), runner=self.runner, timeout=7
         )
         bridge = result.evidence["govulncheck"]
         self.assertEqual(bridge["status"], "advisory")
@@ -1455,7 +1612,7 @@ class TestGovulncheckDbDirConfiguration(unittest.TestCase):
             with self.subTest(value=value):
                 self.runner.calls.clear()
                 result = self._review(
-                    {"GOVULNCHECK_DB_DIR": value}, runner=self.runner
+                    self._env(GOVULNCHECK_DB_DIR=value), runner=self.runner
                 )
                 bridge = result.evidence["govulncheck"]
                 self.assertEqual(bridge["status"], "skipped")
@@ -1465,7 +1622,7 @@ class TestGovulncheckDbDirConfiguration(unittest.TestCase):
 
     def test_executed_findings_stay_advisory_and_never_change_verdict(self):
         result = self._review(
-            {"GOVULNCHECK_DB_DIR": str(self.db)}, runner=self.runner
+            self._env(GOVULNCHECK_DB_DIR=str(self.db)), runner=self.runner
         )
         self.assertTrue(result.passed, msg=result.evidence)
         self.assertEqual(result.evidence["blocking"], [])
@@ -1474,6 +1631,41 @@ class TestGovulncheckDbDirConfiguration(unittest.TestCase):
         self.assertEqual(bridge["status"], "advisory")
         self.assertEqual(bridge["finding_count"], 2)
         self.assertIs(bridge["advisory_only"], True)
+
+    def test_adapter_reads_bin_env_at_call_time(self):
+        # Unset GOVULNCHECK_BIN: explicit skip, nothing executed, even though
+        # the DB dir is configured.
+        result = self._review(
+            {"GOVULNCHECK_DB_DIR": str(self.db)}, runner=self.runner
+        )
+        bridge = result.evidence["govulncheck"]
+        self.assertEqual(bridge["status"], "skipped")
+        self.assertIn("GOVULNCHECK_BIN", bridge["reason"])
+        self.assertIs(bridge["executed"], False)
+        self.assertEqual(self.runner.calls, [])
+        # Configured: the executed path runs with the configured binary.
+        result = self._review(
+            self._env(GOVULNCHECK_DB_DIR=str(self.db)), runner=self.runner
+        )
+        bridge = result.evidence["govulncheck"]
+        self.assertEqual(bridge["status"], "advisory")
+        self.assertEqual(len(self.runner.calls), 1)
+        self.assertEqual(
+            self.runner.calls[0]["argv"][0], str(Path(self.binary).resolve())
+        )
+        # Invalid GOVULNCHECK_BIN: explicit skip naming the env var.
+        self.runner.calls.clear()
+        result = self._review(
+            self._env(
+                GOVULNCHECK_DB_DIR=str(self.db),
+                GOVULNCHECK_BIN="https://example.com/govulncheck",
+            ),
+            runner=self.runner,
+        )
+        bridge = result.evidence["govulncheck"]
+        self.assertEqual(bridge["status"], "skipped")
+        self.assertIn("GOVULNCHECK_BIN", bridge["reason"])
+        self.assertEqual(self.runner.calls, [])
 
     def test_advisory_validates_string_db_dir_as_well(self):
         # Defense in depth: the bridge itself rejects URL/module db_dir values.
@@ -1518,11 +1710,10 @@ class TestDependencyReviewGovulncheck(unittest.TestCase):
         env = {
             key: value
             for key, value in os.environ.items()
-            if key != "GOVULNCHECK_DB_DIR"
+            if key not in ("GOVULNCHECK_DB_DIR", "GOVULNCHECK_BIN")
         }
-        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
-            adapters, "find_govulncheck", return_value=self.binary
-        ):
+        env["GOVULNCHECK_BIN"] = self.binary
+        with mock.patch.dict(os.environ, env, clear=True):
             result = self._review(
                 {"go.mod": "module example.com/x\n\ngo 1.22\n", "main.go": "package main\n"}
             )

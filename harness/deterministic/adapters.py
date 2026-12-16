@@ -5,11 +5,13 @@ Network is restricted to api.github.com and codeload.github.com over HTTPS with
 bounded redirects and no credentials. Nothing retrieved is ever executed outside
 the disposable sandbox, and only allowlisted unittest commands built from our own
 inspection inventory are ever run. The phase-6 govulncheck bridge is advisory
-only: it runs an installed binary offline against a local vulnerability database
-with a strict argv allowlist, a scrubbed environment and ``shell=False``, and it
-never changes an allow/deny verdict. The local database directory is
-operator-configured via ``GOVULNCHECK_DB_DIR`` (read at call time, strictly
-validated); unconfigured or invalid degrades to an explicit skip.
+only: it runs an operator-configured binary offline against a local vulnerability
+database with a strict argv allowlist, a scrubbed environment and ``shell=False``,
+and it never changes an allow/deny verdict. The binary is operator-configured via
+``GOVULNCHECK_BIN`` and the local database directory via ``GOVULNCHECK_DB_DIR``
+(both read at call time, strictly validated); the harness never searches PATH or
+the home directory, and unconfigured or invalid values degrade to an explicit
+skip.
 """
 
 from __future__ import annotations
@@ -18,7 +20,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tarfile
@@ -1767,6 +1768,12 @@ def review_dependencies(
 GOVULNCHECK_TIMEOUT_SECONDS = 120
 GOVULNCHECK_MAX_FINDINGS = 100
 GOVULNCHECK_MAX_TEXT = 400
+# Bounded post-subprocess work: the 120s subprocess timeout bounds the run,
+# but parsing the captured stdout must also stay bounded. The parser never
+# decodes beyond this many bytes and stops as soon as the finding cap is
+# reached; a stream truncated by the byte cap degrades to an explicit skip
+# rather than an unbounded scan or a false clean claim.
+GOVULNCHECK_MAX_PARSE_BYTES = 8 * 1024 * 1024
 # Exit codes from x/vuln internal/scan/errors.go: 0 = no findings, 3 =
 # vulnerabilities found, 2 = usage error. Anything else is a failure.
 GOVULNCHECK_OK_EXIT_CODES = frozenset({0, 3})
@@ -1797,6 +1804,10 @@ GOVULNCHECK_ENV_OVERRIDES = {
 # ``file://`` source for govulncheck -db), read from the environment at call
 # time. Unset or invalid means no local database: the bridge skips explicitly.
 GOVULNCHECK_DB_DIR_ENV = "GOVULNCHECK_DB_DIR"
+# Operator-configured absolute path to the govulncheck executable, read from
+# the environment at call time. The harness never searches PATH or the home
+# directory: unset or invalid means no binary, and the bridge skips explicitly.
+GOVULNCHECK_BIN_ENV = "GOVULNCHECK_BIN"
 _DB_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*:")
 
 
@@ -1851,15 +1862,60 @@ def resolve_govulncheck_db_dir(
         return None, str(exc)
 
 
-def find_govulncheck() -> str | None:
-    """Locates an installed govulncheck binary; never installs anything."""
-    found = shutil.which("govulncheck")
-    if found:
-        return found
-    fallback = Path.home() / "go" / "bin" / "govulncheck"
-    if fallback.is_file() and os.access(fallback, os.X_OK):
-        return str(fallback)
-    return None
+def validate_govulncheck_bin(value: Any) -> Path:
+    """Strictly validates an operator-provided govulncheck executable path.
+
+    The value must be an absolute path to an existing regular executable file.
+    It must never carry a URL/network scheme (``http://``, ``file://``,
+    ``git+ssh://``, ...), a leading dash (flag injection) or control
+    characters. Returns the resolved path; raises ValueError with an
+    operator-readable reason otherwise.
+    """
+    if not isinstance(value, str):
+        raise ValueError("govulncheck binary must be a string path")
+    text = value.strip()
+    if not text:
+        raise ValueError("govulncheck binary path is empty")
+    if any(ord(char) < 32 or ord(char) == 127 for char in text):
+        raise ValueError("govulncheck binary path contains control characters")
+    if text.startswith("-"):
+        raise ValueError(
+            "govulncheck binary path must not start with '-' (flag injection)"
+        )
+    if _DB_SCHEME_RE.match(text) or "://" in text:
+        raise ValueError(
+            "govulncheck binary path must be a local path, not a URL or network scheme"
+        )
+    if not os.path.isabs(text):
+        raise ValueError("govulncheck binary path must be absolute")
+    path = Path(text)
+    if not path.exists():
+        raise ValueError(f"govulncheck binary does not exist: {text}")
+    if not path.is_file():
+        raise ValueError(f"govulncheck binary is not a regular file: {text}")
+    if not os.access(path, os.X_OK):
+        raise ValueError(f"govulncheck binary is not executable: {text}")
+    return path.resolve()
+
+
+def resolve_govulncheck_bin(
+    env: Mapping[str, str] | None = None,
+) -> tuple[Path | None, str | None]:
+    """Reads GOVULNCHECK_BIN at call time and validates it strictly.
+
+    Returns ``(resolved_path, None)`` for a valid executable, ``(None, None)``
+    when unset or empty (explicit skip: the harness never searches PATH or the
+    home directory), and ``(None, error)`` when the configured value fails
+    strict validation.
+    """
+    source = os.environ if env is None else env
+    raw = source.get(GOVULNCHECK_BIN_ENV)
+    if raw is None or not raw.strip():
+        return None, None
+    try:
+        return validate_govulncheck_bin(raw), None
+    except ValueError as exc:
+        return None, str(exc)
 
 
 def govulncheck_env() -> dict[str, str]:
@@ -1957,17 +2013,24 @@ def _parse_govulncheck_stream(stdout: Any) -> list[dict] | None:
     stream of JSON values rather than lines. Returns bounded advisory finding
     summaries, or None when the output is not a parseable stream (an empty or
     garbage stream never claims clean).
+
+    Post-subprocess work is bounded: decoding stops as soon as the finding cap
+    is reached, and never scans beyond GOVULNCHECK_MAX_PARSE_BYTES. A stream
+    truncated by the byte cap before the finding cap is reached is treated as
+    unparseable (explicit skip) rather than silently claiming completeness.
     """
     text = str(stdout or "")
     decoder = json.JSONDecoder()
     findings: list[dict] = []
     saw_message = False
     index = 0
-    length = len(text)
-    while index < length:
-        while index < length and text[index] in " \t\r\n":
+    scan_end = min(len(text), GOVULNCHECK_MAX_PARSE_BYTES)
+    while index < scan_end:
+        if len(findings) >= GOVULNCHECK_MAX_FINDINGS:
+            break
+        while index < scan_end and text[index] in " \t\r\n":
             index += 1
-        if index >= length:
+        if index >= scan_end:
             break
         try:
             message, end = decoder.raw_decode(text, index)
@@ -1978,11 +2041,14 @@ def _parse_govulncheck_stream(stdout: Any) -> list[dict] | None:
             return None
         saw_message = True
         finding = message.get("finding")
-        if finding is not None and len(findings) < GOVULNCHECK_MAX_FINDINGS:
+        if finding is not None:
             summary = _govulncheck_finding_summary(finding)
             if summary is not None:
                 findings.append(summary)
     if not saw_message:
+        return None
+    if len(text) > GOVULNCHECK_MAX_PARSE_BYTES and len(findings) < GOVULNCHECK_MAX_FINDINGS:
+        # The byte cap cut the stream short: never claim completeness.
         return None
     return findings
 
@@ -2029,12 +2095,25 @@ def govulncheck_advisory(
     base = {"tool": "govulncheck", "advisory_only": True, "executed": False}
     if not (root_path / "go.mod").is_file():
         return {**base, "status": "skipped", "reason": "not a go module: go.mod absent"}
-    binary = binary or find_govulncheck()
+    if binary is None:
+        # Operator control: the binary comes from GOVULNCHECK_BIN only, read
+        # at call time. The harness never searches PATH or the home directory.
+        binary, bin_error = resolve_govulncheck_bin()
+        if bin_error is not None:
+            return {
+                **base,
+                "status": "skipped",
+                "reason": f"{GOVULNCHECK_BIN_ENV} rejected by strict validation: {bin_error}",
+            }
     if not binary:
         return {
             **base,
             "status": "skipped",
-            "reason": "govulncheck binary not found (never installed by the harness)",
+            "reason": (
+                "govulncheck binary not configured "
+                f"({GOVULNCHECK_BIN_ENV} unset; the harness never searches "
+                "PATH or the home directory)"
+            ),
         }
     if db_dir is None:
         return {
@@ -2153,21 +2232,31 @@ def adapter_dependency_review(
     blocking = [risk for risk in risks if risk["blocking"]]
     assessed = not any(risk["kind"] == "unparsed_manifest" for risk in risks)
     # Advisory metadata only: never feeds passed/blocking/assessed above.
-    # The DB directory is read from the environment at call time and strictly
-    # validated; an invalid value degrades to an explicit skip. The runner and
-    # timeout are injectable so the executed path is testable and cannot hang.
+    # The DB directory and the binary are read from the environment at call
+    # time and strictly validated; an invalid value degrades to an explicit
+    # skip. The runner and timeout are injectable so the executed path is
+    # testable and cannot hang.
     db_dir, db_error = resolve_govulncheck_db_dir()
+    binary, bin_error = resolve_govulncheck_bin()
     if db_error is not None:
         govulncheck = {
             "tool": "govulncheck",
             "advisory_only": True,
             "executed": False,
             "status": "skipped",
-            "reason": f"GOVULNCHECK_DB_DIR rejected by strict validation: {db_error}",
+            "reason": f"{GOVULNCHECK_DB_DIR_ENV} rejected by strict validation: {db_error}",
+        }
+    elif bin_error is not None:
+        govulncheck = {
+            "tool": "govulncheck",
+            "advisory_only": True,
+            "executed": False,
+            "status": "skipped",
+            "reason": f"{GOVULNCHECK_BIN_ENV} rejected by strict validation: {bin_error}",
         }
     else:
         govulncheck = govulncheck_advisory(
-            root, db_dir=db_dir, runner=runner, timeout=timeout
+            root, db_dir=db_dir, binary=binary, runner=runner, timeout=timeout
         )
     evidence = {
         "manifests": facts["manifests"],
