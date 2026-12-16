@@ -97,7 +97,7 @@ class FakeRunner:
         )
         if (
             len(argv) > 2
-            and argv[2] == normalize_report.MERGE_FILTER
+            and argv[2] == normalize_report.build_merge_filter()
             and self.merge_handler is not None
         ):
             return self.merge_handler(argv, env=env, input_text=input_text, timeout=timeout)
@@ -384,6 +384,42 @@ class RealToolNormalizationTests(unittest.TestCase):
         trivy_finding = document["findings"]["trivy"][0]
         self.assertIn(normalize_report.REDACTED_PLACEHOLDER, trivy_finding["title"])
 
+    def test_coverage_complete_tracks_a_changed_scanner_list_with_real_jq(self):
+        # The authoritative scanner list is patched to two scanners and the
+        # real flow runs end to end: the jq merge filter is generated from
+        # the same list the Python mirror uses, so coverage_complete is true
+        # only when every scanner in the list was provided and parsed OK —
+        # the two paths cannot drift.
+        with mock.patch.object(
+            normalize_report, "SCANNER_NAMES", ("semgrep", "gitleaks")
+        ):
+            argv = [
+                "--semgrep", self.semgrep_path,
+                "--gitleaks", self.gitleaks_path,
+                "--generated-at", GENERATED_AT,
+            ]
+            buffer = io.StringIO()
+            with redirect_stdout(buffer):
+                exit_code = normalize_report.main(argv)
+            self.assertEqual(exit_code, 0)
+            document = json.loads(buffer.getvalue())
+            self.assertNotIn("trivy", document["inputs"])
+            self.assertTrue(document["coverage_complete"])
+            # One malformed input in the list breaks coverage on both paths.
+            broken = self.scratch / "broken.json"
+            broken.write_text("{not json", encoding="utf-8")
+            argv = [
+                "--semgrep", self.semgrep_path,
+                "--gitleaks", str(broken),
+                "--generated-at", GENERATED_AT,
+            ]
+            buffer = io.StringIO()
+            with redirect_stdout(buffer):
+                exit_code = normalize_report.main(argv)
+            self.assertEqual(exit_code, 0)
+            document = json.loads(buffer.getvalue())
+            self.assertFalse(document["coverage_complete"])
+
     def test_oversized_input_is_explicit_skip_never_a_clean_claim(self):
         huge = self.scratch / "huge.json"
         huge.write_bytes(b"[" + b"x" * normalize_report.MAX_INPUT_BYTES)
@@ -536,6 +572,28 @@ class FakeRunnerTests(unittest.TestCase):
                 ),
                 f"argv rejected: {argv!r}",
             )
+        # Drift guard: the allowlist accepts exactly the merge filter derived
+        # from the current authoritative scanner list, so a stale
+        # hardcoded-count filter is rejected once the list changes.
+        with mock.patch.object(
+            normalize_report, "SCANNER_NAMES", ("semgrep", "gitleaks")
+        ):
+            current = normalize_report.build_merge_filter()
+            self.assertNotEqual(current, normalize_report.MERGE_FILTER)
+            self.assertTrue(
+                normalize_report.is_allowlisted_argv(
+                    [jq_path, "-c", current], jq_path=jq_path, yq_path=yq_path
+                ),
+                "current derived merge filter rejected",
+            )
+            self.assertFalse(
+                normalize_report.is_allowlisted_argv(
+                    [jq_path, "-c", normalize_report.MERGE_FILTER],
+                    jq_path=jq_path,
+                    yq_path=yq_path,
+                ),
+                "stale hardcoded-count merge filter accepted",
+            )
 
     def test_stderr_derived_skip_reason_is_scrubbed_of_known_secrets(self):
         # Gitleaks extraction succeeds and carries the secret value; the
@@ -562,6 +620,54 @@ class FakeRunnerTests(unittest.TestCase):
         self.assertNotIn(FAKE_SECRET, reason)
         self.assertIn(normalize_report.REDACTED_PLACEHOLDER, reason)
         self.assertNotIn(FAKE_SECRET, json.dumps(document))
+
+    def test_both_merge_paths_derive_coverage_from_the_scanner_list(self):
+        # The authoritative scanner list is the single source of truth: the
+        # jq merge filter and the Python mirror must both derive the
+        # expected OK count from SCANNER_NAMES, so coverage_complete cannot
+        # drift when the list changes. Patch the list to two scanners and
+        # check both paths against it.
+        two = ("semgrep", "gitleaks")
+        with mock.patch.object(normalize_report, "SCANNER_NAMES", two):
+            # jq path: the filter built at runtime carries the new count.
+            merge_filter = normalize_report.build_merge_filter()
+            self.assertIn(f"== {len(two)})", merge_filter)
+            self.assertNotIn("== 3", merge_filter)
+            # Python mirror: assemble_document over the same two scanners.
+            inputs = {
+                name: {"path": f"/x/{name}.json", "status": "ok", "reason": None}
+                for name in two
+            }
+            document = normalize_report.assemble_document(
+                generated_at=GENERATED_AT,
+                title="t",
+                tooling={},
+                inputs=inputs,
+                findings={name: [] for name in two},
+                notes=[],
+            )
+            self.assertTrue(document["coverage_complete"])
+            # Full run through the flow: the merge argv carries the derived
+            # filter and the document agrees with the patched list.
+            runner = FakeRunner(extraction_responses(), merge_handler=merge_response)
+            result = normalize_report.normalize_report(
+                {
+                    "semgrep": self.semgrep_path,
+                    "gitleaks": self.gitleaks_path,
+                    "trivy": self.trivy_path,
+                },
+                runner=runner,
+                which=lambda name, env: f"/fake/bin/{name}",
+                generated_at=GENERATED_AT,
+            )
+            merge_calls = [
+                c
+                for c in runner.calls
+                if len(c["argv"]) > 2 and c["argv"][2] == merge_filter
+            ]
+            self.assertEqual(len(merge_calls), 1)
+            self.assertTrue(result["coverage_complete"])
+            self.assertNotIn("trivy", result["inputs"])
 
     def test_input_at_the_size_ceiling_is_still_processed(self):
         # Boundary: exactly MAX_INPUT_BYTES is processed; one byte over is an

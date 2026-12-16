@@ -9,9 +9,10 @@ Process boundary (same rules as the deterministic layer):
 
 - ``shell=False`` everywhere; every subprocess is a list-argument argv.
 - Strict argv allowlist: the runner only ever receives the exact argv shapes
-  built by this module (``jq -c <one of four fixed filters>`` and
-  ``yq -o=json .``); anything else is rejected with ``ValueError`` before the
-  runner is called.
+  built by this module (``jq -c <one of the fixed filters>`` — the three
+  per-scanner extraction filters plus the merge filter generated from
+  ``SCANNER_NAMES`` — and ``yq -o=json .``); anything else is rejected with
+  ``ValueError`` before the runner is called.
 - Scrubbed minimal environment (PATH, HOME, locale, TMPDIR only): tokens,
   proxies and any other ambient variables are dropped.
 - No file writes outside an explicit ``--output`` path, and that write is
@@ -23,8 +24,10 @@ Process boundary (same rules as the deterministic layer):
 - Graceful explicit skip: a missing binary, a missing input file, an empty
   file, an input over the documented size ceiling or malformed input produces
   an explicit ``skipped``/``not-provided`` entry with a reason — never a
-  clean claim. ``coverage_complete`` is true only when all three scanners
-  were provided and parsed OK.
+  clean claim. ``coverage_complete`` is true only when every scanner in the
+  authoritative ``SCANNER_NAMES`` list was provided and parsed OK; the jq
+  merge filter and the Python mirror both derive the expected count from
+  that one list, so the two paths cannot drift.
 
 Gitleaks secret values are redacted: the jq extraction returns raw ``Secret``
 values separately, Python scrubs them out of every carried finding field of
@@ -128,23 +131,53 @@ TRIVY_FILTER = (
     '| add // []'
 )
 
-MERGE_FILTER = (
-    '{schema: "gandalf.normalized-evidence.v1", generated_at: .generated_at, '
-    'title: .title, tooling: .tooling, inputs: .inputs, findings: .findings, '
-    'counts: ((.findings | to_entries | map({(.key): (.value | length)}) '
-    '| add // {}) + {total: ([.findings[] | length] | add // 0)}), '
-    'skips: [.inputs | to_entries[] | select(.value.status != "ok") '
-    '| {scanner: .key, status: .value.status, reason: .value.reason}], '
-    'coverage_complete: (([.inputs[] | select(.status == "ok")] | length) == 3), '
-    'notes: (.notes // [])}'
-)
+def build_merge_filter() -> str:
+    """Build the jq merge filter from the authoritative scanner list.
+
+    ``coverage_complete`` compares the number of ``ok`` inputs against
+    ``len(SCANNER_NAMES)`` — the same single source of truth the Python
+    mirror ``assemble_document`` uses — so the jq and Python paths cannot
+    drift when a scanner is added or renamed. The schema literal is taken
+    from ``SCHEMA`` for the same reason.
+    """
+    return (
+        '{schema: "' + SCHEMA + '", generated_at: .generated_at, '
+        'title: .title, tooling: .tooling, inputs: .inputs, findings: .findings, '
+        'counts: ((.findings | to_entries | map({(.key): (.value | length)}) '
+        '| add // {}) + {total: ([.findings[] | length] | add // 0)}), '
+        'skips: [.inputs | to_entries[] | select(.value.status != "ok") '
+        '| {scanner: .key, status: .value.status, reason: .value.reason}], '
+        'coverage_complete: (([.inputs[] | select(.status == "ok")] | length) == '
+        + str(len(SCANNER_NAMES)) +
+        '), notes: (.notes // [])}'
+    )
+
+
+# Import-time snapshot of the merge filter for the current scanner list;
+# ``normalize_report`` rebuilds it at run time so an injected scanner-list
+# change is always reflected in the argv it sends to jq.
+MERGE_FILTER = build_merge_filter()
+
 
 EXTRACTION_FILTERS = {
     "semgrep": SEMGREP_FILTER,
     "gitleaks": GITLEAKS_FILTER,
     "trivy": TRIVY_FILTER,
 }
-ALLOWED_JQ_FILTERS = frozenset(EXTRACTION_FILTERS.values()) | {MERGE_FILTER}
+
+
+def allowed_jq_filters() -> frozenset:
+    """The exact jq filter strings the argv allowlist accepts.
+
+    Derived from the current authoritative scanner list so the allowlist
+    always matches the filter ``normalize_report`` builds at run time; a
+    stale hardcoded-count filter is rejected once ``SCANNER_NAMES`` changes.
+    """
+    return frozenset(EXTRACTION_FILTERS.values()) | {build_merge_filter()}
+
+
+# Import-time snapshot (kept for callers that want the default set).
+ALLOWED_JQ_FILTERS = allowed_jq_filters()
 
 
 # ---------------------------------------------------------------------------
@@ -207,8 +240,13 @@ def is_allowlisted_argv(argv, *, jq_path: str | None, yq_path: str | None) -> bo
 
     Accepted shapes (positional, no substring scan):
 
-        [<jq>, "-c", <one of the four fixed filters>]
+        [<jq>, "-c", <one of the fixed filters>]
         [<yq>, "-o=json", "."]
+
+    The accepted jq filters are the three per-scanner extraction filters
+    plus the merge filter derived from the current ``SCANNER_NAMES`` list
+    (``allowed_jq_filters()``), so the allowlist can never drift from the
+    filter ``normalize_report`` builds at run time.
 
     Anything else (``sh -c``, arbitrary filters, extra arguments, a different
     binary) is rejected.
@@ -217,7 +255,7 @@ def is_allowlisted_argv(argv, *, jq_path: str | None, yq_path: str | None) -> bo
         return False
     head = argv[0]
     if jq_path is not None and head == jq_path:
-        return len(argv) == 3 and argv[1] == "-c" and argv[2] in ALLOWED_JQ_FILTERS
+        return len(argv) == 3 and argv[1] == "-c" and argv[2] in allowed_jq_filters()
     if yq_path is not None and head == yq_path:
         return argv == [yq_path, "-o=json", "."]
     return False
@@ -260,10 +298,13 @@ def assemble_document(
     findings: dict,
     notes: list,
 ) -> dict:
-    """Assemble the normalized document (Python mirror of ``MERGE_FILTER``).
+    """Assemble the normalized document (Python mirror of the jq merge filter).
 
     Used as the explicit fallback when jq is unavailable or its merge step
-    fails, so the document shape stays stable on every path.
+    fails, so the document shape stays stable on every path. ``coverage_complete``
+    is derived from ``SCANNER_NAMES`` — the same single authoritative scanner
+    list ``build_merge_filter`` uses for the jq path — so the two paths can
+    never disagree on coverage.
     """
     counts = {name: len(findings.get(name) or []) for name in SCANNER_NAMES}
     counts["total"] = sum(counts.values())
@@ -497,7 +538,7 @@ def normalize_report(
         try:
             result = _run_tool(
                 runner,
-                [jq_path, "-c", MERGE_FILTER],
+                [jq_path, "-c", build_merge_filter()],
                 env=env,
                 input_text=json.dumps(merge_input),
                 timeout=TIMEOUT_SECONDS,
