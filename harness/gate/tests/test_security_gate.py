@@ -112,7 +112,120 @@ class AllowTests(unittest.TestCase):
         )
         decision = evaluate_gate(evidence_with(scans=scans))
         self.assertTrue(decision.allow)
+        # The skip is recorded explicitly, never silently treated as clean.
+        self.assertEqual(len(decision.reasons), 1)
+        self.assertIn("trivy", decision.reasons[0])
+        self.assertIn("not scanned", decision.reasons[0])
+        self.assertIn("skipped: trivy database not available offline", decision.reasons[0])
+
+
+class TrivyMissingDatabaseTests(unittest.TestCase):
+    """A missing Trivy database is an explicit, durable, non-blocking status."""
+
+    MISSING_DB_SUMMARY = "skipped: trivy vulnerability database not available offline"
+
+    def test_missing_trivy_database_is_explicit_not_scanned_and_non_blocking(self):
+        scans = (
+            ScanResult("semgrep", True, True, [], "no findings"),
+            ScanResult("gitleaks", True, True, [], "no findings"),
+            ScanResult("trivy", False, True, [], self.MISSING_DB_SUMMARY),
+        )
+        decision = evaluate_gate(evidence_with(scans=scans))
+        self.assertTrue(decision.allow)
+        self.assertEqual(len(decision.reasons), 1)
+        note = decision.reasons[0]
+        self.assertIn("trivy", note)
+        self.assertIn("not scanned", note)
+        self.assertIn(self.MISSING_DB_SUMMARY, note)
+        # Never represented as a clean/no-vulnerabilities result.
+        self.assertNotEqual(decision.reasons, ())
+
+    def test_present_trivy_database_clean_path_is_unchanged(self):
+        # clean_scans() carries an available trivy scan with no findings.
+        decision = evaluate_gate(evidence_with())
+        self.assertTrue(decision.allow)
         self.assertEqual(decision.reasons, ())
+
+    def test_present_trivy_database_high_vulnerability_still_blocks(self):
+        finding = {
+            "severity": "high",
+            "category": "vuln",
+            "where": "requirements.txt",
+            "message": "CVE-2024-0001 (requests): bad",
+        }
+        scans = (
+            ScanResult("semgrep", True, True, [], "no findings"),
+            ScanResult("gitleaks", True, True, [], "no findings"),
+            ScanResult("trivy", True, True, [finding], "1 finding"),
+        )
+        decision = evaluate_gate(evidence_with(scans=scans))
+        self.assertFalse(decision.allow)
+        self.assertEqual(len(decision.reasons), 1)
+        self.assertIn("trivy", decision.reasons[0])
+        self.assertIn("requirements.txt", decision.reasons[0])
+        self.assertNotIn("not scanned", decision.reasons[0])
+
+    def test_every_unavailable_scan_gets_a_not_scanned_note(self):
+        scans = (
+            ScanResult(
+                "semgrep", False, True, [], "skipped: semgrep binary not found on PATH"
+            ),
+            ScanResult(
+                "gitleaks", False, True, [], "skipped: gitleaks binary not found on PATH"
+            ),
+            ScanResult("trivy", False, True, [], self.MISSING_DB_SUMMARY),
+        )
+        decision = evaluate_gate(evidence_with(scans=scans))
+        self.assertTrue(decision.allow)
+        self.assertEqual(len(decision.reasons), 3)
+        for name in ("semgrep", "gitleaks", "trivy"):
+            self.assertTrue(
+                any(name in reason and "not scanned" in reason for reason in decision.reasons),
+                f"missing not-scanned note for {name}: {decision.reasons}",
+            )
+
+    def test_missing_database_note_does_not_block_alongside_clean_scans(self):
+        scans = (
+            ScanResult("semgrep", True, True, [], "no findings"),
+            ScanResult("gitleaks", True, True, [], "no findings"),
+            ScanResult("trivy", False, True, [], self.MISSING_DB_SUMMARY),
+        )
+        decision = evaluate_gate(evidence_with(scans=scans))
+        self.assertTrue(decision.allow, decision.reasons)
+
+    def test_blocking_reasons_precede_not_scanned_notes(self):
+        finding = {
+            "severity": "high",
+            "category": "secret",
+            "where": "deploy/config.txt:7",
+            "message": "github-pat: Found a token",
+        }
+        scans = (
+            ScanResult("semgrep", True, True, [finding], "1 finding"),
+            ScanResult("gitleaks", True, True, [], "ok"),
+            ScanResult("trivy", False, True, [], self.MISSING_DB_SUMMARY),
+        )
+        decision = evaluate_gate(evidence_with(scans=scans))
+        self.assertFalse(decision.allow)
+        self.assertEqual(len(decision.reasons), 2)
+        self.assertIn("secret", decision.reasons[0])
+        self.assertIn("not scanned", decision.reasons[1])
+
+    def test_unavailable_scan_with_empty_summary_is_still_marked(self):
+        scans = (ScanResult("trivy", False, True, [], ""),)
+        decision = evaluate_gate(evidence_with(scans=scans))
+        self.assertTrue(decision.allow)
+        self.assertEqual(len(decision.reasons), 1)
+        self.assertIn("not scanned", decision.reasons[0])
+        self.assertIn("no summary", decision.reasons[0])
+
+    def test_malformed_unavailable_scan_still_blocks(self):
+        # Malformed evidence blocks even when the scan claims unavailable.
+        decision = evaluate_gate(
+            evidence_with(scans=(ScanResult("trivy", False, True, "not-a-list", ""),))
+        )
+        self.assertFalse(decision.allow)
+        self.assertTrue(any("malformed" in reason for reason in decision.reasons))
 
 
 class InspectionBlockingTests(unittest.TestCase):

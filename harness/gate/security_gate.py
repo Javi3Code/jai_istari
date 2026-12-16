@@ -5,7 +5,8 @@ evidence gathered before execution. It never uses a model or a probabilistic
 detector. No scanner or detector guarantees safety — these rules reduce risk and
 the sandbox plus the trust boundary do the rest.
 
-Blocking rules (any match denies; ``allow = not reasons``):
+Blocking rules (any match denies; ``allow`` is decided by the blocking reasons
+alone — see the reasons contract below):
 
 1. Inspection evidence (``GateEvidence.inspection`` mapping):
    - ``sha256_manifest`` must be a non-empty mapping of relative path -> sha256;
@@ -16,12 +17,18 @@ Blocking rules (any match denies; ``allow = not reasons``):
    - Malformed inspection evidence blocks rather than being treated as clean.
 2. Scan results (``GateEvidence.scans``, typically ``list[ScanResult]``):
    - a scan with ``ok is False`` blocks;
-   - a scan with ``available is False`` is a graceful skip and does not block;
+   - a scan with ``available is False`` is a graceful skip and does not block,
+     but the decision records an explicit non-blocking ``not scanned`` status
+     note for it (for example a missing Trivy database), so a skipped scan is
+     never represented as a clean/no-vulnerabilities result;
    - secret findings (category ``secret``, or any finding from ``gitleaks``)
      block;
    - Semgrep findings with ERROR severity block;
    - Trivy vulnerability findings with HIGH or CRITICAL severity block;
    - malformed scan evidence blocks rather than being treated as clean.
+
+The decision's ``reasons`` carry blocking reasons first, then non-blocking
+status notes; ``allow`` is decided by the blocking reasons alone.
 
 Dependency evidence (``GateEvidence.dependencies``) is carried for the record;
 vulnerability findings arrive through the Trivy scan result.
@@ -99,7 +106,13 @@ def _inspection_reasons(inspection: object) -> list[str]:
     return reasons
 
 
-def _scan_reasons(scan: object) -> list[str]:
+def _scan_outcome(scan: object) -> tuple[list[str], str | None]:
+    """Return ``(blocking reasons, not-scanned note)`` for one scan result.
+
+    A scan that is not available produces no blocking reason but an explicit
+    ``not scanned`` status note, so the skip is durable evidence and is never
+    mistaken for a clean result.
+    """
     name = getattr(scan, "name", None)
     available = getattr(scan, "available", None)
     ok = getattr(scan, "ok", None)
@@ -112,12 +125,13 @@ def _scan_reasons(scan: object) -> list[str]:
         or not isinstance(ok, bool)
         or not isinstance(findings, (list, tuple))
     ):
-        return [f"scan {label}: malformed scan evidence (never treated as clean)"]
+        return ([f"scan {label}: malformed scan evidence (never treated as clean)"], None)
     if not available:
-        return []
+        detail = _clean(summary) or "no summary"
+        return ([], f"scan {label}: not scanned: {detail}")
     if not ok:
         detail = _clean(summary) or "no summary"
-        return [f"scan {name}: failed: {detail}"]
+        return ([f"scan {name}: failed: {detail}"], None)
 
     secrets: list[str] = []
     sast_errors: list[str] = []
@@ -156,23 +170,35 @@ def _scan_reasons(scan: object) -> list[str]:
         reasons.append(
             f"scan {name}: malformed finding entries present (never treated as clean)"
         )
-    return reasons
+    return (reasons, None)
 
 
-def _scans_reasons(scans: object) -> list[str]:
+def _scans_outcomes(scans: object) -> tuple[list[str], list[str]]:
+    """Return ``(blocking reasons, not-scanned notes)`` across all scan results."""
     if scans is None:
-        return ["scans: malformed scan evidence (expected a sequence of scan results)"]
+        return (
+            ["scans: malformed scan evidence (expected a sequence of scan results)"],
+            [],
+        )
     if not isinstance(scans, (list, tuple)):
         try:
             scans = tuple(scans)  # type: ignore[arg-type]
         except TypeError:
-            return [
-                "scans: malformed scan evidence (expected a sequence of scan results)"
-            ]
-    reasons: list[str] = []
+            return (
+                [
+                    "scans: malformed scan evidence "
+                    "(expected a sequence of scan results)"
+                ],
+                [],
+            )
+    blocking: list[str] = []
+    notes: list[str] = []
     for scan in scans:
-        reasons.extend(_scan_reasons(scan))
-    return reasons
+        scan_blocking, note = _scan_outcome(scan)
+        blocking.extend(scan_blocking)
+        if note is not None:
+            notes.append(note)
+    return (blocking, notes)
 
 
 class DeterministicSecurityGate:
@@ -182,8 +208,9 @@ class DeterministicSecurityGate:
         inspection = getattr(evidence, "inspection", None)
         scans = getattr(evidence, "scans", None)
         reasons = _inspection_reasons(inspection)
-        reasons.extend(_scans_reasons(scans))
-        return GateDecision(allow=not reasons, reasons=tuple(reasons))
+        scan_blocking, scan_notes = _scans_outcomes(scans)
+        reasons.extend(scan_blocking)
+        return GateDecision(allow=not reasons, reasons=tuple(reasons + scan_notes))
 
 
 def evaluate_gate(evidence: GateEvidence) -> GateDecision:
