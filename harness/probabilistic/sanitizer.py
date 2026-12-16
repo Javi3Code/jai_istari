@@ -51,3 +51,54 @@ class UntrustedDataSanitizer:
             untrusted=True,
             instructions_allowed=False,
         )
+
+
+# ---------------------------------------------------------------------------
+# Additive helpers for the Level-1 evidence path
+# ---------------------------------------------------------------------------
+#
+# These helpers are the wiring surface that lets the evidence flows quote
+# retrieved or otherwise untrusted text through UntrustedDataSanitizer. They
+# only ever mark and wrap content: nothing here detects injection or claims
+# the content is safe, and the trust boundary in the workflow is what protects
+# the agent.
+
+
+def sanitize_untrusted(raw: str, source: str) -> SanitizedContent:
+    """Sanitize raw retrieved text as untrusted data via the default sanitizer.
+
+    Convenience wrapper around ``UntrustedDataSanitizer().sanitize`` for
+callers that do not need to hold a sanitizer instance. The result is always
+``untrusted=True, instructions_allowed=False``.
+    """
+    return UntrustedDataSanitizer().sanitize(raw, source)
+
+
+def sanitize_source_label(source: str) -> str:
+    """Reduce a source label to the safe single-line attribute value used in headers."""
+    return _sanitize_source(source)
+
+
+def clean_untrusted_text(raw: str) -> str:
+    """Strip C0 controls and neutralize embedded delimiters without wrapping.
+
+    Used for text that is quoted into evidence but is not itself the untrusted
+    payload block (for example operator-provided evidence slots): the same
+cleaning the sanitizer applies to its body, without the marker wrapper.
+    """
+    return _neutralize_delimiters(_strip_c0(raw))
+
+
+def untrusted_markdown_quote(raw: str, source: str) -> str:
+    """Render sanitized untrusted text as a Markdown blockquote.
+
+    Every line of the sanitized block is prefixed with ``> `` so the quoted
+    block stays structurally distinct from the evidence prose. The block
+    carries the explicit UNTRUSTED DATA markers and the never-instructions
+    marker, so the quoted text is always presented as data, never as
+    instructions.
+    """
+    sanitized = sanitize_untrusted(raw, source)
+    return "\n".join(
+        f"> {line}" if line else ">" for line in sanitized.text.splitlines()
+    )

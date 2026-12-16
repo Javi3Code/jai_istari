@@ -15,12 +15,30 @@ The probabilistic layer is an interface boundary, never an authority.
   - `__main__.py` — the CLI.
 - `probabilistic/` — interfaces: a `ContentSanitizer` and a `SecurityGate` protocol.
   Retrieved content stays `untrusted=True, instructions_allowed=False`.
+  `UntrustedDataSanitizer` is wired into the Level-1 evidence path: retrieved or
+  otherwise untrusted text quoted into generated evidence is sanitized (C0 controls
+  stripped, embedded delimiters neutralized) and wrapped in explicit UNTRUSTED DATA
+  markers that state the block is data, never instructions. Additive helpers
+  (`sanitize_untrusted`, `sanitize_source_label`, `clean_untrusted_text`,
+  `untrusted_markdown_quote`) are the wiring surface; nothing detects injection or
+  claims content safe — the trust boundary protects the agent.
 - `gate/` — the deterministic policy gate that implements `SecurityGate` (SHA-256 integrity,
   scanner wrappers, `evaluate_gate`).
   - `rules/semgrep-local.yaml` — local Semgrep ruleset (offline).
   - `rules/gitleaks.toml` — vetted local Gitleaks ruleset, passed with `--config`
     (offline; extends the embedded default config via `[extend] useDefault = true`).
 - `flows/` — thin agentic drivers that call the pipeline and capture evidence.
+  - `evaluate_repo.py` — the nine-phase evaluation driver. Its Markdown evidence can
+    quote already-provided untrusted text via `--untrusted-quote SOURCE=TEXT`
+    (repeatable) or the `untrusted_quotes` parameter of `render_evidence`; each quote
+    is sanitized by `UntrustedDataSanitizer` and rendered in an
+    `## Untrusted data quoted` section as data, never instructions. Without quotes
+    the evidence output is unchanged.
+  - `sanitize_evidence.py` — the executable Level-1 (Research) sanitize-and-record
+    flow: takes already-provided text (`--text` or `--text-file`; no fetching, no
+    URLs, no network), sanitizes it with `UntrustedDataSanitizer` and emits Markdown
+    evidence with the source label and the documented/verified/inferred evidence
+    slots. The quoted text stays untrusted data, never instructions.
 - `evidence/` — recorded evidence of executed flows.
 
 ## Deterministic 9-phase protocol
@@ -77,3 +95,7 @@ never carried into evidence.
 - Tests: `python3 -m unittest discover -s harness -p 'test_*.py'`
 - CLI: `python3 -m harness.deterministic --owner OWNER --repo REPO --commit SHA`
   (JSON report to stdout; exit 0 only when all nine phases pass).
+- CLI: `python3 -m harness.flows.sanitize_evidence --source LABEL (--text TEXT |
+  --text-file PATH) [--documented TEXT] [--verified TEXT] [--inferred TEXT]
+  [--title TITLE] [--output PATH]` — Level-1 sanitize-and-record; no fetching,
+  no URLs, no network.
