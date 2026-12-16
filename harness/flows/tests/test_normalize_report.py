@@ -218,6 +218,9 @@ class RealToolNormalizationTests(unittest.TestCase):
         self.assertIn("## Coverage and explicit skips", text)
         self.assertIn("## Findings", text)
         self.assertIn("python.lang.security.audit.eval", text)
+        # Regression (R3-A): the Semgrep findings table renders the exact
+        # location string "path:line" via _short.
+        self.assertIn("| app.py:12 |", text)
         self.assertIn("CVE-2024-0001", text)
         self.assertIn(normalize_report.REDACTED_PLACEHOLDER, text)
         self.assertNotIn(FAKE_SECRET, text)

@@ -594,7 +594,7 @@ def render_markdown(document: dict) -> str:
         for item in semgrep:
             lines.append(
                 f"| {_short(item.get('severity'))} | {_short(item.get('rule'))} | "
-                f"{_short(f'{item.get('path')}:{item.get('line')}')} | "
+                f"{_short(str(item.get('path')) + ':' + str(item.get('line')))} | "
                 f"{_short(item.get('message'))} |"
             )
     else:
@@ -610,7 +610,7 @@ def render_markdown(document: dict) -> str:
         for item in gitleaks:
             lines.append(
                 f"| {_short(item.get('severity'))} | {_short(item.get('rule'))} | "
-                f"{_short(f'{item.get('file')}:{item.get('line')}')} | "
+                f"{_short(str(item.get('file')) + ':' + str(item.get('line')))} | "
                 f"{_short(item.get('description'))} |"
             )
     else:
