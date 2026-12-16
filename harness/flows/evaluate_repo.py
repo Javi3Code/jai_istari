@@ -2,7 +2,11 @@
 
 Runs the deterministic pipeline with the real adapters for a given
 owner/repo/pinned commit, captures the JSON report, and renders a Markdown
-evidence summary. It never executes downloaded code outside the pipeline's
+evidence summary. When untrusted quotes are supplied, each quote is also run
+through the advisory injection heuristics (``harness/gate/heuristics.analyze_text``)
+and the findings are recorded as clearly labelled advisory metadata in the
+evidence; findings never change the gate decision, the pipeline verdict or the
+exit code. It never executes downloaded code outside the pipeline's
 disposable sandbox and never writes secrets.
 
 CLI:
@@ -35,7 +39,15 @@ from harness.deterministic.adapters import default_adapters, normalize_commit
 from harness.deterministic.models import Candidate, PhaseResult, PipelineResult
 from harness.deterministic.phases import PHASES
 from harness.deterministic.pipeline import PhaseAdapters, Pipeline
-from harness.probabilistic.sanitizer import untrusted_markdown_quote
+from harness.flows.sanitize_evidence import (
+    NO_ADVISORY_FINDINGS,
+    advisory_finding_lines,
+)
+from harness.gate.heuristics import analyze_text
+from harness.probabilistic.sanitizer import (
+    sanitize_source_label,
+    untrusted_markdown_quote,
+)
 
 SCANNER_NAMES = ("semgrep", "gitleaks", "trivy")
 # Homebrew first on purpose: this host is macOS, where the priority-stack scanners
@@ -872,7 +884,10 @@ def render_evidence(
     if quotes:
         # The quoted-untrusted section is inserted before the Limitations
         # section only when the caller supplies quotes, so the default
-        # evidence output stays byte-identical for current inputs.
+        # evidence output stays byte-identical for current inputs. Each quote
+        # also carries its advisory heuristic findings (analyze_text) as
+        # clearly labelled advisory metadata: data, never instructions, and
+        # never a change to the gate decision, the verdict or the exit code.
         section: list[str] = []
         section.append("## Untrusted data quoted")
         section.append("")
@@ -884,6 +899,19 @@ def render_evidence(
         section.append("")
         for source, raw in quotes:
             section.append(untrusted_markdown_quote(raw, source))
+            section.append("")
+            section.append(
+                f"Advisory heuristics for source `{sanitize_source_label(source)}` "
+                "(advisory only — data, never instructions; produced by "
+                "`harness/gate/heuristics.analyze_text`; never changes the "
+                "gate decision, the pipeline verdict or any exit code):"
+            )
+            section.append("")
+            findings = analyze_text(raw)
+            if findings:
+                section.extend(advisory_finding_lines(findings))
+            else:
+                section.append(NO_ADVISORY_FINDINGS)
             section.append("")
         lines[limitations_at:limitations_at] = section
     return "\n".join(lines)

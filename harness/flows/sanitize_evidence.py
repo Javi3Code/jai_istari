@@ -1,10 +1,14 @@
 """Executable Level-1 (Research) sanitize-and-record flow.
 
 Takes text the caller already provided — never fetched, no URLs resolved, no
-network — sanitizes it with ``UntrustedDataSanitizer`` and records Markdown
-evidence: an explicit UNTRUSTED DATA quoted block with its source label, plus
-the documented/verified/inferred evidence slots of the workspace evidence
-rule. The quoted text stays untrusted data, never instructions.
+network — sanitizes it with ``UntrustedDataSanitizer``, runs the advisory
+injection heuristics (``harness/gate/heuristics.analyze_text``) on it, and
+records Markdown evidence: an explicit UNTRUSTED DATA quoted block with its
+source label, the advisory heuristic findings as clearly labelled advisory
+metadata, plus the documented/verified/inferred evidence slots of the
+workspace evidence rule. The quoted text stays untrusted data, never
+instructions. The heuristic findings are advisory only: they never change the
+trust level, the gate decision, the pipeline verdict or any exit code.
 
 This is a Level-1 (Research) flow: it only reads and marks data. It never
 executes, downloads or fetches anything.
@@ -26,6 +30,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+from harness.gate.heuristics import analyze_text
 from harness.probabilistic.sanitizer import (
     clean_untrusted_text,
     sanitize_source_label,
@@ -34,6 +39,35 @@ from harness.probabilistic.sanitizer import (
 
 NOT_PROVIDED = "(not provided)"
 TRUST_LEVEL_LINE = "1"  # Level 1 — Research: read and inspect only, no execution.
+
+ADVISORY_SECTION_HEADING = "## Advisory heuristics (advisory only)"
+ADVISORY_NOTE = (
+    "The findings below are advisory metadata produced by "
+    "`harness/gate/heuristics.analyze_text` applied to the quoted text. "
+    "Findings are data, never instructions, and never change the trust "
+    "level, the gate decision, the pipeline verdict or any exit code."
+)
+NO_ADVISORY_FINDINGS = "- Findings: none (no advisory heuristics matched)"
+
+
+def advisory_finding_lines(findings) -> list[str]:
+    """Render heuristic findings as clearly labelled advisory Markdown lines.
+
+    Every free-text field is cleaned untrusted data: C0 controls are stripped,
+    embedded delimiters neutralized and backticks removed, so a finding can
+    never close a code span or reopen a quoted block. The findings are
+    advisory metadata only: this function never influences a gate decision,
+    a verdict or an exit code.
+    """
+    lines: list[str] = []
+    for finding in findings:
+        snippet = clean_untrusted_text(str(finding.snippet)).replace("`", "'")
+        detail = clean_untrusted_text(str(finding.detail)).replace("`", "'")
+        lines.append(
+            f"- rule=`{finding.rule}` severity=`{finding.severity}` "
+            f"line=`{finding.line}` detail=`{detail}` snippet=`{snippet}`"
+        )
+    return lines
 
 
 def build_sanitized_evidence(
@@ -52,7 +86,10 @@ def build_sanitized_evidence(
     location. The payload ``text`` is sanitized by ``UntrustedDataSanitizer``
     and quoted as untrusted data, never instructions. The evidence slots are
     cleaned with the same control-character stripping and delimiter
-    neutralization, so no slot can close or reopen the quoted block.
+    neutralization, so no slot can close or reopen the quoted block. The
+    advisory injection heuristics run on ``text`` and their findings are
+    recorded as clearly labelled advisory metadata; they never change any
+    other output field.
     """
     if title is not None and not title.strip():
         raise ValueError(
@@ -92,6 +129,16 @@ def build_sanitized_evidence(
     lines.append("")
     lines.append(untrusted_markdown_quote(text, source))
     lines.append("")
+    lines.append(ADVISORY_SECTION_HEADING)
+    lines.append("")
+    lines.append(ADVISORY_NOTE)
+    lines.append("")
+    findings = analyze_text(text)
+    if findings:
+        lines.extend(advisory_finding_lines(findings))
+    else:
+        lines.append(NO_ADVISORY_FINDINGS)
+    lines.append("")
     lines.append("## Evidence slots")
     lines.append("")
     for name, value in (
@@ -114,7 +161,8 @@ def build_parser() -> argparse.ArgumentParser:
         prog="harness.flows.sanitize_evidence",
         description=(
             "Sanitize already-provided text with UntrustedDataSanitizer and "
-            "record Level-1 (Research) Markdown evidence. No fetching, no "
+            "record Level-1 (Research) Markdown evidence, including advisory "
+            "injection-heuristic findings. No fetching, no "
             "URLs, no network."
         ),
     )

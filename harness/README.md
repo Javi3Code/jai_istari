@@ -27,18 +27,32 @@ The probabilistic layer is an interface boundary, never an authority.
   - `rules/semgrep-local.yaml` — local Semgrep ruleset (offline).
   - `rules/gitleaks.toml` — vetted local Gitleaks ruleset, passed with `--config`
     (offline; extends the embedded default config via `[extend] useDefault = true`).
+  - `heuristics.py` — advisory prompt-injection heuristics (`analyze_text`): imperative
+    override phrases, embedded delimiter attempts and base64 blobs, returned as structured
+    `severity == "advisory"` findings. Strictly advisory: findings are data, never
+    instructions and never verdicts, and the deterministic gate intentionally does not
+    consume them. Integration point: the Level-1 evidence path (`flows/`) calls
+    `analyze_text` on untrusted text and records the findings as clearly labelled
+    advisory metadata; the gate decision stays untouched.
 - `flows/` — thin agentic drivers that call the pipeline and capture evidence.
   - `evaluate_repo.py` — the nine-phase evaluation driver. Its Markdown evidence can
     quote already-provided untrusted text via `--untrusted-quote SOURCE=TEXT`
     (repeatable) or the `untrusted_quotes` parameter of `render_evidence`; each quote
     is sanitized by `UntrustedDataSanitizer` and rendered in an
-    `## Untrusted data quoted` section as data, never instructions. Without quotes
+    `## Untrusted data quoted` section as data, never instructions. Each quoted text
+    is also analyzed by `harness/gate/heuristics.analyze_text` and the findings are
+    recorded as clearly labelled advisory metadata next to the quote; findings never
+    change the gate decision, the pipeline verdict or the exit code. Without quotes
     the evidence output is unchanged.
   - `sanitize_evidence.py` — the executable Level-1 (Research) sanitize-and-record
     flow: takes already-provided text (`--text` or `--text-file`; no fetching, no
-    URLs, no network), sanitizes it with `UntrustedDataSanitizer` and emits Markdown
-    evidence with the source label and the documented/verified/inferred evidence
-    slots. The quoted text stays untrusted data, never instructions.
+    URLs, no network), sanitizes it with `UntrustedDataSanitizer`, runs the advisory
+    injection heuristics (`harness/gate/heuristics.analyze_text`) on it and emits
+    Markdown evidence with the source label, an `## Advisory heuristics (advisory
+    only)` section carrying the findings as advisory metadata, and the
+    documented/verified/inferred evidence slots. The quoted text stays untrusted
+    data, never instructions; the findings never change the trust level or any
+    other output field.
 - `evidence/` — recorded evidence of executed flows.
 
 ## Deterministic 9-phase protocol
