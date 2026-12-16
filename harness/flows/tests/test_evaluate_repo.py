@@ -222,6 +222,14 @@ class FakeSandbox:
         shutil.rmtree(self.scratch, ignore_errors=True)
 
 
+class ExplodingSandbox(FakeSandbox):
+    """Shared helper: a sandbox whose destroy() always raises."""
+
+    def destroy(self):
+        self.destroyed = True
+        raise RuntimeError("destroy failed")
+
+
 def fake_adapters(sandbox_holder=None):
     def make(number):
         def adapter(ctx):
@@ -304,6 +312,28 @@ class TestRenderEvidence(unittest.TestCase):
         self.assertIn("model-based", text)
         self.assertIn("sandbox scratch removed after run: `True`", text)
         self.assertIn("workdir removed after run: `True`", text)
+        self.assertIn("cleanup failures: `0`", text)
+
+    def test_surfaces_cleanup_failures_in_sandbox_evidence(self):
+        report = sample_report()
+        text = evaluate_repo.render_evidence(
+            report,
+            command="cmd",
+            scanner_versions={},
+            observations={
+                "sandbox_scratch_removed": False,
+                "workdir_removed": True,
+                "cleanup_failures": [
+                    "sandbox destroy failed: RuntimeError: destroy failed"
+                ],
+            },
+            generated_at="2026-12-15T12:00:00Z",
+        )
+        self.assertIn("WARNING: cleanup incomplete", text)
+        self.assertIn(
+            "sandbox destroy failed: RuntimeError: destroy failed", text
+        )
+        self.assertNotIn("cleanup failures: `0`", text)
 
     def test_marks_unrun_phases_and_failed_result(self):
         report = sample_report(phase_count=3, fail_at=3)
@@ -346,7 +376,11 @@ class TestRenderEvidence(unittest.TestCase):
             generated_at="2026-12-15T12:00:00Z",
         )
         self.assertIn(
-            "Only trusted allowlisted unittest commands inside sandbox-exec: `True`",
+            "Only trusted allowlisted unittest commands (`allowlisted`): `True`",
+            text,
+        )
+        self.assertIn(
+            "Test commands executed inside sandbox-exec (`sandbox_wrapped`): `True`",
             text,
         )
         self.assertIn(
@@ -369,7 +403,7 @@ class TestRenderEvidence(unittest.TestCase):
             generated_at="2026-12-15T12:00:00Z",
         )
         self.assertIn(
-            "Only trusted allowlisted unittest commands inside sandbox-exec: `False`",
+            "Only trusted allowlisted unittest commands (`allowlisted`): `False`",
             bad_text,
         )
 
@@ -422,7 +456,7 @@ class TestRenderEvidence(unittest.TestCase):
         self.assertIn("sandbox scratch removed after run: not observed", text)
         self.assertIn("network denied and scrubbed env: not observed", text.lower())
         self.assertNotIn(
-            "Only trusted allowlisted unittest commands inside sandbox-exec: `False`",
+            "Only trusted allowlisted unittest commands (`allowlisted`): `False`",
             text,
         )
         self.assertNotIn("network: `None`", text)
@@ -463,12 +497,13 @@ class TestRenderEvidence(unittest.TestCase):
             report, command="cmd", scanner_versions={}, generated_at="2026-12-15T12:00:00Z"
         )
         self.assertIn(
-            "Only trusted allowlisted unittest commands inside sandbox-exec: `True`",
+            "Only trusted allowlisted unittest commands (`allowlisted`): `True`",
             text,
         )
         self.assertIn(
             "only allowlisted `python -m unittest discover` commands ran inside", text
         )
+        self.assertIn("(allowlisted: `True`, sandbox_wrapped: `True`).", text)
         self.assertNotIn("Unverified", text)
 
     def test_rejects_non_allowlisted_argv_shapes(self):
@@ -524,7 +559,7 @@ class TestRenderEvidence(unittest.TestCase):
             text = render(report)
             with self.subTest(argv=bad_argv):
                 self.assertIn(
-                    "Only trusted allowlisted unittest commands inside sandbox-exec: `False`",
+                    "Only trusted allowlisted unittest commands (`allowlisted`): `False`",
                     text,
                 )
                 self.assertIn(
@@ -541,16 +576,15 @@ class TestRenderEvidence(unittest.TestCase):
         text = evaluate_repo.render_evidence(
             report, command="cmd", scanner_versions={}, generated_at="2026-12-15T12:00:00Z"
         )
-        self.assertNotIn(
-            "Only trusted allowlisted unittest commands inside sandbox-exec: `True`",
+        self.assertIn(
+            "Only trusted allowlisted unittest commands (`allowlisted`): `True`",
             text,
         )
         self.assertIn(
-            "Only trusted allowlisted unittest commands inside sandbox-exec: `False` "
-            "(allowlist result: `True`).",
+            "Test commands executed inside sandbox-exec (`sandbox_wrapped`): `False`",
             text,
         )
-        self.assertIn("(sandbox-wrapped argv: `False`).", text)
+        self.assertIn("(allowlisted: `True`, sandbox_wrapped: `False`).", text)
         self.assertIn(
             "only allowlisted `python -m unittest discover` commands ran inside", text
         )
@@ -647,9 +681,9 @@ class TestRenderEvidence(unittest.TestCase):
         text = evaluate_repo.render_evidence(
             report, command="cmd", scanner_versions={}, generated_at="2026-12-15T12:00:00Z"
         )
-        self.assertIn("Unverified: allowlist=`False`", text)
+        self.assertIn("Unverified: allowlisted=`False`", text)
         self.assertIn(
-            "Only trusted allowlisted unittest commands inside sandbox-exec: `False`",
+            "Only trusted allowlisted unittest commands (`allowlisted`): `False`",
             text,
         )
         self.assertNotIn(
@@ -752,32 +786,31 @@ class TestRunEvaluation(unittest.TestCase):
         self.assertFalse(workdir.exists())
 
     def test_destroy_exception_does_not_mask_pipeline_outcome(self):
-        class ExplodingSandbox(FakeSandbox):
-            def destroy(self):
-                self.destroyed = True
-                raise RuntimeError("destroy failed")
-
         scratch = self.base / "gandalf-sandbox-explode"
         (scratch / "work").mkdir(parents=True)
         sandbox = ExplodingSandbox(scratch)
         workdir = self.base / "gandalf-flow-explode"
         workdir.mkdir()
+        cleanup_failures: list[str] = []
         with mock.patch.object(
             evaluate_repo.tempfile, "mkdtemp", return_value=str(workdir)
         ):
             result = evaluate_repo.run_evaluation(
-                self._candidate(), adapters=fake_adapters({"sandbox": sandbox})
+                self._candidate(),
+                adapters=fake_adapters({"sandbox": sandbox}),
+                cleanup_failures=cleanup_failures,
             )
+        # The verdict is unchanged by a cleanup failure; the failure is surfaced
+        # through the stable cleanup_failures field instead.
         self.assertTrue(result.passed)
         self.assertTrue(sandbox.destroyed)
         self.assertFalse(workdir.exists())
+        self.assertEqual(len(cleanup_failures), 1)
+        self.assertIn("sandbox destroy failed", cleanup_failures[0])
+        self.assertIn("RuntimeError", cleanup_failures[0])
+        self.assertIn("destroy failed", cleanup_failures[0])
 
     def test_destroy_exception_does_not_mask_pipeline_interruption(self):
-        class ExplodingSandbox(FakeSandbox):
-            def destroy(self):
-                self.destroyed = True
-                raise RuntimeError("destroy failed")
-
         scratch = self.base / "gandalf-sandbox-explode-interrupt"
         (scratch / "work").mkdir(parents=True)
         sandbox = ExplodingSandbox(scratch)
@@ -789,12 +822,70 @@ class TestRunEvaluation(unittest.TestCase):
         adapters.run_tests = interrupt
         workdir = self.base / "gandalf-flow-explode-interrupt"
         workdir.mkdir()
+        cleanup_failures: list[str] = []
         with mock.patch.object(
             evaluate_repo.tempfile, "mkdtemp", return_value=str(workdir)
         ):
             with self.assertRaises(KeyboardInterrupt):
-                evaluate_repo.run_evaluation(self._candidate(), adapters=adapters)
+                evaluate_repo.run_evaluation(
+                    self._candidate(),
+                    adapters=adapters,
+                    cleanup_failures=cleanup_failures,
+                )
         self.assertTrue(sandbox.destroyed)
+        self.assertFalse(workdir.exists())
+        self.assertEqual(len(cleanup_failures), 1)
+        self.assertIn("sandbox destroy failed", cleanup_failures[0])
+
+    def test_records_workdir_removal_failure_in_cleanup_failures(self):
+        workdir = self.base / "gandalf-flow-rmtree-fail"
+        workdir.mkdir()
+        cleanup_failures: list[str] = []
+        with mock.patch.object(
+            evaluate_repo.tempfile, "mkdtemp", return_value=str(workdir)
+        ), mock.patch.object(
+            evaluate_repo.shutil,
+            "rmtree",
+            side_effect=OSError("device busy"),
+        ):
+            result = evaluate_repo.run_evaluation(
+                self._candidate(),
+                adapters=fake_adapters(),
+                cleanup_failures=cleanup_failures,
+            )
+        self.assertTrue(result.passed)
+        self.assertEqual(len(cleanup_failures), 1)
+        self.assertIn("workdir removal failed", cleanup_failures[0])
+        self.assertIn("OSError", cleanup_failures[0])
+
+    def test_removes_owned_workdir_when_default_adapters_setup_fails(self):
+        workdir = self.base / "gandalf-flow-setup-fail"
+        workdir.mkdir()
+        with mock.patch.object(
+            evaluate_repo.tempfile, "mkdtemp", return_value=str(workdir)
+        ), mock.patch.object(
+            evaluate_repo,
+            "default_adapters",
+            side_effect=RuntimeError("adapters unavailable"),
+        ):
+            with self.assertRaises(RuntimeError):
+                evaluate_repo.run_evaluation(self._candidate())
+        self.assertFalse(workdir.exists())
+
+    def test_removes_owned_workdir_when_adapter_replace_fails(self):
+        workdir = self.base / "gandalf-flow-replace-fail"
+        workdir.mkdir()
+        with mock.patch.object(
+            evaluate_repo.tempfile, "mkdtemp", return_value=str(workdir)
+        ), mock.patch.object(
+            evaluate_repo,
+            "replace",
+            side_effect=TypeError("cannot replace"),
+        ):
+            with self.assertRaises(TypeError):
+                evaluate_repo.run_evaluation(
+                    self._candidate(), adapters=fake_adapters()
+                )
         self.assertFalse(workdir.exists())
 
 
@@ -932,6 +1023,26 @@ class TestCli(unittest.TestCase):
         markdown = evidence_path.read_text(encoding="utf-8")
         self.assertEqual(markdown.splitlines()[0], "# Pinned evaluation run")
         self.assertNotIn("First end-to-end flow", markdown)
+
+    def test_rejects_empty_title_before_running(self):
+        with mock.patch.object(
+            evaluate_repo, "run_evaluation", side_effect=AssertionError("ran")
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                evaluate_repo.main(
+                    ["--owner", "octocat", "--repo", "Hello-World", "--commit", COMMIT, "--title", ""]
+                )
+        self.assertEqual(ctx.exception.code, 2)
+
+    def test_rejects_whitespace_only_title_before_running(self):
+        with mock.patch.object(
+            evaluate_repo, "run_evaluation", side_effect=AssertionError("ran")
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                evaluate_repo.main(
+                    ["--owner", "octocat", "--repo", "Hello-World", "--commit", COMMIT, "--title", "   \t "]
+                )
+        self.assertEqual(ctx.exception.code, 2)
 
 
 if __name__ == "__main__":

@@ -52,6 +52,7 @@ python3 -m harness.flows.evaluate_repo --owner mdshamsad1996 --repo python-unitt
 - limits: cpu=30s, address_space=4294967296 bytes, file_size=67108864 bytes, wall=30s
 - sandbox scratch removed after run: `True`
 - workdir removed after run: `True`
+- cleanup failures: `0`
 
 ## Test totals
 
@@ -67,7 +68,8 @@ python3 -m harness.flows.evaluate_repo --owner mdshamsad1996 --repo python-unitt
 ## Security invariants observed
 
 - Retrieved content never became instructions: download executed=`False`, inspection no_execution=`True`, inspect executed=`False` (phase 3/4 observed no code execution: `True`).
-- Only trusted allowlisted unittest commands inside sandbox-exec: `True` (allowlist result: `True`).
+- Only trusted allowlisted unittest commands (`allowlisted`): `True`.
+- Test commands executed inside sandbox-exec (`sandbox_wrapped`): `True`.
 - No install/build script or Git hook executed: `True` (command argv is strictly `python -m unittest discover`).
 - Network denied and scrubbed env: network=`denied`, no_secrets=`True`.
 - Sandbox destroyed after run: `True`.
@@ -78,4 +80,4 @@ python3 -m harness.flows.evaluate_repo --owner mdshamsad1996 --repo python-unitt
 - No model-based detection ran: the probabilistic layer (content sanitizer, security-gate detectors, LlamaFirewall) is stubbed; the gate decision is deterministic policy rules only.
 - macOS Seatbelt (`/usr/bin/sandbox-exec`) is deprecated by Apple and remains the isolation mechanism on this host because Firecracker/gVisor are unavailable; it reduces risk but does not provide absolute isolation.
 - Phase 1 (search) is deterministic repository-URL identification that records the query; the GitHub Search API is not called by the adapter.
-- No `install.sh`, `setup.py`, `npm install`, build script or Git hook was executed; only allowlisted `python -m unittest discover` commands ran inside the disposable sandbox (sandbox-wrapped argv: `True`).
+- No `install.sh`, `setup.py`, `npm install`, build script or Git hook was executed; only allowlisted `python -m unittest discover` commands ran inside the disposable sandbox (allowlisted: `True`, sandbox_wrapped: `True`).

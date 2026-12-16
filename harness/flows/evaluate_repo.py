@@ -56,39 +56,51 @@ def run_evaluation(
     candidate: Candidate,
     adapters: PhaseAdapters | None = None,
     workdir: Path | str | None = None,
+    cleanup_failures: list[str] | None = None,
 ) -> PipelineResult:
     """Runs the pipeline for one candidate and destroys the disposable sandbox.
 
     When ``workdir`` is not supplied the driver owns a fresh system-temp workdir
     and removes it after the run. Cleanup is failure-safe: the sandbox built in
     phase 7 is destroyed and the owned workdir removed even when the pipeline
-    raises or is interrupted. A ``destroy()`` failure is swallowed so it never
-    masks the pipeline outcome and never skips workdir removal.
+    raises or is interrupted, and even when setup (adapter creation, dataclass
+    replace) fails before the pipeline starts. A cleanup failure never masks the
+    pipeline outcome and never skips the remaining cleanup steps; instead it is
+    appended to ``cleanup_failures`` (created internally when not supplied) as a
+    stable ``"<step> failed: <ExcType>: <message>"`` line so a human can see that
+    residual untrusted scratch was not removed. The run verdict is unchanged by
+    cleanup failures: the exit code still reflects the nine-phase outcome only.
     """
     owns_workdir = workdir is None
-    if owns_workdir:
-        workdir_path = Path(tempfile.mkdtemp(prefix="gandalf-flow-"))
-    else:
-        workdir_path = Path(workdir)
-    base_adapters = adapters if adapters is not None else default_adapters()
+    workdir_path: Path | None = None
     sandboxes: list[Any] = []
-    original_build_sandbox = base_adapters.build_sandbox
-
-    def build_sandbox_with_capture(ctx: Any) -> Any:
-        phase_result = original_build_sandbox(ctx)
-        if isinstance(phase_result, PhaseResult):
-            evidence = (
-                phase_result.evidence
-                if isinstance(phase_result.evidence, dict)
-                else {}
-            )
-            sandbox = evidence.get("sandbox")
-            if sandbox is not None:
-                sandboxes.append(sandbox)
-        return phase_result
-
-    pipeline_adapters = replace(base_adapters, build_sandbox=build_sandbox_with_capture)
+    cleanup = cleanup_failures if cleanup_failures is not None else []
     try:
+        # Owned-resource creation lives inside the guarded path so the finally
+        # block still removes the workdir when setup fails after it is created.
+        if owns_workdir:
+            workdir_path = Path(tempfile.mkdtemp(prefix="gandalf-flow-"))
+        else:
+            workdir_path = Path(workdir)
+        base_adapters = adapters if adapters is not None else default_adapters()
+        original_build_sandbox = base_adapters.build_sandbox
+
+        def build_sandbox_with_capture(ctx: Any) -> Any:
+            phase_result = original_build_sandbox(ctx)
+            if isinstance(phase_result, PhaseResult):
+                evidence = (
+                    phase_result.evidence
+                    if isinstance(phase_result.evidence, dict)
+                    else {}
+                )
+                sandbox = evidence.get("sandbox")
+                if sandbox is not None:
+                    sandboxes.append(sandbox)
+            return phase_result
+
+        pipeline_adapters = replace(
+            base_adapters, build_sandbox=build_sandbox_with_capture
+        )
         pipeline = Pipeline(pipeline_adapters)
         return pipeline.run(candidate, workdir=workdir_path)
     finally:
@@ -97,11 +109,19 @@ def run_evaluation(
             if callable(destroy):
                 try:
                     destroy()
-                except Exception:
-                    # Cleanup is best effort and must not mask the pipeline outcome.
-                    pass
-        if owns_workdir:
-            shutil.rmtree(workdir_path, ignore_errors=True)
+                except Exception as exc:
+                    # Cleanup is best effort and must not mask the pipeline
+                    # outcome, but the failure is surfaced, never swallowed.
+                    cleanup.append(
+                        f"sandbox destroy failed: {type(exc).__name__}: {exc}"
+                    )
+        if owns_workdir and workdir_path is not None:
+            try:
+                shutil.rmtree(workdir_path)
+            except OSError as exc:
+                cleanup.append(
+                    f"workdir removal failed: {type(exc).__name__}: {exc}"
+                )
 
 
 def probe_scanner_versions(timeout: float = 20.0) -> dict[str, str]:
@@ -215,7 +235,9 @@ def _aggregate_outcome(outcomes: list[dict]) -> str:
     for item in outcomes:
         status = str(item.get("status") or "unknown")
         counts[status] = counts.get(status, 0) + 1
-    if list(counts) == ["OK"]:
+    # Explicit all-statuses check: every recorded outcome is OK. No dict-order
+    # reasoning is involved.
+    if set(counts) == {"OK"}:
         return f"OK ({counts['OK']}/{len(outcomes)})"
     parts = ", ".join(f"{status} x{count}" for status, count in counts.items())
     ok = counts.get("OK", 0)
@@ -478,11 +500,12 @@ def _limitations(report: dict) -> list[str]:
         lines.append(
             "- No `install.sh`, `setup.py`, `npm install`, build script or Git hook was "
             "executed; only allowlisted `python -m unittest discover` commands ran inside "
-            f"the disposable sandbox (sandbox-wrapped argv: `{wrapped}`)."
+            f"the disposable sandbox (allowlisted: `{allow}`, "
+            f"sandbox_wrapped: `{wrapped}`)."
         )
     else:
         lines.append(
-            f"- Unverified: allowlist=`{allow}`, sandbox_wrapped=`{wrapped}`, "
+            f"- Unverified: allowlisted=`{allow}`, sandbox_wrapped=`{wrapped}`, "
             f"network=`{network}`; no install-script, Git-hook or allowlist invariant "
             "is claimed."
         )
@@ -526,6 +549,10 @@ def render_evidence(
 
     lines: list[str] = []
     heading = title or f"Repository evaluation — {owner}/{repo}@{commit}"
+    # The title is whitespace-collapsed here (runs of whitespace become single
+    # spaces and leading/trailing whitespace is stripped) so the Markdown H1
+    # stays a single line. An explicitly empty or whitespace-only --title is
+    # rejected by the CLI before a run starts (see main()).
     lines.append("# " + " ".join(str(heading).split()))
     lines.append("")
     lines.append(f"- Generated (UTC): {timestamp}")
@@ -629,6 +656,16 @@ def render_evidence(
         f"- sandbox scratch removed after run: {_flag(observed.get('sandbox_scratch_removed'))}"
     )
     lines.append(f"- workdir removed after run: {_flag(observed.get('workdir_removed'))}")
+    cleanup_failures = observed.get("cleanup_failures") or []
+    if cleanup_failures:
+        lines.append(
+            "- WARNING: cleanup incomplete; residual untrusted scratch may remain "
+            f"(`cleanup_failures`: {len(cleanup_failures)}):"
+        )
+        for failure in cleanup_failures:
+            lines.append(f"  - {_short(failure)}")
+    else:
+        lines.append("- cleanup failures: `0`")
     lines.append("")
 
     run_tests = evidence.get("run_tests") or {}
@@ -692,8 +729,12 @@ def render_evidence(
     if run_tests_present:
         allowlisted, sandbox_wrapped = _allowlist_status(run_tests)
         lines.append(
-            "- Only trusted allowlisted unittest commands inside sandbox-exec: "
-            f"`{sandbox_wrapped}` (allowlist result: `{allowlisted}`)."
+            "- Only trusted allowlisted unittest commands (`allowlisted`): "
+            f"`{allowlisted}`."
+        )
+        lines.append(
+            "- Test commands executed inside sandbox-exec (`sandbox_wrapped`): "
+            f"`{sandbox_wrapped}`."
         )
         lines.append(
             "- No install/build script or Git hook executed: "
@@ -702,7 +743,11 @@ def render_evidence(
         )
     else:
         lines.append(
-            "- Only trusted allowlisted unittest commands inside sandbox-exec: "
+            "- Only trusted allowlisted unittest commands (`allowlisted`): "
+            "not observed (phase 8 did not run)."
+        )
+        lines.append(
+            "- Test commands executed inside sandbox-exec (`sandbox_wrapped`): "
             "not observed (phase 8 did not run)."
         )
         lines.append(
@@ -765,7 +810,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Optional Markdown evidence title (defaults to a neutral title "
-            "derived from owner/repo and the pinned commit)"
+            "derived from owner/repo and the pinned commit; must not be empty "
+            "or whitespace-only)"
         ),
     )
     return parser
@@ -777,7 +823,9 @@ def _command_line(argv: list[str] | None) -> str:
     return " ".join(shlex.quote(part) for part in parts)
 
 
-def _observations(report: dict) -> dict[str, Any]:
+def _observations(
+    report: dict, cleanup_failures: list[str] | None = None
+) -> dict[str, Any]:
     evidence = _evidence_by_key(report)
     sandbox = evidence.get("build_sandbox") or {}
     scratch = sandbox.get("scratch") if isinstance(sandbox, dict) else None
@@ -787,6 +835,7 @@ def _observations(report: dict) -> dict[str, Any]:
             not Path(str(scratch)).exists() if scratch else None
         ),
         "workdir_removed": not Path(str(workdir)).exists() if workdir else None,
+        "cleanup_failures": [str(item) for item in (cleanup_failures or [])],
     }
 
 
@@ -798,10 +847,19 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         parser.error(f"--commit must be a 40-hex commit SHA: {exc}")
 
+    if args.title is not None and not args.title.strip():
+        parser.error(
+            "--title must not be empty or whitespace-only; omit it to use the "
+            "derived default title"
+        )
+
     candidate = Candidate(
         owner=args.owner, repo=args.repo, commit=commit, query=args.query
     )
-    result = run_evaluation(candidate)
+    cleanup_failures: list[str] = []
+    result = run_evaluation(candidate, cleanup_failures=cleanup_failures)
+    for failure in cleanup_failures:
+        print(f"WARNING: cleanup failure: {failure}", file=sys.stderr)
     report = result.to_dict()
     text = json.dumps(report, indent=2, sort_keys=True)
     if args.report:
@@ -815,7 +873,7 @@ def main(argv: list[str] | None = None) -> int:
             command=_command_line(argv),
             title=args.title,
             scanner_versions=versions,
-            observations=_observations(report),
+            observations=_observations(report, cleanup_failures=cleanup_failures),
         )
         path = Path(args.evidence)
         path.parent.mkdir(parents=True, exist_ok=True)
