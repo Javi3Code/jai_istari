@@ -5,7 +5,7 @@ import json
 import shutil
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -209,6 +209,7 @@ def sample_report(phase_count=9, fail_at=None):
         "passed": passed,
         "phases": phases,
         "evidence": evidence,
+        "cleanup_failures": [],
     }
 
 
@@ -674,6 +675,21 @@ class TestRenderEvidence(unittest.TestCase):
         self.assertEqual(custom.splitlines()[0], "# Custom evaluation title")
         self.assertNotIn("First end-to-end flow", custom)
 
+    def test_render_falls_back_to_report_cleanup_failures(self):
+        report = sample_report()
+        report["cleanup_failures"] = [
+            "workdir removal failed: OSError: device busy"
+        ]
+        text = evaluate_repo.render_evidence(
+            report,
+            command="cmd",
+            scanner_versions={},
+            generated_at="2026-12-15T12:00:00Z",
+        )
+        self.assertIn("WARNING: cleanup incomplete", text)
+        self.assertIn("workdir removal failed: OSError: device busy", text)
+        self.assertNotIn("cleanup failures: `0`", text)
+
     def test_claims_absent_when_run_tests_present_but_argv_malformed(self):
         report = sample_report()
         report["evidence"]["run_tests"]["results"][0]["argv"] = None
@@ -858,6 +874,191 @@ class TestRunEvaluation(unittest.TestCase):
         self.assertIn("workdir removal failed", cleanup_failures[0])
         self.assertIn("OSError", cleanup_failures[0])
 
+    def test_setup_failure_is_recorded_in_cleanup_failures(self):
+        workdir = self.base / "gandalf-flow-setup-record"
+        workdir.mkdir()
+        cleanup_failures: list[str] = []
+        with mock.patch.object(
+            evaluate_repo.tempfile, "mkdtemp", return_value=str(workdir)
+        ), mock.patch.object(
+            evaluate_repo,
+            "default_adapters",
+            side_effect=RuntimeError("adapters unavailable"),
+        ):
+            with self.assertRaises(RuntimeError):
+                evaluate_repo.run_evaluation(
+                    self._candidate(), cleanup_failures=cleanup_failures
+                )
+        # The setup failure leaves a trace in the same observability channel
+        # and the owned workdir is still removed.
+        self.assertFalse(workdir.exists())
+        self.assertEqual(
+            cleanup_failures, ["setup failed: RuntimeError: adapters unavailable"]
+        )
+
+    def test_adapter_replace_failure_is_recorded_in_cleanup_failures(self):
+        workdir = self.base / "gandalf-flow-replace-record"
+        workdir.mkdir()
+        cleanup_failures: list[str] = []
+        with mock.patch.object(
+            evaluate_repo.tempfile, "mkdtemp", return_value=str(workdir)
+        ), mock.patch.object(
+            evaluate_repo,
+            "replace",
+            side_effect=TypeError("cannot replace"),
+        ):
+            with self.assertRaises(TypeError):
+                evaluate_repo.run_evaluation(
+                    self._candidate(),
+                    adapters=fake_adapters(),
+                    cleanup_failures=cleanup_failures,
+                )
+        self.assertFalse(workdir.exists())
+        self.assertEqual(
+            cleanup_failures, ["setup failed: TypeError: cannot replace"]
+        )
+
+    def test_destroy_baseexception_does_not_skip_workdir_removal(self):
+        scratch = self.base / "gandalf-sandbox-baseexc"
+        (scratch / "work").mkdir(parents=True)
+
+        class InterruptingSandbox(FakeSandbox):
+            def destroy(self):
+                self.destroyed = True
+                shutil.rmtree(self.scratch, ignore_errors=True)
+                raise KeyboardInterrupt("destroy interrupted")
+
+        sandbox = InterruptingSandbox(scratch)
+        workdir = self.base / "gandalf-flow-baseexc"
+        workdir.mkdir()
+        cleanup_failures: list[str] = []
+        with mock.patch.object(
+            evaluate_repo.tempfile, "mkdtemp", return_value=str(workdir)
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                evaluate_repo.run_evaluation(
+                    self._candidate(),
+                    adapters=fake_adapters({"sandbox": sandbox}),
+                    cleanup_failures=cleanup_failures,
+                )
+        # The BaseException is re-raised (never a normal successful return),
+        # the event is recorded, and the owned-workdir removal still ran.
+        self.assertTrue(sandbox.destroyed)
+        self.assertFalse(scratch.exists())
+        self.assertFalse(workdir.exists())
+        self.assertEqual(len(cleanup_failures), 1)
+        self.assertIn("sandbox destroy failed: KeyboardInterrupt", cleanup_failures[0])
+
+    def test_destroy_systemexit_is_reraised_after_cleanup(self):
+        scratch = self.base / "gandalf-sandbox-sysexit"
+        (scratch / "work").mkdir(parents=True)
+
+        class ExitingSandbox(FakeSandbox):
+            def destroy(self):
+                self.destroyed = True
+                raise SystemExit(3)
+
+        sandbox = ExitingSandbox(scratch)
+        workdir = self.base / "gandalf-flow-sysexit"
+        workdir.mkdir()
+        cleanup_failures: list[str] = []
+        with mock.patch.object(
+            evaluate_repo.tempfile, "mkdtemp", return_value=str(workdir)
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                evaluate_repo.run_evaluation(
+                    self._candidate(),
+                    adapters=fake_adapters({"sandbox": sandbox}),
+                    cleanup_failures=cleanup_failures,
+                )
+        self.assertEqual(ctx.exception.code, 3)
+        self.assertFalse(workdir.exists())
+        self.assertEqual(len(cleanup_failures), 1)
+        self.assertIn("sandbox destroy failed: SystemExit", cleanup_failures[0])
+
+    def test_workdir_already_absent_produces_no_cleanup_failure(self):
+        workdir = self.base / "gandalf-flow-already-absent"
+        workdir.mkdir()
+        cleanup_failures: list[str] = []
+
+        def run_and_remove(candidate, workdir=None):
+            # Simulates the workdir being gone before cleanup runs.
+            shutil.rmtree(Path(workdir))
+            return PipelineResult(
+                candidate=candidate, phases=[], passed=True, evidence={}
+            )
+
+        with mock.patch.object(
+            evaluate_repo.tempfile, "mkdtemp", return_value=str(workdir)
+        ), mock.patch.object(
+            evaluate_repo.Pipeline, "run", side_effect=run_and_remove
+        ):
+            result = evaluate_repo.run_evaluation(
+                self._candidate(),
+                adapters=fake_adapters(),
+                cleanup_failures=cleanup_failures,
+            )
+        # An already-absent workdir is not a cleanup failure: no false
+        # residual-scratch warning.
+        self.assertTrue(result.passed)
+        self.assertFalse(workdir.exists())
+        self.assertEqual(cleanup_failures, [])
+
+    def test_workdir_removal_non_oserror_does_not_mask_pipeline_exception(self):
+        workdir = self.base / "gandalf-flow-non-oserror"
+        workdir.mkdir()
+        cleanup_failures: list[str] = []
+        with mock.patch.object(
+            evaluate_repo.tempfile, "mkdtemp", return_value=str(workdir)
+        ), mock.patch.object(
+            evaluate_repo.Pipeline, "run", side_effect=RuntimeError("boom")
+        ), mock.patch.object(
+            evaluate_repo.shutil,
+            "rmtree",
+            side_effect=RuntimeError("cleanup exploded"),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                evaluate_repo.run_evaluation(
+                    self._candidate(),
+                    adapters=fake_adapters(),
+                    cleanup_failures=cleanup_failures,
+                )
+        # The pipeline exception survives; the non-OSError cleanup failure is
+        # recorded instead of replacing or masking it.
+        self.assertEqual(str(ctx.exception), "boom")
+        self.assertEqual(
+            cleanup_failures,
+            ["workdir removal failed: RuntimeError: cleanup exploded"],
+        )
+
+    def test_workdir_removal_continues_past_per_file_errors(self):
+        workdir = self.base / "gandalf-flow-partial"
+        removable = workdir / "removable"
+        locked = workdir / "locked"
+        removable.mkdir(parents=True)
+        locked.mkdir()
+        (removable / "file.txt").write_text("x", encoding="utf-8")
+        (locked / "file.txt").write_text("x", encoding="utf-8")
+        locked.chmod(0o500)  # r-x: entries inside cannot be unlinked
+        self.addCleanup(locked.chmod, 0o700)
+        cleanup_failures: list[str] = []
+        with mock.patch.object(
+            evaluate_repo.tempfile, "mkdtemp", return_value=str(workdir)
+        ):
+            result = evaluate_repo.run_evaluation(
+                self._candidate(),
+                adapters=fake_adapters(),
+                cleanup_failures=cleanup_failures,
+            )
+        self.assertTrue(result.passed)
+        # Best effort: the removable sibling was still removed even though the
+        # locked directory could not be emptied; the failure is recorded once.
+        self.assertFalse(removable.exists())
+        self.assertTrue(locked.exists())
+        self.assertEqual(len(cleanup_failures), 1)
+        self.assertIn("workdir removal failed", cleanup_failures[0])
+        self.assertIn("PermissionError", cleanup_failures[0])
+
     def test_removes_owned_workdir_when_default_adapters_setup_fails(self):
         workdir = self.base / "gandalf-flow-setup-fail"
         workdir.mkdir()
@@ -943,6 +1144,7 @@ class TestCli(unittest.TestCase):
         self.assertTrue(report_path.is_file())
         written = json.loads(report_path.read_text(encoding="utf-8"))
         self.assertEqual(written, sample_report())
+        self.assertEqual(written["cleanup_failures"], [])
         self.assertEqual(json.loads(stdout.getvalue()), sample_report())
         self.assertTrue(evidence_path.is_file())
         markdown = evidence_path.read_text(encoding="utf-8")
@@ -975,6 +1177,81 @@ class TestCli(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertTrue(report_path.is_file())
         self.assertTrue(evidence_path.is_file())
+        written = json.loads(report_path.read_text(encoding="utf-8"))
+        self.assertEqual(written["cleanup_failures"], [])
+
+    def test_report_and_evidence_surface_cleanup_failures_from_run(self):
+        report_path = self.base / "report.json"
+        evidence_path = self.base / "evidence.md"
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+
+        def failing_cleanup(candidate, cleanup_failures=None, **kwargs):
+            cleanup_failures.append("workdir removal failed: OSError: device busy")
+            return self._fake_result(True)
+
+        with mock.patch.object(
+            evaluate_repo, "run_evaluation", side_effect=failing_cleanup
+        ), mock.patch.object(
+            evaluate_repo,
+            "probe_scanner_versions",
+            return_value={"semgrep": "1.188.0", "gitleaks": "8.30.1", "trivy": "0.77.0"},
+        ), redirect_stdout(stdout), redirect_stderr(stderr):
+            code = evaluate_repo.main(
+                [
+                    "--owner",
+                    "octocat",
+                    "--repo",
+                    "Hello-World",
+                    "--commit",
+                    COMMIT,
+                    "--report",
+                    str(report_path),
+                    "--evidence",
+                    str(evidence_path),
+                ]
+            )
+        self.assertEqual(code, 0)
+        written = json.loads(report_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            written["cleanup_failures"],
+            ["workdir removal failed: OSError: device busy"],
+        )
+        markdown = evidence_path.read_text(encoding="utf-8")
+        self.assertIn("WARNING: cleanup incomplete", markdown)
+        self.assertIn("workdir removal failed: OSError: device busy", markdown)
+        self.assertIn(
+            "WARNING: cleanup failure: workdir removal failed: OSError: device busy",
+            stderr.getvalue(),
+        )
+
+    def test_main_warns_about_cleanup_failures_when_run_raises(self):
+        stderr = io.StringIO()
+
+        def raising_run(candidate, cleanup_failures=None, **kwargs):
+            cleanup_failures.append("sandbox destroy failed: RuntimeError: boom")
+            raise RuntimeError("pipeline exploded")
+
+        with mock.patch.object(
+            evaluate_repo, "run_evaluation", side_effect=raising_run
+        ), redirect_stderr(stderr):
+            with self.assertRaises(RuntimeError):
+                evaluate_repo.main(
+                    [
+                        "--owner",
+                        "octocat",
+                        "--repo",
+                        "Hello-World",
+                        "--commit",
+                        COMMIT,
+                    ]
+                )
+        # The warning loop runs even when the pipeline raises: one stable
+        # WARNING line per recorded failure.
+        self.assertIn(
+            "WARNING: cleanup failure: sandbox destroy failed: RuntimeError: boom",
+            stderr.getvalue(),
+        )
 
     def test_rejects_unpinned_commit_before_running(self):
         with mock.patch.object(

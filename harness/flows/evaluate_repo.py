@@ -52,6 +52,40 @@ SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 # ---------------------------------------------------------------------------
 
 
+def _remove_workdir(workdir_path: Path, cleanup: list[str]) -> None:
+    """Best-effort removal of the owned workdir; records, never raises.
+
+    A cleanup failure must never replace or mask an in-flight exception, so
+    every failure is appended to ``cleanup`` in the stable
+    ``"workdir removal failed: <ExcType>: <message>"`` format instead of
+    propagating. Per-file errors do not abort the removal: the remaining
+    entries are still attempted. An already-absent workdir is not a failure
+    and produces no entry, so no false residual-scratch warning is emitted.
+    """
+    removal_errors: list[BaseException] = []
+
+    def _record_error(func, path, exc_info):
+        removal_errors.append(exc_info[1])
+
+    try:
+        if not workdir_path.exists():
+            # Already absent: nothing residual to report.
+            return
+    except OSError:
+        pass  # Existence unknown; let rmtree surface the real error.
+    try:
+        shutil.rmtree(workdir_path, onerror=_record_error)
+    except FileNotFoundError:
+        # Removed concurrently between the check and the removal.
+        return
+    except Exception as exc:
+        cleanup.append(f"workdir removal failed: {type(exc).__name__}: {exc}")
+        return
+    if removal_errors:
+        first = removal_errors[0]
+        cleanup.append(f"workdir removal failed: {type(first).__name__}: {first}")
+
+
 def run_evaluation(
     candidate: Candidate,
     adapters: PhaseAdapters | None = None,
@@ -68,42 +102,55 @@ def run_evaluation(
     pipeline outcome and never skips the remaining cleanup steps; instead it is
     appended to ``cleanup_failures`` (created internally when not supplied) as a
     stable ``"<step> failed: <ExcType>: <message>"`` line so a human can see that
-    residual untrusted scratch was not removed. The run verdict is unchanged by
-    cleanup failures: the exit code still reflects the nine-phase outcome only.
+    residual untrusted scratch was not removed. A setup failure before the
+    pipeline starts is recorded the same way (``"setup failed: ..."``) so it
+    never leaves without a trace. A ``BaseException`` from ``destroy()`` is
+    recorded and re-raised after the remaining cleanup steps have run, so it is
+    never converted into a normal successful return. The run verdict is
+    unchanged by cleanup failures: the exit code still reflects the nine-phase
+    outcome only.
     """
     owns_workdir = workdir is None
     workdir_path: Path | None = None
     sandboxes: list[Any] = []
     cleanup = cleanup_failures if cleanup_failures is not None else []
     try:
-        # Owned-resource creation lives inside the guarded path so the finally
-        # block still removes the workdir when setup fails after it is created.
-        if owns_workdir:
-            workdir_path = Path(tempfile.mkdtemp(prefix="gandalf-flow-"))
-        else:
-            workdir_path = Path(workdir)
-        base_adapters = adapters if adapters is not None else default_adapters()
-        original_build_sandbox = base_adapters.build_sandbox
+        try:
+            # Owned-resource creation lives inside the guarded path so the finally
+            # block still removes the workdir when setup fails after it is created.
+            if owns_workdir:
+                workdir_path = Path(tempfile.mkdtemp(prefix="gandalf-flow-"))
+            else:
+                workdir_path = Path(workdir)
+            base_adapters = adapters if adapters is not None else default_adapters()
+            original_build_sandbox = base_adapters.build_sandbox
 
-        def build_sandbox_with_capture(ctx: Any) -> Any:
-            phase_result = original_build_sandbox(ctx)
-            if isinstance(phase_result, PhaseResult):
-                evidence = (
-                    phase_result.evidence
-                    if isinstance(phase_result.evidence, dict)
-                    else {}
-                )
-                sandbox = evidence.get("sandbox")
-                if sandbox is not None:
-                    sandboxes.append(sandbox)
-            return phase_result
+            def build_sandbox_with_capture(ctx: Any) -> Any:
+                phase_result = original_build_sandbox(ctx)
+                if isinstance(phase_result, PhaseResult):
+                    evidence = (
+                        phase_result.evidence
+                        if isinstance(phase_result.evidence, dict)
+                        else {}
+                    )
+                    sandbox = evidence.get("sandbox")
+                    if sandbox is not None:
+                        sandboxes.append(sandbox)
+                return phase_result
 
-        pipeline_adapters = replace(
-            base_adapters, build_sandbox=build_sandbox_with_capture
-        )
-        pipeline = Pipeline(pipeline_adapters)
+            pipeline_adapters = replace(
+                base_adapters, build_sandbox=build_sandbox_with_capture
+            )
+            pipeline = Pipeline(pipeline_adapters)
+        except Exception as exc:
+            # Setup failed before the pipeline started: the finally block still
+            # runs the cleanup, and the event is recorded in the same
+            # observability channel so it is never silent.
+            cleanup.append(f"setup failed: {type(exc).__name__}: {exc}")
+            raise
         return pipeline.run(candidate, workdir=workdir_path)
     finally:
+        interrupted: BaseException | None = None
         for sandbox in sandboxes:
             destroy = getattr(sandbox, "destroy", None)
             if callable(destroy):
@@ -115,13 +162,19 @@ def run_evaluation(
                     cleanup.append(
                         f"sandbox destroy failed: {type(exc).__name__}: {exc}"
                     )
+                except BaseException as exc:
+                    # A BaseException (KeyboardInterrupt/SystemExit) must not
+                    # skip the remaining cleanup steps nor turn into a normal
+                    # return: record it, keep cleaning, re-raise afterwards.
+                    cleanup.append(
+                        f"sandbox destroy failed: {type(exc).__name__}: {exc}"
+                    )
+                    if interrupted is None:
+                        interrupted = exc
         if owns_workdir and workdir_path is not None:
-            try:
-                shutil.rmtree(workdir_path)
-            except OSError as exc:
-                cleanup.append(
-                    f"workdir removal failed: {type(exc).__name__}: {exc}"
-                )
+            _remove_workdir(workdir_path, cleanup)
+        if interrupted is not None:
+            raise interrupted
 
 
 def probe_scanner_versions(timeout: float = 20.0) -> dict[str, str]:
@@ -656,7 +709,11 @@ def render_evidence(
         f"- sandbox scratch removed after run: {_flag(observed.get('sandbox_scratch_removed'))}"
     )
     lines.append(f"- workdir removed after run: {_flag(observed.get('workdir_removed'))}")
-    cleanup_failures = observed.get("cleanup_failures") or []
+    cleanup_failures = observed.get("cleanup_failures")
+    if cleanup_failures is None:
+        # Fall back to the durable report field so the Markdown stays consistent
+        # with the JSON evidence when rendered without live observations.
+        cleanup_failures = report.get("cleanup_failures") or []
     if cleanup_failures:
         lines.append(
             "- WARNING: cleanup incomplete; residual untrusted scratch may remain "
@@ -857,10 +914,18 @@ def main(argv: list[str] | None = None) -> int:
         owner=args.owner, repo=args.repo, commit=commit, query=args.query
     )
     cleanup_failures: list[str] = []
-    result = run_evaluation(candidate, cleanup_failures=cleanup_failures)
-    for failure in cleanup_failures:
-        print(f"WARNING: cleanup failure: {failure}", file=sys.stderr)
+    try:
+        result = run_evaluation(candidate, cleanup_failures=cleanup_failures)
+    finally:
+        # The warning loop runs even when the pipeline raises, so cleanup
+        # failures are never lost on a raised run: one stable WARNING line per
+        # recorded failure.
+        for failure in cleanup_failures:
+            print(f"WARNING: cleanup failure: {failure}", file=sys.stderr)
     report = result.to_dict()
+    # The durable report always carries the cleanup state (an added optional
+    # field; existing claim values are unchanged).
+    report["cleanup_failures"] = list(cleanup_failures)
     text = json.dumps(report, indent=2, sort_keys=True)
     if args.report:
         path = Path(args.report)
