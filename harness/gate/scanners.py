@@ -8,9 +8,10 @@ bounded finding dictionaries and never interpreted as instructions.
 
 All three scanners are offline in this configuration: Semgrep uses the local ruleset
 in ``harness/gate/rules/semgrep-local.yaml`` (never ``p/ci`` or ``--config auto``),
-Gitleaks uses the vetted local ruleset in ``harness/gate/rules/gitleaks.toml`` and
-scans the directory without git, and Trivy runs with ``--skip-db-update`` and
-``--offline-scan``.
+Gitleaks uses the vetted local ruleset in ``harness/gate/rules/gitleaks.toml`` — which
+extends (``[extend] useDefault = true``) rather than replaces gitleaks' embedded default
+rules — and scans the directory without git, and Trivy runs with ``--skip-db-update``
+and ``--offline-scan``.
 """
 
 from __future__ import annotations

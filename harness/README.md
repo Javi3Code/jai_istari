@@ -18,8 +18,8 @@ The probabilistic layer is an interface boundary, never an authority.
 - `gate/` — the deterministic policy gate that implements `SecurityGate` (SHA-256 integrity,
   scanner wrappers, `evaluate_gate`).
   - `rules/semgrep-local.yaml` — local Semgrep ruleset (offline).
-  - `rules/gitleaks.toml` — vetted local Gitleaks ruleset, passed with `--config` (offline;
-    replaces the embedded default config).
+  - `rules/gitleaks.toml` — vetted local Gitleaks ruleset, passed with `--config`
+    (offline; extends the embedded default config via `[extend] useDefault = true`).
 - `flows/` — thin agentic drivers that call the pipeline and capture evidence.
 - `evidence/` — recorded evidence of executed flows.
 
@@ -51,13 +51,25 @@ scrubbed minimal environment (no tokens or proxies), never with network access:
   `--config auto`).
 - Gitleaks: local ruleset `harness/gate/rules/gitleaks.toml` via `--config`; directory scan
   without git (`detect --no-git --no-banner --report-format json --report-path <tmp>
-  --exit-code 0`).
+  --exit-code 0`). The ruleset carries `[extend] useDefault = true`, so gitleaks AUGMENTS
+  its embedded default rules with the local ones instead of replacing them: default-only
+  secret shapes (for example Slack bot tokens, rule `slack-bot-token`) are detected
+  alongside the local shapes (GitHub PATs, AWS access key IDs, PEM headers, generic
+  API-key/password assignments). Config semantics are pinned by
+  `harness/gate/tests/test_scanners.py` (`GitleaksConfigTests`), and offline verification
+  with the installed binary runs synthetic fake fixtures created only in system temp:
+  the extended config parses, a default-only shape is detected, and the existing local
+  shapes still detect (`GitleaksRealBinaryTests`).
 - Trivy: `fs --scanners vuln,secret,misconfig --skip-db-update --offline-scan --format json
   --quiet` against the local DB cache.
 
 A missing binary (or a missing offline Trivy database) is a graceful skip surfaced in the
 summary; it never crashes and never hides findings. Scanner output is untrusted data parsed
-into bounded findings, and secret values are discarded.
+into bounded findings, and secret values are discarded. Redaction is enforced by test:
+`test_real_gitleaks_redacts_secret_values_from_output_and_evidence` proves that no secret
+value (local or default rule match) ever appears in scanner findings, in the serialized
+gate evidence, or in the gate decision, and that raw `Secret`/`Match` report fields are
+never carried into evidence.
 
 ## Runtime, runner and CLI
 

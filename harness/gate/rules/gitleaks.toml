@@ -1,15 +1,20 @@
 # Vetted local gitleaks ruleset for the deterministic security gate (phase 5).
 #
-# This ruleset is self-sufficient: gitleaks is invoked with `--config` pointing
-# here, which REPLACES the embedded default config. Rules stay narrow to limit
-# false positives and cover the common secret shapes the gate must block:
-# GitHub-style PATs, AWS access key IDs, PEM private key block headers, and
-# generic hardcoded API-key/password assignments.
+# The `[extend] useDefault = true` block below makes gitleaks AUGMENT its
+# embedded default ruleset with these local rules instead of replacing it:
+# the defaults keep covering the broad secret shapes they already know, and
+# the narrow local rules add the shapes the gate must always block. Rules
+# stay narrow to limit false positives: GitHub-style PATs, AWS access key
+# IDs, PEM private key block headers, and generic hardcoded API-key/password
+# assignments.
 #
 # This file is a detection ruleset, never a credential store: it contains no
 # real or private key material of any kind.
 
 title = "gandalf local gitleaks ruleset"
+
+[extend]
+useDefault = true
 
 [[rules]]
 id = "gandalf-github-pat"

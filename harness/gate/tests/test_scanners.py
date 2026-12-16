@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import shutil
 import stat
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -23,6 +25,10 @@ from harness.gate.scanners import (
 )
 
 SECRET_VALUE = "ghp_" "SUPERSECRETVALUE0123456789abcdefghij"
+
+# Obvious fake shape matched only by gitleaks' embedded default rules
+# (rule id ``slack-bot-token``), never by the local ruleset.
+DEFAULT_ONLY_SECRET = "xoxb-" "123456789012-1234567890123-abcdefghijklmnopqrstuvwx"
 
 GITLEAKS_RULES_PATH = (
     Path(__file__).resolve().parents[1] / "rules" / "gitleaks.toml"
@@ -489,6 +495,24 @@ class ScannerProcessTests(unittest.TestCase):
             self.assertIn("1", result.summary)
 
 
+class GitleaksConfigTests(unittest.TestCase):
+    """The local ruleset must augment, not replace, the embedded defaults."""
+
+    def test_config_extends_embedded_defaults(self):
+        config = tomllib.loads(GITLEAKS_RULES_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(config.get("extend", {}).get("useDefault"), True)
+        # The vetted local rules must survive alongside the extension.
+        rule_ids = {rule.get("id") for rule in config.get("rules", [])}
+        for expected in (
+            "gandalf-github-pat",
+            "gandalf-aws-access-key-id",
+            "gandalf-private-key-block",
+            "gandalf-generic-api-key-assignment",
+            "gandalf-generic-password-assignment",
+        ):
+            self.assertIn(expected, rule_ids)
+
+
 @unittest.skipUnless(shutil.which("gitleaks"), "gitleaks binary not installed")
 class GitleaksRealBinaryTests(unittest.TestCase):
     """Empirical end-to-end checks with the real gitleaks binary (system temp only)."""
@@ -528,6 +552,60 @@ class GitleaksRealBinaryTests(unittest.TestCase):
             decision = evaluate_gate(evidence)
             self.assertFalse(decision.allow)
             self.assertTrue(any("secret" in reason for reason in decision.reasons))
+
+    def test_real_gitleaks_detects_default_only_secret_shape(self):
+        """A secret matched only by embedded default rules must be detected."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            (root / "fixture-default-only.txt").write_text(
+                f"slack_token = \"{DEFAULT_ONLY_SECRET}\"\n", encoding="utf-8"
+            )
+            result = run_gitleaks(root, timeout=60)
+            self.assertTrue(result.available, result.summary)
+            self.assertTrue(result.ok, result.summary)
+            messages = " ".join(finding["message"] for finding in result.findings)
+            self.assertIn("slack-bot-token", messages)
+            self.assertNotIn(DEFAULT_ONLY_SECRET, json.dumps(result.findings))
+
+    def test_real_gitleaks_redacts_secret_values_from_output_and_evidence(self):
+        """Secret values never reach scanner output, gate evidence or decisions."""
+        secrets = synthetic_secrets()
+        all_values = [*secrets.values(), DEFAULT_ONLY_SECRET]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            (root / "fixture-secrets.txt").write_text(
+                "\n".join(all_values) + "\n", encoding="utf-8"
+            )
+            result = run_gitleaks(root, timeout=60)
+            self.assertTrue(result.available, result.summary)
+            self.assertTrue(result.ok, result.summary)
+            # Both local and default-only shapes are detected (extended config).
+            messages = " ".join(finding["message"] for finding in result.findings)
+            self.assertIn("gandalf-github-pat", messages)
+            self.assertIn("slack-bot-token", messages)
+            # Scanner output carries no secret value and no raw match fields.
+            findings_blob = json.dumps(result.findings)
+            for value in all_values:
+                self.assertNotIn(value, findings_blob)
+            self.assertNotIn('"Secret"', findings_blob)
+            self.assertNotIn('"Match"', findings_blob)
+            # Gate evidence and the decision derived from it stay redacted too.
+            evidence = GateEvidence(
+                inspection=inspection_evidence("fixture-secrets.txt"),
+                scans=(result,),
+                dependencies={},
+            )
+            decision = evaluate_gate(evidence)
+            self.assertFalse(decision.allow)
+            evidence_blob = json.dumps(dataclasses.asdict(evidence), default=str)
+            decision_blob = json.dumps(dataclasses.asdict(decision))
+            for value in all_values:
+                self.assertNotIn(value, evidence_blob)
+                self.assertNotIn(value, decision_blob)
+            self.assertNotIn('"Secret"', evidence_blob)
+            self.assertNotIn('"Match"', evidence_blob)
 
     def test_real_gitleaks_clean_tree_has_no_findings(self):
         with tempfile.TemporaryDirectory() as tmp:
