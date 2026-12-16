@@ -4,7 +4,10 @@ sandbox build, trusted test execution and evidence verification.
 Network is restricted to api.github.com and codeload.github.com over HTTPS with
 bounded redirects and no credentials. Nothing retrieved is ever executed outside
 the disposable sandbox, and only allowlisted unittest commands built from our own
-inspection inventory are ever run.
+inspection inventory are ever run. The phase-6 govulncheck bridge is advisory
+only: it runs an installed binary offline against a local vulnerability database
+with a strict argv allowlist, a scrubbed environment and ``shell=False``, and it
+never changes an allow/deny verdict.
 """
 
 from __future__ import annotations
@@ -13,6 +16,8 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tarfile
 import tomllib
@@ -24,7 +29,7 @@ from typing import Any, Callable
 from .models import Candidate, PhaseResult, PipelineContext, json_safe
 from .phases import PHASES
 from .pipeline import PhaseAdapters
-from .sandbox import Sandbox, SandboxError
+from .sandbox import CommandResult, Sandbox, SandboxError
 
 USER_AGENT = "gandalf-deterministic-harness/1.0"
 ALLOWED_HOSTS = frozenset({"api.github.com", "codeload.github.com"})
@@ -1748,6 +1753,303 @@ def review_dependencies(
     return {"manifests": manifests, "declared": declared, "risks": risks}
 
 
+# ---------------------------------------------------------------------------
+# Phase 6: govulncheck advisory bridge (offline, advisory-only, never blocks)
+# ---------------------------------------------------------------------------
+
+# govulncheck v1.11.0 has no dedicated offline flag: the only database knob is
+# ``-db url``, which accepts http(s) or file URLs (x/vuln internal/client).
+# We therefore only ever run it against a local ``file://`` database and
+# degrade to an explicit skip when no local database is available offline.
+GOVULNCHECK_TIMEOUT_SECONDS = 120
+GOVULNCHECK_MAX_FINDINGS = 100
+GOVULNCHECK_MAX_TEXT = 400
+# Exit codes from x/vuln internal/scan/errors.go: 0 = no findings, 3 =
+# vulnerabilities found, 2 = usage error. Anything else is a failure.
+GOVULNCHECK_OK_EXIT_CODES = frozenset({0, 3})
+GOVULNCHECK_ALLOWED_FLAGS = frozenset({"-db", "-format", "-C"})
+# The only package pattern the bridge ever passes: scan the current module.
+GOVULNCHECK_PATTERN = "./..."
+# Environment keys carried over from the host (needed for the Go toolchain);
+# everything else is dropped, and secret-like keys never survive.
+GOVULNCHECK_ENV_ALLOWLIST = (
+    "PATH",
+    "HOME",
+    "GOPATH",
+    "GOMODCACHE",
+    "GOROOT",
+    "LANG",
+    "TMPDIR",
+)
+# Offline guarantees: never fetch modules, never consult the checksum
+# database, never download a toolchain, and disable govulncheck telemetry
+# (x/telemetry treats GO_TELEMETRY_CHILD=2 as "do nothing").
+GOVULNCHECK_ENV_OVERRIDES = {
+    "GOPROXY": "off",
+    "GOSUMDB": "off",
+    "GOTOOLCHAIN": "local",
+    "GO_TELEMETRY_CHILD": "2",
+}
+# Local offline vulnerability database directory (a ``file://`` source for
+# govulncheck -db). None means no local database: the bridge skips explicitly.
+GOVULNCHECK_DB_DIR: Path | None = None
+
+
+def find_govulncheck() -> str | None:
+    """Locates an installed govulncheck binary; never installs anything."""
+    found = shutil.which("govulncheck")
+    if found:
+        return found
+    fallback = Path.home() / "go" / "bin" / "govulncheck"
+    if fallback.is_file() and os.access(fallback, os.X_OK):
+        return str(fallback)
+    return None
+
+
+def govulncheck_env() -> dict[str, str]:
+    """Scrubbed environment: allowlisted host keys plus offline overrides."""
+    env: dict[str, str] = {}
+    for key in GOVULNCHECK_ENV_ALLOWLIST:
+        value = os.environ.get(key)
+        if value:
+            env[key] = value
+    env.update(GOVULNCHECK_ENV_OVERRIDES)
+    # Defense in depth: no secret-like key ever reaches the child.
+    return {key: value for key, value in env.items() if not SECRET_ENV_RE.search(key)}
+
+
+def build_govulncheck_argv(binary: str, db_dir: Path | str, root: Path | str) -> list[str]:
+    """Builds the only argv the bridge will ever execute (strict allowlist)."""
+    db_uri = Path(db_dir).resolve().as_uri()
+    return [
+        str(binary),
+        "-db",
+        db_uri,
+        "-format",
+        "json",
+        "-C",
+        str(root),
+        GOVULNCHECK_PATTERN,
+    ]
+
+
+def govulncheck_argv_allowed(argv: Any) -> bool:
+    """Strict allowlist: an argv list of an executable binary and fixed flags."""
+    if not isinstance(argv, list) or not argv or not isinstance(argv[0], str):
+        return False
+    binary = argv[0]
+    if not os.path.isabs(binary):
+        return False
+    if not (Path(binary).is_file() and os.access(binary, os.X_OK)):
+        return False
+    index = 1
+    saw_db = False
+    while index < len(argv) - 1:
+        token = argv[index]
+        if not isinstance(token, str) or token not in GOVULNCHECK_ALLOWED_FLAGS:
+            return False
+        if index + 1 >= len(argv):
+            return False
+        value = argv[index + 1]
+        if not isinstance(value, str):
+            return False
+        if token == "-db":
+            if not value.startswith("file://"):
+                return False
+            saw_db = True
+        if token == "-format" and value != "json":
+            return False
+        if token == "-C" and not os.path.isabs(value):
+            return False
+        index += 2
+    # A local file:// database is mandatory (never the remote default), and the
+    # final token must be the fixed package pattern, never arbitrary input.
+    return saw_db and argv[-1] == GOVULNCHECK_PATTERN
+
+
+def _clip_govulncheck_text(value: Any, limit: int = GOVULNCHECK_MAX_TEXT) -> str:
+    if not isinstance(value, str):
+        return ""
+    return value[:limit]
+
+
+def _govulncheck_finding_summary(finding: Any) -> dict | None:
+    if not isinstance(finding, dict):
+        return None
+    trace = finding.get("trace")
+    first = (
+        trace[0]
+        if isinstance(trace, list) and trace and isinstance(trace[0], dict)
+        else {}
+    )
+    summary = {
+        "osv": _clip_govulncheck_text(finding.get("osv")),
+        "fixed_version": _clip_govulncheck_text(finding.get("fixed_version")),
+    }
+    for key in ("module", "version", "package", "function"):
+        value = first.get(key)
+        if isinstance(value, str) and value:
+            summary[key] = _clip_govulncheck_text(value)
+    return summary
+
+
+def _parse_govulncheck_stream(stdout: Any) -> list[dict] | None:
+    """Parses govulncheck's JSON message stream.
+
+    govulncheck emits a sequence of JSON message objects (config, SBOM,
+    progress, osv, finding), pretty-printed with indentation, so we decode a
+    stream of JSON values rather than lines. Returns bounded advisory finding
+    summaries, or None when the output is not a parseable stream (an empty or
+    garbage stream never claims clean).
+    """
+    text = str(stdout or "")
+    decoder = json.JSONDecoder()
+    findings: list[dict] = []
+    saw_message = False
+    index = 0
+    length = len(text)
+    while index < length:
+        while index < length and text[index] in " \t\r\n":
+            index += 1
+        if index >= length:
+            break
+        try:
+            message, end = decoder.raw_decode(text, index)
+        except (json.JSONDecodeError, ValueError):
+            return None
+        index = end
+        if not isinstance(message, dict):
+            return None
+        saw_message = True
+        finding = message.get("finding")
+        if finding is not None and len(findings) < GOVULNCHECK_MAX_FINDINGS:
+            summary = _govulncheck_finding_summary(finding)
+            if summary is not None:
+                findings.append(summary)
+    if not saw_message:
+        return None
+    return findings
+
+
+def _run_govulncheck_subprocess(
+    argv: list[str], *, env: dict[str, str], cwd: str, timeout: float
+) -> CommandResult:
+    """Default runner: shell=False, scrubbed env, bounded timeout, no network."""
+    completed = subprocess.run(
+        argv,
+        shell=False,
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=cwd,
+        timeout=timeout,
+        check=False,
+    )
+    return CommandResult(
+        argv=list(argv),
+        exit_code=completed.returncode,
+        stdout=completed.stdout,
+        stderr=completed.stderr,
+        timed_out=False,
+    )
+
+
+def govulncheck_advisory(
+    root: Path | str,
+    *,
+    runner: Callable[..., CommandResult] | None = None,
+    db_dir: Path | str | None = None,
+    binary: str | None = None,
+    timeout: float = GOVULNCHECK_TIMEOUT_SECONDS,
+) -> dict:
+    """Advisory govulncheck bridge for phase 6 (Go repositories only).
+
+    Never blocks the gate and never claims clean: a missing binary, a missing
+    offline database, a failed run or unparseable output all degrade to an
+    explicit skip. Findings are advisory metadata only and never enter the
+    risk/verdict computation.
+    """
+    root_path = Path(root)
+    base = {"tool": "govulncheck", "advisory_only": True, "executed": False}
+    if not (root_path / "go.mod").is_file():
+        return {**base, "status": "skipped", "reason": "not a go module: go.mod absent"}
+    binary = binary or find_govulncheck()
+    if not binary:
+        return {
+            **base,
+            "status": "skipped",
+            "reason": "govulncheck binary not found (never installed by the harness)",
+        }
+    if db_dir is None:
+        return {
+            **base,
+            "status": "skipped",
+            "reason": "no local vulnerability DB available offline (GOVULNCHECK_DB_DIR not set)",
+        }
+    db_path = Path(db_dir)
+    if not db_path.is_dir():
+        return {
+            **base,
+            "status": "skipped",
+            "reason": f"no local vulnerability DB available offline: {db_dir} is not a directory",
+        }
+    argv = build_govulncheck_argv(binary, db_path, root_path)
+    if not govulncheck_argv_allowed(argv):
+        return {
+            **base,
+            "status": "skipped",
+            "reason": "govulncheck argv rejected by the strict allowlist",
+        }
+    env = govulncheck_env()
+    if secret_env_keys(env):
+        return {
+            **base,
+            "status": "skipped",
+            "reason": "scrubbed environment still contains secret-like keys",
+        }
+    runner = runner or _run_govulncheck_subprocess
+    try:
+        outcome = runner(argv, env=env, cwd=str(root_path), timeout=timeout)
+    except Exception as exc:
+        return {
+            **base,
+            "status": "skipped",
+            "reason": f"govulncheck could not run: {type(exc).__name__}: {exc}",
+        }
+    exit_code = getattr(outcome, "exit_code", None)
+    timed_out = bool(getattr(outcome, "timed_out", False))
+    stdout = getattr(outcome, "stdout", "") or ""
+    stderr = getattr(outcome, "stderr", "") or ""
+    if timed_out or exit_code not in GOVULNCHECK_OK_EXIT_CODES:
+        detail = _tail(stderr) or _tail(stdout)
+        return {
+            **base,
+            "status": "skipped",
+            "reason": (
+                f"govulncheck unavailable or failed (exit={exit_code}, "
+                f"timed_out={timed_out}): {detail}"
+            ),
+        }
+    findings = _parse_govulncheck_stream(stdout)
+    if findings is None:
+        return {
+            **base,
+            "status": "skipped",
+            "reason": "govulncheck output was not a parseable JSON stream",
+        }
+    return {
+        **base,
+        "status": "advisory",
+        "executed": True,
+        "offline": True,
+        "exit_code": exit_code,
+        "finding_count": len(findings),
+        "findings": findings,
+        "argv": argv,
+        "db": str(db_path),
+    }
+
+
 def adapter_dependency_review(ctx: PipelineContext) -> PhaseResult:
     root_value = (ctx.evidence.get("download") or {}).get("root") or (
         ctx.evidence.get("inspect") or {}
@@ -1783,6 +2085,8 @@ def adapter_dependency_review(ctx: PipelineContext) -> PhaseResult:
         "risks": risks,
         "blocking": blocking,
         "assessed": assessed,
+        # Advisory metadata only: never feeds passed/blocking/assessed above.
+        "govulncheck": govulncheck_advisory(root, db_dir=GOVULNCHECK_DB_DIR),
     }
     passed = assessed and not blocking
     if not passed:
