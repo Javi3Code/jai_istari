@@ -30,6 +30,12 @@ MAX_FINDINGS_PER_SCANNER = 200
 MAX_MESSAGE_CHARS = 200
 MAX_PREVIEW_ITEMS = 5
 
+# The only keys a finding may ever carry into serialized gate evidence.
+FINDING_KEYS = ("severity", "category", "where", "message")
+# Raw scanner report fields that must never survive into findings.
+RAW_SECRET_FIELDS = ("Secret", "Match")
+REDACTED_PLACEHOLDER = "[REDACTED]"
+
 RULES_PATH = Path(__file__).resolve().parent / "rules" / "semgrep-local.yaml"
 GITLEAKS_RULES_PATH = Path(__file__).resolve().parent / "rules" / "gitleaks.toml"
 DEFAULT_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -115,6 +121,31 @@ def _cap(findings: list[dict]) -> list[dict]:
     return findings[:MAX_FINDINGS_PER_SCANNER]
 
 
+def redact_finding(finding: Mapping) -> dict:
+    """Structurally drop every raw scanner field from a finding.
+
+    Only the bounded keys in :data:`FINDING_KEYS` survive, so raw report
+    fields such as ``Secret`` or ``Match`` can never reach serialized gate
+    evidence — independent of any scanner binary being installed.
+    """
+    return {key: finding[key] for key in FINDING_KEYS if key in finding}
+
+
+def _scrub_raw_secret_values(finding: dict, raw: Mapping) -> dict:
+    """Ensure raw ``Secret``/``Match`` values never appear in a bounded finding.
+
+    A crafted report can echo a secret value inside ``Description`` or
+    ``Title``; any occurrence is replaced with a redaction placeholder.
+    """
+    message = finding.get("message", "")
+    for field in RAW_SECRET_FIELDS:
+        value = raw.get(field)
+        if isinstance(value, str) and value and value in message:
+            message = message.replace(value, REDACTED_PLACEHOLDER)
+    finding["message"] = message
+    return finding
+
+
 def _run(
     argv: list[str], env: Mapping[str, str], timeout: int
 ) -> subprocess.CompletedProcess[str]:
@@ -153,15 +184,18 @@ def parse_semgrep_output(payload: Mapping, root: str | os.PathLike[str]) -> list
         check_id = str(entry.get("check_id") or "unknown")
         message = _clip(extra.get("message") or "")
         findings.append(
-            {
-                "severity": str(extra.get("severity") or "INFO").strip().lower(),
-                "category": "sast",
-                "where": f"{_relative(str(entry.get('path') or ''), root)}"
-                f":{start.get('line', 0) if isinstance(start, Mapping) else 0}",
-                "message": f"{check_id}: {message}" if message else check_id,
-            }
+            _scrub_raw_secret_values(
+                {
+                    "severity": str(extra.get("severity") or "INFO").strip().lower(),
+                    "category": "sast",
+                    "where": f"{_relative(str(entry.get('path') or ''), root)}"
+                    f":{start.get('line', 0) if isinstance(start, Mapping) else 0}",
+                    "message": f"{check_id}: {message}" if message else check_id,
+                },
+                entry,
+            )
         )
-    return _cap(findings)
+    return _cap([redact_finding(finding) for finding in findings])
 
 
 def parse_gitleaks_report(payload: object, root: str | os.PathLike[str]) -> list[dict]:
@@ -179,14 +213,17 @@ def parse_gitleaks_report(payload: object, root: str | os.PathLike[str]) -> list
         description = _clip(entry.get("Description") or rule_id)
         line = entry.get("StartLine") or 0
         findings.append(
-            {
-                "severity": "high",
-                "category": "secret",
-                "where": f"{_relative(str(entry.get('File') or ''), root)}:{line}",
-                "message": f"{rule_id}: {description}",
-            }
+            _scrub_raw_secret_values(
+                {
+                    "severity": "high",
+                    "category": "secret",
+                    "where": f"{_relative(str(entry.get('File') or ''), root)}:{line}",
+                    "message": f"{rule_id}: {description}",
+                },
+                entry,
+            )
         )
-    return _cap(findings)
+    return _cap([redact_finding(finding) for finding in findings])
 
 
 def parse_trivy_output(payload: Mapping, root: str | os.PathLike[str]) -> list[dict]:
@@ -223,15 +260,18 @@ def parse_trivy_output(payload: Mapping, root: str | os.PathLike[str]) -> list[d
             if not isinstance(secret, Mapping):
                 continue
             findings.append(
-                {
-                    "severity": str(secret.get("Severity") or "HIGH").strip().lower(),
-                    "category": "secret",
-                    "where": f"{target}:{secret.get('StartLine', 0)}",
-                    "message": (
-                        f"{secret.get('RuleID', 'unknown')}: "
-                        f"{_clip(secret.get('Title') or '')}"
-                    ),
-                }
+                _scrub_raw_secret_values(
+                    {
+                        "severity": str(secret.get("Severity") or "HIGH").strip().lower(),
+                        "category": "secret",
+                        "where": f"{target}:{secret.get('StartLine', 0)}",
+                        "message": (
+                            f"{secret.get('RuleID', 'unknown')}: "
+                            f"{_clip(secret.get('Title') or '')}"
+                        ),
+                    },
+                    secret,
+                )
             )
         for misconfiguration in result.get("Misconfigurations") or []:
             if not isinstance(misconfiguration, Mapping):
@@ -249,7 +289,7 @@ def parse_trivy_output(payload: Mapping, root: str | os.PathLike[str]) -> list[d
                     ),
                 }
             )
-    return _cap(findings)
+    return _cap([redact_finding(finding) for finding in findings])
 
 
 def run_semgrep(

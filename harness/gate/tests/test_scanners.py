@@ -16,6 +16,7 @@ from harness.gate.scanners import (
     MAX_FINDINGS_PER_SCANNER,
     ScanResult,
     parse_gitleaks_report,
+    redact_finding,
     parse_semgrep_output,
     parse_trivy_output,
     run_all_scanners,
@@ -156,6 +157,109 @@ class GitleaksParsingTests(unittest.TestCase):
 
     def test_empty_report_yields_no_findings(self):
         self.assertEqual(parse_gitleaks_report([], "/root"), [])
+
+
+class BinaryIndependentRedactionTests(unittest.TestCase):
+    """Redaction enforcement that needs no scanner binary.
+
+    Raw ``Secret``/``Match`` fields and secret values must never reach
+    serialized gate evidence, whether or not gitleaks/trivy are installed.
+    """
+
+    RAW_REPORT = [
+        {
+            "RuleID": "github-pat",
+            "Description": "Found a token",
+            "File": "/root/deploy/config.txt",
+            "StartLine": 7,
+            "EndLine": 7,
+            "Secret": SECRET_VALUE,
+            "Match": f"token = {SECRET_VALUE}",
+            "Author": "someone",
+            "Email": "someone@example.invalid",
+            "Date": "2026-01-01T00:00:00Z",
+            "Fingerprint": "abcd1234",
+            "Tags": "key, auth",
+        }
+    ]
+
+    def test_parsed_findings_carry_only_bounded_keys(self):
+        findings = parse_gitleaks_report(self.RAW_REPORT, "/root")
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(
+            set(findings[0]), {"severity", "category", "where", "message"}
+        )
+        blob = json.dumps(findings)
+        self.assertNotIn(SECRET_VALUE, blob)
+        self.assertNotIn("Secret", blob)
+        self.assertNotIn("Match", blob)
+
+    def test_secret_value_echoed_in_description_is_scrubbed(self):
+        payload = [
+            dict(self.RAW_REPORT[0], Description=f"leaked {SECRET_VALUE} here")
+        ]
+        findings = parse_gitleaks_report(payload, "/root")
+        self.assertNotIn(SECRET_VALUE, json.dumps(findings))
+
+    def test_trivy_secret_match_never_reaches_findings(self):
+        payload = {
+            "Results": [
+                {
+                    "Target": "/root/config.txt",
+                    "Secrets": [
+                        {
+                            "RuleID": "github-pat",
+                            "Title": f"token {SECRET_VALUE}",
+                            "StartLine": 3,
+                            "Severity": "HIGH",
+                            "Match": SECRET_VALUE,
+                            "Description": "d",
+                        }
+                    ],
+                }
+            ]
+        }
+        findings = parse_trivy_output(payload, "/root")
+        blob = json.dumps(findings)
+        self.assertNotIn(SECRET_VALUE, blob)
+        self.assertNotIn("Match", blob)
+
+    def test_gate_evidence_serialization_never_carries_raw_secret_fields(self):
+        result = ScanResult(
+            "gitleaks",
+            True,
+            True,
+            parse_gitleaks_report(self.RAW_REPORT, "/root"),
+            "1 finding",
+        )
+        evidence = GateEvidence(
+            inspection=inspection_evidence("config.txt"),
+            scans=(result,),
+            dependencies={},
+        )
+        decision = evaluate_gate(evidence)
+        self.assertFalse(decision.allow)
+        evidence_blob = json.dumps(dataclasses.asdict(evidence), default=str)
+        decision_blob = json.dumps(dataclasses.asdict(decision))
+        for blob in (evidence_blob, decision_blob):
+            self.assertNotIn(SECRET_VALUE, blob)
+            self.assertNotIn("Secret", blob)
+            self.assertNotIn("Match", blob)
+
+    def test_redact_finding_drops_raw_fields(self):
+        finding = {
+            "severity": "high",
+            "category": "secret",
+            "where": "a:1",
+            "message": "m",
+            "Secret": SECRET_VALUE,
+            "Match": SECRET_VALUE,
+            "Extra": "x",
+        }
+        self.assertEqual(
+            redact_finding(finding),
+            {"severity": "high", "category": "secret", "where": "a:1", "message": "m"},
+        )
 
 
 class TrivyParsingTests(unittest.TestCase):
