@@ -153,12 +153,6 @@ def build_merge_filter() -> str:
     )
 
 
-# Import-time snapshot of the merge filter for the current scanner list;
-# ``normalize_report`` rebuilds it at run time so an injected scanner-list
-# change is always reflected in the argv it sends to jq.
-MERGE_FILTER = build_merge_filter()
-
-
 EXTRACTION_FILTERS = {
     "semgrep": SEMGREP_FILTER,
     "gitleaks": GITLEAKS_FILTER,
@@ -174,10 +168,6 @@ def allowed_jq_filters() -> frozenset:
     stale hardcoded-count filter is rejected once ``SCANNER_NAMES`` changes.
     """
     return frozenset(EXTRACTION_FILTERS.values()) | {build_merge_filter()}
-
-
-# Import-time snapshot (kept for callers that want the default set).
-ALLOWED_JQ_FILTERS = allowed_jq_filters()
 
 
 # ---------------------------------------------------------------------------

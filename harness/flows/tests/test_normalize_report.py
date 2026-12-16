@@ -487,7 +487,7 @@ class FakeRunnerTests(unittest.TestCase):
         self.assertIn(normalize_report.SEMGREP_FILTER, filters)
         self.assertIn(normalize_report.GITLEAKS_FILTER, filters)
         self.assertIn(normalize_report.TRIVY_FILTER, filters)
-        self.assertIn(normalize_report.MERGE_FILTER, filters)
+        self.assertIn(normalize_report.build_merge_filter(), filters)
 
     def test_jq_extraction_failure_skips_only_that_scanner(self):
         responses = extraction_responses()
@@ -505,7 +505,7 @@ class FakeRunnerTests(unittest.TestCase):
         self.assertFalse(document["coverage_complete"])
         # The merge input carries the explicit skip, never a clean claim.
         merge_calls = [
-            c for c in runner.calls if len(c["argv"]) > 2 and c["argv"][2] == normalize_report.MERGE_FILTER
+            c for c in runner.calls if len(c["argv"]) > 2 and c["argv"][2] == normalize_report.build_merge_filter()
         ]
         self.assertEqual(len(merge_calls), 1)
         merge_input = json.loads(merge_calls[0]["input_text"])
@@ -541,7 +541,7 @@ class FakeRunnerTests(unittest.TestCase):
         rejected = [
             ["sh", "-c", "jq . x"],
             [jq_path, "-c", "arbitrary filter"],
-            [jq_path, normalize_report.MERGE_FILTER],
+            [jq_path, normalize_report.build_merge_filter()],
             [jq_path, "-c", normalize_report.SEMGREP_FILTER, "extra"],
             [yq_path, "."],
             [yq_path, "-o=json", ".", "extra"],
@@ -562,7 +562,7 @@ class FakeRunnerTests(unittest.TestCase):
             [jq_path, "-c", normalize_report.SEMGREP_FILTER],
             [jq_path, "-c", normalize_report.GITLEAKS_FILTER],
             [jq_path, "-c", normalize_report.TRIVY_FILTER],
-            [jq_path, "-c", normalize_report.MERGE_FILTER],
+            [jq_path, "-c", normalize_report.build_merge_filter()],
             [yq_path, "-o=json", "."],
         ]
         for argv in accepted:
@@ -574,12 +574,15 @@ class FakeRunnerTests(unittest.TestCase):
             )
         # Drift guard: the allowlist accepts exactly the merge filter derived
         # from the current authoritative scanner list, so a stale
-        # hardcoded-count filter is rejected once the list changes.
+        # hardcoded-count filter is rejected once the list changes. The stale
+        # filter is captured from the live derivation before the list changes;
+        # no import-time snapshot exists that could silently disagree.
+        stale_merge_filter = normalize_report.build_merge_filter()
         with mock.patch.object(
             normalize_report, "SCANNER_NAMES", ("semgrep", "gitleaks")
         ):
             current = normalize_report.build_merge_filter()
-            self.assertNotEqual(current, normalize_report.MERGE_FILTER)
+            self.assertNotEqual(current, stale_merge_filter)
             self.assertTrue(
                 normalize_report.is_allowlisted_argv(
                     [jq_path, "-c", current], jq_path=jq_path, yq_path=yq_path
@@ -588,7 +591,7 @@ class FakeRunnerTests(unittest.TestCase):
             )
             self.assertFalse(
                 normalize_report.is_allowlisted_argv(
-                    [jq_path, "-c", normalize_report.MERGE_FILTER],
+                    [jq_path, "-c", stale_merge_filter],
                     jq_path=jq_path,
                     yq_path=yq_path,
                 ),
@@ -717,6 +720,56 @@ class FakeRunnerTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0)
         self.assertEqual(json.loads(result.stdout)[0]["rule"], "python.lang.security.audit.eval")
+
+    def test_no_stale_allowlist_snapshot_is_exposed(self):
+        # The module exposes only the derived allowlist: no import-time
+        # snapshot of the allowed filters or of the merge filter can exist
+        # to silently disagree with the live derivation after SCANNER_NAMES
+        # changes.
+        self.assertFalse(
+            hasattr(normalize_report, "ALLOWED_JQ_FILTERS"),
+            "stale import-time allowlist snapshot is still exposed",
+        )
+        self.assertFalse(
+            hasattr(normalize_report, "MERGE_FILTER"),
+            "stale import-time merge-filter snapshot is still exposed",
+        )
+
+    def test_allowlist_cannot_diverge_from_the_scanner_list(self):
+        # No consumer can see a divergent set: the allowlist and the merge
+        # filter are derived from the live SCANNER_NAMES at every use, so a
+        # scanner-list change is reflected immediately and the previous
+        # derivation is rejected by the allowlist.
+        jq_path, yq_path = "/fake/bin/jq", "/fake/bin/yq"
+        base = normalize_report.allowed_jq_filters()
+        self.assertEqual(len(base), len(normalize_report.EXTRACTION_FILTERS) + 1)
+        self.assertIn(normalize_report.build_merge_filter(), base)
+        stale_merge = normalize_report.build_merge_filter()
+        with mock.patch.object(
+            normalize_report, "SCANNER_NAMES", ("semgrep", "gitleaks")
+        ):
+            changed = normalize_report.allowed_jq_filters()
+            self.assertEqual(len(changed), len(normalize_report.EXTRACTION_FILTERS) + 1)
+            self.assertIn(normalize_report.build_merge_filter(), changed)
+            self.assertNotIn(stale_merge, changed)
+            self.assertNotEqual(changed, base)
+            self.assertTrue(
+                normalize_report.is_allowlisted_argv(
+                    [jq_path, "-c", normalize_report.build_merge_filter()],
+                    jq_path=jq_path,
+                    yq_path=yq_path,
+                ),
+                "derived merge filter rejected after scanner-list change",
+            )
+            self.assertFalse(
+                normalize_report.is_allowlisted_argv(
+                    [jq_path, "-c", stale_merge],
+                    jq_path=jq_path,
+                    yq_path=yq_path,
+                ),
+                "stale merge filter accepted after scanner-list change",
+            )
+        self.assertEqual(normalize_report.allowed_jq_filters(), base)
 
 
 class OutputSafetyTests(unittest.TestCase):
