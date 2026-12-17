@@ -47,11 +47,16 @@ Current:
 - `docs/ai/` — local architecture references (gitignored).
 - `odd/` — local ODD process documents (gitignored).
 
-Planned product directories (not yet created):
+Product directories (created):
 
-- `harness/` — the probabilistic and deterministic harness.
-- `workflows/` — the agent workflows.
-- `agents/` — agent and subagent definitions.
+- `harness/` — the deterministic and probabilistic harness: the nine-phase
+  pipeline (`harness/deterministic/`), the security gate, scanners and advisory
+  heuristics (`harness/gate/`), the untrusted-content sanitizer
+  (`harness/probabilistic/`), the evidence flows (`harness/flows/`) and recorded
+  evidence (`harness/evidence/`).
+- `workflows/` — the agent workflow definitions (vendor-neutral markdown +
+  frontmatter).
+- `agents/` — agent and subagent definitions (bounded markdown task briefs).
 
 ## Agent/subagent support
 
