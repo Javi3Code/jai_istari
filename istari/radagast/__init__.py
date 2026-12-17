@@ -21,6 +21,13 @@ from harness.flows.sanitize_evidence import (
     build_sanitized_evidence,
     main,
 )
+from istari.radagast.monitor_plan import (
+    LocalSignal,
+    MonitorPlanError,
+    MonitorSchedule,
+    build_monitoring_plan,
+    describe,
+)
 
 planned_monitoring: dict = {
     "status": "planned",
@@ -43,4 +50,9 @@ __all__ = [
     "build_sanitized_evidence",
     "main",
     "planned_monitoring",
+    "LocalSignal",
+    "MonitorPlanError",
+    "MonitorSchedule",
+    "build_monitoring_plan",
+    "describe",
 ]
