@@ -245,3 +245,65 @@ riesgo creciente.
 
 Estos puntos se resuelven con verificación propia antes de cualquier
 instalación; hasta entonces permanecen abiertos y no bloquean el diseño.
+
+## 10. Guía de fuentes primarias para la seguridad de herramientas (2026-12-17)
+
+Registro de la orientación de fuentes primarias consultada el **2026-12-17**.
+Esta sección documenta guía de diseño: **no introduce ninguna instalación ni
+herramienta nueva**; todo lo aquí descrito queda `planificado` y las
+invariantes de `AGENTS.md` se mantienen (ningún contenido de internet se
+convierte en instrucciones ejecutables, sin instaladores de repositorios
+desconocidos, sin acción ofensiva en vivo ni uso de credenciales).
+
+### 10.1 OWASP AI Agent Security Cheat Sheet (`documented`)
+
+Fuente: <https://cheatsheetseries.owasp.org/cheatsheets/AI_Agent_Security_Cheat_Sheet.html>
+
+- **Herramientas mínimas**: el agente solo recibe las herramientas
+  estrictamente necesarias para su tarea.
+- **Acotación por herramienta**: cada herramienta se define con su propio
+  alcance (recursos y acciones), no con un permiso global.
+- **Conjuntos de herramientas separados por nivel de confianza**: los niveles
+  Research y Execution reciben conjuntos de herramientas distintos.
+- **Autorización explícita para operaciones sensibles**: toda operación
+  sensible requiere aprobación humana explícita.
+- **Configuración que el agente no puede escribir**: los grants y la
+  configuración de herramientas viven fuera del alcance escribible del agente.
+- **La configuración del proyecto solo puede acotar, no ampliar**: un
+  `project config` puede restringir los permisos, nunca conceder más.
+- **Aprobación ligada a la acción exacta y consumida atómicamente**: el token
+  de aprobación se liga a la acción concreta y se consume en un solo uso.
+- **Fallar cerrado (`fail closed`)**: ante duda o error, la operación se
+  deniega.
+- **Registros fuera del área escribible del agente**: los logs se escriben en
+  una zona que el agente no puede modificar.
+
+### 10.2 Especificación MCP — Tools, versión 2026-07-28 (`documented`)
+
+Fuente: <https://modelcontextprotocol.io/specification/2026-07-28/server/tools>
+
+- Las **tools son controladas por el modelo**: el servidor las expone, pero la
+  decisión de invocarlas recae en el modelo.
+- **Humano en el circuito con capacidad de denegar**: el ser humano puede
+  rechazar cualquier invocación.
+- **Las anotaciones no son confiables** salvo que provengan de servidores
+  confiables.
+- **Validar entradas y sanear salidas** antes de ejecutar y tras obtener los
+  resultados.
+- **Confirmar operaciones sensibles** antes de ejecutarlas.
+- **Mostrar las entradas** de la herramienta al humano antes de la ejecución.
+- **Timeouts** en toda invocación.
+- **Auditoría**: cada invocación queda registrada.
+
+### 10.3 Modelos abliterated (`diseñado`, no instalado)
+
+- Nota de **CSA (2026-10-21)** sobre backdoors disparados por trigger en
+  modelos abliterated: **afirmación de terceros, no verificada localmente**
+  (`documented` únicamente como afirmación externa).
+- Consecuencia de diseño: la salida de estos modelos se trata como
+  **no confiable**; se ejecutan en **sandbox**, con **egreso denegado por
+  defecto**, **mínimo privilegio** y **aprobación humana** para cualquier
+  efecto sensible.
+- Estado en este repositorio: **ningún modelo está instalado**. El conector
+  `istari/llm/abliterated.py` está `diseñado`, **deshabilitado por defecto** y
+  **sin autoridad sobre herramientas ni sobre el veredicto** del gate.
