@@ -1423,6 +1423,29 @@ class TestGovulncheckBridge(unittest.TestCase):
         good = [self.binary, "-db", db_uri, "-format", "json", "-C", str(self.root), "./..."]
         self.assertTrue(adapters.govulncheck_argv_allowed(good))
 
+    def test_odd_trailing_flag_shapes_rejected_without_post_loop_guard(self):
+        # Pins the allowlist contract after the unreachable post-loop
+        # `index != pattern_index` guard was removed: odd numbers of flag
+        # tokens before the fixed pattern are rejected by the in-loop
+        # trailing-pair check, and a wrong final token is rejected by the
+        # fixed-pattern check -- neither path depends on the removed guard.
+        db_uri = self.db.resolve().as_uri()
+        odd_shapes = [
+            # One flag token short of a complete pair before the pattern.
+            [self.binary, "-db", db_uri, "-format", "./..."],
+            [self.binary, "-db", db_uri, "-format", "json", "-C", "./..."],
+            [self.binary, "-db", db_uri, "-C"],
+            [self.binary, "-format", "json", "-C", str(self.root), "-db"],
+            # Complete pairs but the final token is not the fixed pattern.
+            [self.binary, "-db", db_uri, "-format", "json", "-C", str(self.root), "-tags"],
+            [self.binary, "-db", db_uri, "-format", "json", "-C", str(self.root), "extra"],
+        ]
+        for argv in odd_shapes:
+            with self.subTest(argv=argv):
+                self.assertFalse(adapters.govulncheck_argv_allowed(argv))
+        good = [self.binary, "-db", db_uri, "-format", "json", "-C", str(self.root), "./..."]
+        self.assertTrue(adapters.govulncheck_argv_allowed(good))
+
     def test_clean_exit_with_empty_stream_never_claims_clean(self):
         runner = FakeGovulncheckRunner(exit_code=0, stdout="")
         result = self._run(runner)

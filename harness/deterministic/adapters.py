@@ -1982,9 +1982,6 @@ def govulncheck_argv_allowed(argv: Any) -> bool:
         if token == "-C" and not os.path.isabs(value):
             return False
         index += 2
-    if index != pattern_index:
-        # Odd number of flag tokens: the last flag has no value.
-        return False
     # A local file:// database is mandatory (never the remote default), and the
     # final token must be the fixed package pattern, never arbitrary input.
     return saw_db and argv[-1] == GOVULNCHECK_PATTERN
