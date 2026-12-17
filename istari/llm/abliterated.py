@@ -106,29 +106,42 @@ class AbliteratedLLMAdapter:
                 "activation requires an operator-supplied callable invoke "
                 "alongside enabled=True"
             )
-        self.enabled = enabled
+        self._enabled = enabled
         self._invoke = invoke
         self.model_id = model_id
         self._operator_token_present = operator_token is not None
 
     @property
     def active(self) -> bool:
-        """Runtime activation state; design status never changes with it."""
-        return self.enabled
+        """Read-only runtime activation state; design status never changes.
+
+        The activation flag is private (``_enabled``): there is no public
+        writable ``enabled`` attribute, so post-construction code cannot flip
+        activation through the public surface.
+        """
+        return self._enabled
 
     def complete(self, prompt: str) -> LLMResult:
         """Run one completion through the operator callable, fail closed.
 
         Raises :class:`ConnectorDisabled` unless the connector was explicitly
-        activated. The callable receives sanitized prompt text only — never
-        tool schemas — and its output is wrapped as untrusted data before it
-        is returned.
+        activated. The stored callable is revalidated on every call, so
+        post-construction tampering with the activation flag or the callable
+        fails closed instead of bypassing the boundary. The callable receives
+        sanitized prompt text only — never tool schemas — and its output is
+        wrapped as untrusted data before it is returned.
         """
-        if not self.enabled:
+        if not self._enabled:
             raise ConnectorDisabled(
                 "The abliterated LLM connector is designed but disabled by "
                 "default; construct it with enabled=True and an "
                 "operator-supplied invoke callable to activate it."
+            )
+        if not callable(self._invoke):
+            raise ConnectorDisabled(
+                "The abliterated LLM connector requires an operator-supplied "
+                "callable invoke; the stored callable is no longer callable, "
+                "so the connector fails closed."
             )
         if not isinstance(prompt, str):
             raise TypeError("prompt must be a string")
@@ -166,7 +179,7 @@ class AbliteratedLLMAdapter:
         return {
             "connector": CONNECTOR_NAME,
             "status": CONNECTOR_STATUS,
-            "active": self.enabled,
+            "active": self._enabled,
             "model_id": self.model_id,
             "model_installed": False,
             "locally_verified": False,

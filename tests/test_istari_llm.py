@@ -74,7 +74,7 @@ class TestAbliteratedConnectorDisabledByDefault(unittest.TestCase):
         from istari.llm.abliterated import AbliteratedLLMAdapter
 
         adapter = AbliteratedLLMAdapter()
-        self.assertFalse(adapter.enabled)
+        self.assertFalse(adapter.active)
         self.assertIsNone(adapter.model_id)
         # describe() never invokes anything and reports the inert state.
         described = adapter.describe()
@@ -258,6 +258,60 @@ class TestAbliteratedConnectorTruthfulness(unittest.TestCase):
             self.assertFalse(
                 hasattr(module, name), f"gate decision name {name} exposed"
             )
+
+
+class TestAbliteratedConnectorTamperRevalidation(unittest.TestCase):
+    def test_no_public_writable_enabled_attribute(self):
+        from istari.llm.abliterated import AbliteratedLLMAdapter
+
+        adapter = AbliteratedLLMAdapter(enabled=True, invoke=lambda p: p)
+        # The activation flag is private; there is no public `enabled`
+        # attribute that post-construction code could flip.
+        self.assertFalse(hasattr(adapter, "enabled"))
+        with self.assertRaises(AttributeError):
+            adapter.enabled  # noqa: B018 - must not exist
+        # The read-only property still reflects the activation state.
+        self.assertTrue(adapter.active)
+
+    def test_active_property_is_read_only(self):
+        from istari.llm.abliterated import AbliteratedLLMAdapter
+
+        adapter = AbliteratedLLMAdapter()
+        self.assertFalse(adapter.active)
+        with self.assertRaises(AttributeError):
+            adapter.active = True
+        self.assertFalse(adapter.active)
+
+    def test_tampered_private_flag_still_fails_closed_without_callable(self):
+        from istari.llm.abliterated import (
+            AbliteratedLLMAdapter,
+            ConnectorDisabled,
+        )
+
+        calls = []
+
+        def invoke(prompt):
+            calls.append(prompt)
+            return "model output"
+
+        adapter = AbliteratedLLMAdapter()  # disabled, no callable
+        # Post-construction tampering with the private activation flag.
+        adapter._enabled = True
+        with self.assertRaises(ConnectorDisabled):
+            adapter.complete("hello")
+        self.assertEqual(calls, [])
+
+    def test_complete_revalidates_invoke_callable_before_invocation(self):
+        from istari.llm.abliterated import (
+            AbliteratedLLMAdapter,
+            ConnectorDisabled,
+        )
+
+        adapter = AbliteratedLLMAdapter(enabled=True, invoke=lambda p: "ok")
+        # Post-construction tampering removes the operator callable.
+        adapter._invoke = None
+        with self.assertRaises(ConnectorDisabled):
+            adapter.complete("hello")
 
 
 if __name__ == "__main__":
