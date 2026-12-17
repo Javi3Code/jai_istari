@@ -1,7 +1,8 @@
 # workflows/ — loadable workflow definitions
 
 Owns the agent's workflow definitions: the repeatable procedures the agent loads before any
-safe-search or defensive-security task.
+safe-search or defensive-security task. These workflows are the Gandalf trust-gate procedures
+of the `jai_istari` (Istari) security-agent system.
 
 ## Contract
 

@@ -1,4 +1,4 @@
-# AGENTS.md — jai_gandalf_agent operating contract
+# AGENTS.md — jai_istari operating contract
 
 Operating contract for every session opened in this repository. It carries behaviour,
 invariants and routing; procedure belongs to the master skill at
@@ -6,11 +6,23 @@ invariants and routing; procedure belongs to the master skill at
 
 ## What this repo is
 
-`jai_gandalf_agent` builds a complete, loadable defensive-security search agent: workflows
-plus a probabilistic and a deterministic harness. Agent/subagent support must make the agent
-loadable into Pi / Gentle Shell or another vendor with ease. The mission is a hyper-capable
-product for launching safe searches — over the web and the physical world — iterating toward
-a complete defensive-security agent.
+`jai_istari` is the Istari security-agent system: a complete, loadable defensive-security
+search agent built from workflows plus a probabilistic and a deterministic harness. Agent/subagent
+support must make the agent loadable into Pi / Gentle Shell or another vendor with ease. The
+mission is a hyper-capable product for launching safe searches — over the web and the physical
+world — iterating toward a complete defensive-security agent.
+
+Wizard roles inside the Istari system:
+
+- **Gandalf** — the trust gate: the deterministic security gate, the trust boundary and the
+  safe-search workflows (implemented today; the `gandalf-master` skill keeps its name and
+  trigger for compatibility).
+- **Radagast** — scheduled monitoring (planned, not built).
+- **Saruman** — build and provenance (planned, not built).
+- **Blue Wizards** — exploratory research (planned, not built).
+
+The local directory rename from `jai_gandalf_agent` to `jai_istari` is a separate later step;
+the `gandalf-master` skill directory and trigger name are kept for compatibility.
 
 ## Reference
 

@@ -20,7 +20,8 @@ invariants:
 # Level 1 — Research workflow
 
 Portable workflow definition (plain markdown + YAML frontmatter, no vendor-locked syntax).
-Encodes the research half of the zero-trust architecture in `.agents/skills/gandalf-master/SKILL.md`.
+Encodes the research half of the zero-trust architecture in `.agents/skills/gandalf-master/SKILL.md`
+(the Gandalf trust-gate procedures of the `jai_istari` Istari system).
 
 ## Scope
 

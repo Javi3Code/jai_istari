@@ -1,23 +1,29 @@
 ---
-title: "Roadmap de extensión de seguridad de Gandalf"
+title: "Roadmap de extensión de seguridad del sistema Istari (Gandalf)"
 type: planning
 status: plan
 language: es
-scope: "jai_gandalf_agent"
+scope: "jai_istari"
 date: 2026-12-16
 ---
 
-# Roadmap de extensión de seguridad — Gandalf
+# Roadmap de extensión de seguridad — Istari (Gandalf)
 
 > **Este documento es un plan, no una implementación.** Nada de lo descrito como
 > extensión está instalado, activo ni verificado en este repositorio. Toda
 > capacidad futura se marca `planificado`. No hay instalaciones, red ni uso de
 > credenciales en este plan; cada extensión requerirá autorización explícita
 > antes de cualquier ejecución.
+>
+> Identidad: el repositorio es `jai_istari`, el sistema de agentes Istari. Gandalf
+> (la puerta de confianza, trust gate) es la parte implementada hoy; Radagast
+> (monitorización programada), Saruman (build/procedencia) y los Magos Azules
+> (investigación exploratoria) son roles planificados de este mismo roadmap.
 
 ## 1. Estado actual (línea base verificada)
 
-Lo que Gandalf **es hoy**, con anclas verificadas en el código:
+Lo que Gandalf **es hoy** (la puerta de confianza del sistema Istari), con anclas
+verificadas en el código:
 
 - **Protocolo de 9 fases implementado**: búsqueda → verificación vía GitHub API →
   descarga con commit fijado → inspección sin ejecución → escaneo → revisión de
@@ -115,7 +121,8 @@ requiere aprobación explícita del humano antes de ejecutar.
 
 ### P2 — Agente piloto de monitorización y defensa programado (`planificado`)
 
-- Objetivo: primer piloto real de un agente programado (ver sección 4).
+- Objetivo: primer piloto real de un agente programado (ver sección 4); rol planificado
+  de **Radagast** dentro del sistema Istari.
 - Criterios de salida: el piloto corre en schedule, produce evidencia
   determinista advisory, escala a un humano y tiene kill switch probado.
 - Puerta de seguridad: solo Nivel 1 (solo lectura), sin red por defecto, sin
@@ -123,7 +130,8 @@ requiere aprobación explícita del humano antes de ejecutar.
 
 ### P3 — Detección más amplia y SBOM/procedencia (`planificado`)
 
-- Objetivo: cubrir las brechas de detección y procedencia del registro §5.
+- Objetivo: cubrir las brechas de detección y procedencia del registro §5; la parte de
+  build/procedencia es el rol planificado de **Saruman** dentro del sistema Istari.
 - Alcance candidato (en este orden, cada uno con su propia autorización):
   OSV-Scanner como advisory complementario a govulncheck; Syft para SBOM y
   Grype para vulnerabilidades sobre SBOM/imágenes; Sigstore/SLSA para verificar
@@ -138,7 +146,8 @@ requiere aprobación explícita del humano antes de ejecutar.
 
 ### P4 — Simulación de ataque autorizada / apoyo red-team (`planificado`)
 
-- Objetivo: apoyo a pruebas ofensivas **solo** bajo autorización explícita.
+- Objetivo: apoyo a pruebas ofensivas **solo** bajo autorización explícita; rol
+  exploratorio de los **Magos Azules** (Blue Wizards) dentro del sistema Istari.
 - Condiciones no negociables:
   - Autorización escrita y explícita por campaña, con alcance y objetivos
     nombrados.

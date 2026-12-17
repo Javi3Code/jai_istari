@@ -1,17 +1,24 @@
-# Qué es jai_gandalf_agent — definición funcional actual
+# Qué es jai_istari — definición funcional actual
 
 > Documento humano en español. Define de forma veraz lo que el agente **es hoy**,
 > con evidencia verificable en el repositorio. Fecha de corte: 2026-12-16.
 > Las extensiones planificadas (defensa/ataque autorizado, agente de monitorización
 > programado) viven en `docs/gandalf-roadmap-seguridad.md`, nunca aquí.
+>
+> Identidad: el repositorio pasa a llamarse `jai_istari`, el sistema de agentes
+> Istari. Gandalf es la puerta de confianza (trust gate) del sistema; Radagast
+> (monitorización programada), Saruman (build/procedencia) y los Magos Azules
+> (investigación exploratoria) están **planificados**, no construidos.
 
 ## 1. En una frase
 
-`jai_gandalf_agent` es un agente de búsqueda defensiva de seguridad: evalúa
+`jai_istari` es el sistema de agentes Istari y su pieza actual: un agente de búsqueda
+defensiva de seguridad que evalúa
 repositorios GitHub bajo una arquitectura zero-trust, con un harness determinista
 de nueve fases, una capa probabilística que marca el contenido externo como no
 confiable, y workflows y definiciones de agentes portables en markdown neutro
-respecto al vendor.
+respecto al vendor. Gandalf — la puerta de confianza determinista del sistema —
+es hoy la parte implementada; el resto de los magos está planificado.
 
 ## 2. Los dos niveles de confianza y la frontera de confianza
 

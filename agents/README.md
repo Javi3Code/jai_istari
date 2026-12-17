@@ -1,6 +1,9 @@
 # agents/ — agent and subagent roster
 
-Owns the agent/subagent definitions as bounded markdown task briefs.
+Owns the agent/subagent definitions as bounded markdown task briefs. The roster serves the
+`jai_istari` (Istari) security-agent system: the orchestrator plays the Gandalf trust-gate
+role, while the Radagast (scheduled monitoring), Saruman (build/provenance) and Blue Wizards
+(exploratory research) roles are planned, not built.
 
 ## Contract
 

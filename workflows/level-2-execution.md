@@ -23,7 +23,8 @@ invariants:
 # Level 2 — Execution workflow
 
 Portable workflow definition (plain markdown + YAML frontmatter, no vendor-locked syntax),
-encoding the execution half of the zero-trust architecture in `.agents/skills/gandalf-master/SKILL.md`.
+encoding the execution half of the zero-trust architecture in `.agents/skills/gandalf-master/SKILL.md`
+(the Gandalf trust-gate procedures of the `jai_istari` Istari system).
 
 ## Scope
 
