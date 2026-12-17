@@ -1,0 +1,49 @@
+"""Istari common magic: shared primitives re-exported from the harness.
+
+See :mod:`istari.common.magic` for the primitives and the truthful
+``provenance`` contract (labels only, no injection detection).
+"""
+
+from .magic import (
+    ADVISORY_SEVERITY,
+    END_MARKER,
+    NEVER_INSTRUCTIONS_MARKER,
+    START_MARKER_PREFIX,
+    ContentSanitizer,
+    GateDecision,
+    GateEvidence,
+    HeuristicFinding,
+    Provenance,
+    SanitizedContent,
+    SecurityGate,
+    TrustLevel,
+    UntrustedDataSanitizer,
+    analyze_text,
+    clean_untrusted_text,
+    provenance,
+    sanitize_source_label,
+    sanitize_untrusted,
+    untrusted_markdown_quote,
+)
+
+__all__ = [
+    "ADVISORY_SEVERITY",
+    "END_MARKER",
+    "NEVER_INSTRUCTIONS_MARKER",
+    "START_MARKER_PREFIX",
+    "ContentSanitizer",
+    "GateDecision",
+    "GateEvidence",
+    "HeuristicFinding",
+    "Provenance",
+    "SanitizedContent",
+    "SecurityGate",
+    "TrustLevel",
+    "UntrustedDataSanitizer",
+    "analyze_text",
+    "clean_untrusted_text",
+    "provenance",
+    "sanitize_source_label",
+    "sanitize_untrusted",
+    "untrusted_markdown_quote",
+]
