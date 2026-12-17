@@ -1,0 +1,496 @@
+"""Behavior tests for the shared capability-grant policy (T1 of the
+istari-capability-manifests iteration).
+
+Grounded in the OWASP AI Agent Security guidance recorded in the iteration
+log: minimum tools, per-tool permission scoping, explicit authorization for
+sensitive operations, fail-closed on unknown tools, and project/workspace
+config that may narrow but never widen permissions.
+
+These tests exercise only the public interface of ``istari.common.capabilities``
+(``load_policy``, ``narrow``, ``CapabilityPolicy.evaluate``) and never write
+inside the repository working tree: every policy file lives in a fresh system
+temp directory removed in teardown.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+
+from istari.common import capabilities
+from istari.common.capabilities import (
+    Capability,
+    CapabilityPolicy,
+    CapabilityPolicyError,
+    Decision,
+    RiskLevel,
+    load_policy,
+    narrow,
+)
+
+VALID_POLICY = {
+    "version": 1,
+    "wizards": {
+        "gandalf": [
+            {
+                "name": "web_search",
+                "risk": "low",
+                "read_only": True,
+                "resource_pattern": "https://example.com/*",
+                "needs_approval": False,
+            },
+            {
+                "name": "download_repo",
+                "risk": "medium",
+                "read_only": False,
+                "resource_pattern": "https://github.com/*",
+                "needs_approval": False,
+            },
+            {
+                "name": "run_scanner",
+                "risk": "high",
+                "read_only": False,
+                "resource_pattern": "sandbox://*",
+                "needs_approval": True,
+            },
+            {
+                "name": "delete_evidence",
+                "risk": "critical",
+                "read_only": False,
+                "resource_pattern": "evidence://*",
+                "needs_approval": True,
+            },
+        ],
+        "blue": [
+            {
+                "name": "read_docs",
+                "risk": "low",
+                "read_only": True,
+                "resource_pattern": "docs://*",
+                "needs_approval": False,
+            },
+        ],
+    },
+}
+
+
+class _PolicyFileTestCase(unittest.TestCase):
+    """Base class providing a temp directory outside the repository."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="istari-capabilities-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def write_policy(self, data: object, name: str = "policy.json") -> Path:
+        path = self.tmp / name
+        path.write_text(json.dumps(data), encoding="utf-8")
+        return path
+
+    def load(self, data: object, name: str = "policy.json") -> CapabilityPolicy:
+        return load_policy(self.write_policy(data, name))
+
+
+class TestRiskLevel(unittest.TestCase):
+    def test_risk_levels_exist_and_are_ordered(self):
+        self.assertEqual(
+            [level.name for level in RiskLevel],
+            ["LOW", "MEDIUM", "HIGH", "CRITICAL"],
+        )
+        self.assertLess(RiskLevel.LOW, RiskLevel.MEDIUM)
+        self.assertLess(RiskLevel.MEDIUM, RiskLevel.HIGH)
+        self.assertLess(RiskLevel.HIGH, RiskLevel.CRITICAL)
+
+
+class TestLoadPolicy(_PolicyFileTestCase):
+    def test_load_policy_accepts_valid_policy_file(self):
+        policy = self.load(VALID_POLICY)
+        grants = policy.grants("gandalf")
+        self.assertEqual(
+            [grant.name for grant in grants],
+            ["web_search", "download_repo", "run_scanner", "delete_evidence"],
+        )
+        web = grants[0]
+        self.assertIsInstance(web, Capability)
+        self.assertIs(web.risk, RiskLevel.LOW)
+        self.assertTrue(web.read_only)
+        self.assertEqual(web.resource_pattern, "https://example.com/*")
+        self.assertFalse(web.needs_approval)
+        self.assertEqual(web.wizard, "gandalf")
+
+    def test_load_policy_rejects_invalid_schema(self):
+        cases: dict[str, object] = {
+            "unknown_top_level_key": {**VALID_POLICY, "extra": True},
+            "missing_wizards_key": {"version": 1},
+            "wrong_version_type": {**VALID_POLICY, "version": "1"},
+            "unsupported_version": {**VALID_POLICY, "version": 2},
+            "wizards_not_mapping": {**VALID_POLICY, "wizards": []},
+            "wizard_entry_not_list": {
+                "version": 1,
+                "wizards": {"gandalf": {"name": "web_search"}},
+            },
+            "grant_missing_key": {
+                "version": 1,
+                "wizards": {
+                    "gandalf": [
+                        {
+                            "name": "web_search",
+                            "risk": "low",
+                            "read_only": True,
+                            "resource_pattern": "https://example.com/*",
+                        },
+                    ],
+                },
+            },
+            "grant_unknown_key": {
+                "version": 1,
+                "wizards": {
+                    "gandalf": [
+                        {
+                            "name": "web_search",
+                            "risk": "low",
+                            "read_only": True,
+                            "resource_pattern": "https://example.com/*",
+                            "needs_approval": False,
+                            "sudo": True,
+                        },
+                    ],
+                },
+            },
+            "risk_not_a_known_level": {
+                "version": 1,
+                "wizards": {
+                    "gandalf": [
+                        {
+                            "name": "web_search",
+                            "risk": "extreme",
+                            "read_only": True,
+                            "resource_pattern": "https://example.com/*",
+                            "needs_approval": False,
+                        },
+                    ],
+                },
+            },
+            "read_only_not_bool": {
+                "version": 1,
+                "wizards": {
+                    "gandalf": [
+                        {
+                            "name": "web_search",
+                            "risk": "low",
+                            "read_only": "yes",
+                            "resource_pattern": "https://example.com/*",
+                            "needs_approval": False,
+                        },
+                    ],
+                },
+            },
+            "duplicate_grant": {
+                "version": 1,
+                "wizards": {
+                    "gandalf": [
+                        {
+                            "name": "web_search",
+                            "risk": "low",
+                            "read_only": True,
+                            "resource_pattern": "https://example.com/*",
+                            "needs_approval": False,
+                        },
+                        {
+                            "name": "web_search",
+                            "risk": "low",
+                            "read_only": True,
+                            "resource_pattern": "https://example.com/*",
+                            "needs_approval": False,
+                        },
+                    ],
+                },
+            },
+            "empty_tool_name": {
+                "version": 1,
+                "wizards": {
+                    "gandalf": [
+                        {
+                            "name": "",
+                            "risk": "low",
+                            "read_only": True,
+                            "resource_pattern": "https://example.com/*",
+                            "needs_approval": False,
+                        },
+                    ],
+                },
+            },
+        }
+        for label, data in cases.items():
+            with self.subTest(case=label):
+                with self.assertRaises(CapabilityPolicyError):
+                    self.load(data)
+
+    def test_load_policy_rejects_malformed_json(self):
+        path = self.tmp / "broken.json"
+        path.write_text("{not json", encoding="utf-8")
+        with self.assertRaises(CapabilityPolicyError):
+            load_policy(path)
+
+    def test_load_policy_rejects_missing_file(self):
+        with self.assertRaises(CapabilityPolicyError):
+            load_policy(self.tmp / "absent.json")
+
+    def test_load_policy_rejects_policy_inside_repository_working_tree(self):
+        # The real repository root is discovered from the module location;
+        # a policy path inside it must be rejected even when the file does
+        # not exist, because the agent can write there.
+        root = capabilities._repository_root()
+        self.assertIsNotNone(root)
+        self.assertTrue((Path(root) / ".git").exists())
+        inside = Path(root) / "operator-policy.json"
+        with self.assertRaises(CapabilityPolicyError):
+            load_policy(inside)
+
+    def test_load_policy_allows_in_repo_policy_when_explicitly_flagged(self):
+        # With the operator flag, the working-tree restriction is lifted and
+        # the normal file/schema rules apply. Point the root at the temp dir
+        # so the "inside" file is a real, valid policy outside the repo.
+        original_root = capabilities._repository_root
+        capabilities._repository_root = lambda: self.tmp
+        try:
+            policy = load_policy(
+                self.write_policy(VALID_POLICY), allow_in_repo=True
+            )
+            self.assertIn("gandalf", policy.wizards)
+            # Without the flag the same location is still rejected.
+            with self.assertRaises(CapabilityPolicyError):
+                load_policy(self.tmp / "policy.json")
+        finally:
+            capabilities._repository_root = original_root
+
+
+class TestEvaluateFailsClosed(_PolicyFileTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.policy = self.load(VALID_POLICY)
+
+    def test_evaluate_unknown_wizard_fails_closed(self):
+        decision = self.policy.evaluate("radagast", "web_search")
+        self.assertIsInstance(decision, Decision)
+        self.assertFalse(decision.allowed)
+        self.assertIn("unknown wizard", decision.reason)
+        self.assertFalse(decision.needs_approval)
+
+    def test_evaluate_unknown_tool_fails_closed(self):
+        decision = self.policy.evaluate("gandalf", "rm_rf_everything")
+        self.assertFalse(decision.allowed)
+        self.assertIn("unknown tool", decision.reason)
+
+    def test_evaluate_tool_granted_to_other_wizard_fails_closed(self):
+        # read_docs exists only for blue; gandalf must not inherit it.
+        decision = self.policy.evaluate("gandalf", "read_docs")
+        self.assertFalse(decision.allowed)
+        self.assertIn("unknown tool", decision.reason)
+
+    def test_evaluate_read_only_low_risk_grant_allowed_without_token(self):
+        decision = self.policy.evaluate("gandalf", "web_search")
+        self.assertTrue(decision.allowed)
+        self.assertFalse(decision.needs_approval)
+
+    def test_evaluate_medium_risk_grant_allowed_without_token(self):
+        decision = self.policy.evaluate("gandalf", "download_repo")
+        self.assertTrue(decision.allowed)
+        self.assertFalse(decision.needs_approval)
+
+    def test_evaluate_high_risk_requires_approval_token(self):
+        denied = self.policy.evaluate("gandalf", "run_scanner")
+        self.assertFalse(denied.allowed)
+        self.assertTrue(denied.needs_approval)
+        self.assertIn("approval required", denied.reason)
+        granted = self.policy.evaluate(
+            "gandalf", "run_scanner", approval_token="tok-123"
+        )
+        self.assertTrue(granted.allowed)
+        self.assertFalse(granted.needs_approval)
+
+    def test_evaluate_critical_risk_requires_approval_token(self):
+        denied = self.policy.evaluate("gandalf", "delete_evidence")
+        self.assertFalse(denied.allowed)
+        self.assertTrue(denied.needs_approval)
+        granted = self.policy.evaluate(
+            "gandalf", "delete_evidence", approval_token="tok-456"
+        )
+        self.assertTrue(granted.allowed)
+
+    def test_evaluate_needs_approval_grant_requires_token_even_when_low_risk(self):
+        data = json.loads(json.dumps(VALID_POLICY))
+        data["wizards"]["blue"][0]["risk"] = "low"
+        data["wizards"]["blue"][0]["needs_approval"] = True
+        policy = self.load(data)
+        denied = policy.evaluate("blue", "read_docs")
+        self.assertFalse(denied.allowed)
+        self.assertTrue(denied.needs_approval)
+        granted = policy.evaluate("blue", "read_docs", approval_token="t")
+        self.assertTrue(granted.allowed)
+
+    def test_evaluate_empty_token_is_not_an_approval(self):
+        decision = self.policy.evaluate("gandalf", "run_scanner", approval_token="")
+        self.assertFalse(decision.allowed)
+        self.assertTrue(decision.needs_approval)
+
+    def test_evaluate_approval_token_bound_to_exact_action(self):
+        # An operator-supplied validator binds tokens to the exact action;
+        # a token issued for one tool must not unlock another.
+        def validator(token: str, wizard: str, tool: str) -> bool:
+            return token == f"exact:{wizard}/{tool}"
+
+        policy = CapabilityPolicy(
+            self.policy.wizards, approval_validator=validator
+        )
+        wrong = policy.evaluate(
+            "gandalf", "run_scanner", approval_token="exact:gandalf/web_search"
+        )
+        self.assertFalse(wrong.allowed)
+        self.assertIn("rejected", wrong.reason)
+        right = policy.evaluate(
+            "gandalf", "run_scanner", approval_token="exact:gandalf/run_scanner"
+        )
+        self.assertTrue(right.allowed)
+
+    def test_evaluate_has_no_side_effects_on_policy_state(self):
+        before = {
+            wizard: [grant.name for grant in grants]
+            for wizard, grants in self.policy.wizards.items()
+        }
+        self.policy.evaluate("gandalf", "delete_evidence")  # denied
+        self.policy.evaluate("gandalf", "web_search")  # allowed
+        self.policy.evaluate("gandalf", "nope")  # unknown
+        after = {
+            wizard: [grant.name for grant in grants]
+            for wizard, grants in self.policy.wizards.items()
+        }
+        self.assertEqual(before, after)
+
+
+class TestNarrow(_PolicyFileTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.policy = self.load(VALID_POLICY)
+
+    def test_narrow_returns_intersection_and_cannot_widen(self):
+        config = {
+            # Only a subset of gandalf's grants survives.
+            "gandalf": ["web_search", "download_repo"],
+            # A tool this policy never granted must not appear.
+            "blue": ["read_docs", "run_scanner", "brand_new_tool"],
+        }
+        narrowed = narrow(self.policy, config)
+        self.assertEqual(
+            [grant.name for grant in narrowed.grants("gandalf")],
+            ["web_search", "download_repo"],
+        )
+        self.assertEqual(
+            [grant.name for grant in narrowed.grants("blue")], ["read_docs"]
+        )
+        # Widening attempts are denied, not granted.
+        for tool in ("run_scanner", "brand_new_tool"):
+            decision = narrowed.evaluate("blue", tool)
+            self.assertFalse(decision.allowed)
+            self.assertIn("unknown tool", decision.reason)
+        # The original policy is untouched.
+        self.assertEqual(
+            [grant.name for grant in self.policy.grants("gandalf")],
+            ["web_search", "download_repo", "run_scanner", "delete_evidence"],
+        )
+
+    def test_narrow_drops_wizards_absent_from_config(self):
+        narrowed = narrow(self.policy, {"blue": ["read_docs"]})
+        self.assertFalse(narrowed.evaluate("gandalf", "web_search").allowed)
+        self.assertTrue(narrowed.evaluate("blue", "read_docs").allowed)
+
+    def test_narrow_empty_config_denies_everything(self):
+        narrowed = narrow(self.policy, {})
+        for wizard in ("gandalf", "blue"):
+            for tool in ("web_search", "read_docs"):
+                self.assertFalse(narrowed.evaluate(wizard, tool).allowed)
+
+    def test_narrow_preserves_approval_requirements(self):
+        narrowed = narrow(
+            self.policy, {"gandalf": ["run_scanner", "delete_evidence"]}
+        )
+        denied = narrowed.evaluate("gandalf", "run_scanner")
+        self.assertFalse(denied.allowed)
+        self.assertTrue(denied.needs_approval)
+        granted = narrowed.evaluate(
+            "gandalf", "run_scanner", approval_token="t"
+        )
+        self.assertTrue(granted.allowed)
+
+    def test_narrow_rejects_malformed_config(self):
+        cases = {
+            "config_not_mapping": ["gandalf"],
+            "wizard_key_not_string": {1: ["web_search"]},
+            "wizard_value_not_list": {"gandalf": "web_search"},
+            "tool_name_not_string": {"gandalf": [1]},
+            "empty_tool_name": {"gandalf": [""]},
+        }
+        for label, config in cases.items():
+            with self.subTest(case=label):
+                with self.assertRaises(CapabilityPolicyError):
+                    narrow(self.policy, config)
+
+
+class TestPublicSurface(unittest.TestCase):
+    def test_package_reexports_capability_names(self):
+        from istari import common
+
+        for name in (
+            "RiskLevel",
+            "Capability",
+            "Decision",
+            "CapabilityPolicy",
+            "CapabilityPolicyError",
+            "load_policy",
+            "narrow",
+        ):
+            with self.subTest(name=name):
+                self.assertTrue(hasattr(common, name))
+                self.assertIn(name, common.__all__)
+        # Existing exports are preserved.
+        from istari.common import magic
+
+        self.assertIn("provenance", common.__all__)
+        self.assertIs(common.TrustLevel, magic.TrustLevel)
+
+    def test_module_has_no_execution_side_effects(self):
+        # The policy module only decides: it must not shell out or open
+        # network connections. Guard the process boundary while evaluating.
+        import subprocess
+
+        original_popen = subprocess.Popen
+
+        def guard(*args, **kwargs):
+            raise AssertionError("subprocess invoked by capability policy")
+
+        policy = CapabilityPolicy(
+            {
+                "gandalf": [
+                    Capability(
+                        name="web_search",
+                        wizard="gandalf",
+                        risk=RiskLevel.LOW,
+                        read_only=True,
+                        resource_pattern="https://example.com/*",
+                        needs_approval=False,
+                    )
+                ]
+            }
+        )
+        subprocess.Popen = guard
+        try:
+            self.assertTrue(policy.evaluate("gandalf", "web_search").allowed)
+            self.assertFalse(policy.evaluate("gandalf", "x").allowed)
+        finally:
+            subprocess.Popen = original_popen
+
+
+if __name__ == "__main__":
+    unittest.main()

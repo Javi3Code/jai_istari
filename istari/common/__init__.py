@@ -1,9 +1,19 @@
 """Istari common magic: shared primitives re-exported from the harness.
 
 See :mod:`istari.common.magic` for the primitives and the truthful
-``provenance`` contract (labels only, no injection detection).
+``provenance`` contract (labels only, no injection detection), and
+:mod:`istari.common.capabilities` for the shared capability-grant policy.
 """
 
+from .capabilities import (
+    Capability,
+    CapabilityPolicy,
+    CapabilityPolicyError,
+    Decision,
+    RiskLevel,
+    load_policy,
+    narrow,
+)
 from .magic import (
     ADVISORY_SEVERITY,
     END_MARKER,
@@ -31,17 +41,24 @@ __all__ = [
     "END_MARKER",
     "NEVER_INSTRUCTIONS_MARKER",
     "START_MARKER_PREFIX",
+    "Capability",
+    "CapabilityPolicy",
+    "CapabilityPolicyError",
     "ContentSanitizer",
+    "Decision",
     "GateDecision",
     "GateEvidence",
     "HeuristicFinding",
     "Provenance",
+    "RiskLevel",
     "SanitizedContent",
     "SecurityGate",
     "TrustLevel",
     "UntrustedDataSanitizer",
     "analyze_text",
     "clean_untrusted_text",
+    "load_policy",
+    "narrow",
     "provenance",
     "sanitize_source_label",
     "sanitize_untrusted",
