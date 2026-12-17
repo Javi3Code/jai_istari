@@ -14,9 +14,11 @@ subprocesses, no network, no filesystem writes. ``evaluate`` returns a
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import IntEnum
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
 
@@ -34,7 +36,9 @@ _RISK_BY_NAME = {"low": "LOW", "medium": "MEDIUM", "high": "HIGH", "critical": "
 _GRANT_KEYS = frozenset(
     {"name", "risk", "read_only", "resource_pattern", "needs_approval"}
 )
-_POLICY_KEYS = frozenset({"version", "wizards"})
+_POLICY_REQUIRED_KEYS = frozenset({"version", "wizards"})
+_POLICY_OPTIONAL_KEYS = frozenset({"approval_validator"})
+_POLICY_KEYS = _POLICY_REQUIRED_KEYS | _POLICY_OPTIONAL_KEYS
 _POLICY_VERSION = 1
 
 
@@ -136,6 +140,10 @@ def _validate_grant(entry: Any, wizard: str, index: int) -> Capability:
             f"{where}: resource_pattern must be a string, "
             f"got {type(pattern).__name__}"
         )
+    if not pattern:
+        raise CapabilityPolicyError(
+            f"{where}: resource_pattern must be a non-empty string"
+        )
     return Capability(
         name=name,
         wizard=wizard,
@@ -146,19 +154,36 @@ def _validate_grant(entry: Any, wizard: str, index: int) -> Capability:
     )
 
 
-def _validate_policy_document(document: Any) -> dict[str, tuple[Capability, ...]]:
+def _validate_policy_document(
+    document: Any,
+) -> tuple[dict[str, tuple[Capability, ...]], bool]:
+    """Validate the policy document.
+
+    Returns the per-wizard grants and whether the document declares
+    ``approval_validator: true``, meaning the operator must bind a
+    validator callable at load time.
+    """
     if not isinstance(document, dict):
         raise CapabilityPolicyError("policy document must be a JSON object")
     keys = frozenset(document)
-    if keys != _POLICY_KEYS:
-        unknown = sorted(keys - _POLICY_KEYS)
-        missing = sorted(_POLICY_KEYS - keys)
+    unknown = sorted(keys - _POLICY_KEYS)
+    missing = sorted(_POLICY_REQUIRED_KEYS - keys)
+    if unknown or missing:
         detail = []
         if unknown:
             detail.append(f"unknown keys {unknown}")
         if missing:
             detail.append(f"missing keys {missing}")
         raise CapabilityPolicyError(f"invalid policy document: {'; '.join(detail)}")
+    requires_validator = False
+    if "approval_validator" in document:
+        flag = document["approval_validator"]
+        if not isinstance(flag, bool):
+            raise CapabilityPolicyError(
+                "policy 'approval_validator' must be a boolean, "
+                f"got {type(flag).__name__}"
+            )
+        requires_validator = flag
     version = document["version"]
     if not isinstance(version, int) or isinstance(version, bool):
         raise CapabilityPolicyError("policy version must be an integer")
@@ -186,28 +211,54 @@ def _validate_policy_document(document: Any) -> dict[str, tuple[Capability, ...]
             seen.add(grant.name)
             grants.append(grant)
         result[wizard] = tuple(grants)
-    return result
+    return result, requires_validator
 
 
-def load_policy(path: str | Path, *, allow_in_repo: bool = False) -> CapabilityPolicy:
+def load_policy(
+    path: str | Path,
+    *,
+    allow_in_repo: bool = False,
+    approval_validator: Callable[[str, str, str], bool] | None = None,
+) -> CapabilityPolicy:
     """Load an operator-provided policy JSON file.
 
     The policy must live outside the repository working tree unless the
     operator explicitly sets ``allow_in_repo=True``: the agent can write
     inside the tree, so an in-tree policy file is not a trusted source.
+    When the repository root cannot be discovered the guarantee cannot be
+    checked, so loading fails closed unless ``allow_in_repo=True``.
+
+    ``approval_validator`` binds the callable that checks approval tokens
+    against the exact action. A policy document declaring
+    ``"approval_validator": true`` requires one to be bound here; loading
+    without it raises :class:`CapabilityPolicyError`.
+
     The schema is validated strictly; any deviation raises
     :class:`CapabilityPolicyError`.
     """
-    resolved = Path(path).resolve()
+    if not isinstance(path, (str, bytes, os.PathLike)):
+        raise CapabilityPolicyError(
+            f"policy path must be a string or path-like, "
+            f"got {type(path).__name__}"
+        )
+    try:
+        resolved = Path(path).resolve()
+    except (TypeError, ValueError, OSError) as exc:
+        raise CapabilityPolicyError(f"invalid policy path: {path!r}") from exc
     if not allow_in_repo:
         root = _repository_root()
-        if root is not None:
-            root = Path(root).resolve()
-            if resolved == root or root in resolved.parents:
-                raise CapabilityPolicyError(
-                    f"policy file inside the repository working tree is not an "
-                    f"agent-writable source: {resolved}"
-                )
+        if root is None:
+            raise CapabilityPolicyError(
+                "cannot discover the repository working tree root; refusing "
+                "to load the policy fail-open (pass allow_in_repo=True to "
+                "override explicitly)"
+            )
+        root = Path(root).resolve()
+        if resolved == root or root in resolved.parents:
+            raise CapabilityPolicyError(
+                f"policy file inside the repository working tree is not an "
+                f"agent-writable source: {resolved}"
+            )
     if not resolved.is_file():
         raise CapabilityPolicyError(f"policy file not found: {resolved}")
     try:
@@ -218,7 +269,15 @@ def load_policy(path: str | Path, *, allow_in_repo: bool = False) -> CapabilityP
         document = json.loads(text, parse_constant=_reject_json_constant)
     except (json.JSONDecodeError, CapabilityPolicyError) as exc:
         raise CapabilityPolicyError(f"invalid policy JSON: {exc}") from exc
-    return CapabilityPolicy(_validate_policy_document(document))
+    if approval_validator is not None and not callable(approval_validator):
+        raise CapabilityPolicyError("approval_validator must be callable")
+    grants, requires_validator = _validate_policy_document(document)
+    if requires_validator and approval_validator is None:
+        raise CapabilityPolicyError(
+            "policy declares 'approval_validator': true but no validator was "
+            "bound at load time; refusing to load (fail closed)"
+        )
+    return CapabilityPolicy(grants, approval_validator=approval_validator)
 
 
 def narrow(
@@ -238,6 +297,11 @@ def narrow(
         if not isinstance(wizard, str) or not wizard:
             raise CapabilityPolicyError(
                 "narrowing config wizard names must be non-empty strings"
+            )
+        if wizard not in policy.wizards:
+            raise CapabilityPolicyError(
+                f"narrowing config references wizard {wizard!r} which is "
+                f"absent from the policy; refusing to create empty grants"
             )
         if isinstance(tools, str) or not isinstance(tools, Sequence):
             raise CapabilityPolicyError(
@@ -265,8 +329,10 @@ class CapabilityPolicy:
     Unknown wizards, unknown tools and missing grants are all denied.
     HIGH/CRITICAL capabilities and any grant with ``needs_approval`` require
     an ``approval_token`` at evaluation time; without one the decision is a
-    denial. An optional ``approval_validator`` callable binds tokens to the
-    exact action: ``validator(token, wizard, tool) -> bool``.
+    denial. The ``approval_validator`` callable binds tokens to the exact
+    action: ``validator(token, wizard, tool) -> bool``. When no validator is
+    bound, an approval-required grant is denied even with a token: the
+    policy fails closed instead of trusting an unverified token.
     """
 
     wizards: Mapping[str, Sequence[Capability]] = field(default_factory=dict)
@@ -287,8 +353,13 @@ class CapabilityPolicy:
         wizard: str,
         tool: str,
         approval_token: str | None = None,
+        resource: str | None = None,
     ) -> Decision:
-        """Decide whether ``wizard`` may invoke ``tool``. Pure decision."""
+        """Decide whether ``wizard`` may invoke ``tool`` on ``resource``.
+
+        Pure decision. When ``resource`` is given it must match the grant's
+        ``resource_pattern``; a grant with an empty pattern fails closed.
+        """
         if wizard not in self.wizards:
             return Decision(
                 allowed=False, reason=f"unknown wizard: {wizard}"
@@ -303,6 +374,15 @@ class CapabilityPolicy:
             grant.risk >= RiskLevel.HIGH or grant.needs_approval
         )
         if approval_required:
+            if self.approval_validator is None:
+                return Decision(
+                    allowed=False,
+                    reason=(
+                        f"approval required for {wizard}/{tool} but no "
+                        f"approval validator is bound; denying fail closed"
+                    ),
+                    needs_approval=True,
+                )
             if not approval_token:
                 return Decision(
                     allowed=False,
@@ -313,12 +393,37 @@ class CapabilityPolicy:
                     ),
                     needs_approval=True,
                 )
-            if self.approval_validator is not None and not self.approval_validator(
+            if not self.approval_validator(
                 approval_token, wizard, tool
             ):
                 return Decision(
                     allowed=False,
                     reason=f"approval token rejected for {wizard}/{tool}",
                     needs_approval=True,
+                )
+        if resource is not None:
+            if not isinstance(resource, str):
+                return Decision(
+                    allowed=False,
+                    reason=(
+                        f"resource must be a string, got "
+                        f"{type(resource).__name__}"
+                    ),
+                )
+            if not grant.resource_pattern:
+                return Decision(
+                    allowed=False,
+                    reason=(
+                        f"grant {wizard}/{tool} has an empty "
+                        f"resource_pattern; denying fail closed"
+                    ),
+                )
+            if not fnmatchcase(resource, grant.resource_pattern):
+                return Decision(
+                    allowed=False,
+                    reason=(
+                        f"resource {resource!r} does not match pattern "
+                        f"{grant.resource_pattern!r} for {wizard}/{tool}"
+                    ),
                 )
         return Decision(allowed=True, reason="granted")

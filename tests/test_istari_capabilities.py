@@ -92,6 +92,19 @@ class _PolicyFileTestCase(unittest.TestCase):
     def load(self, data: object, name: str = "policy.json") -> CapabilityPolicy:
         return load_policy(self.write_policy(data, name))
 
+    @staticmethod
+    def approval_validator(token: str, wizard: str, tool: str) -> bool:
+        """Operator validator binding tokens to the exact action."""
+        return token == f"exact:{wizard}/{tool}"
+
+    def load_validated(
+        self, data: object, name: str = "policy.json"
+    ) -> CapabilityPolicy:
+        return load_policy(
+            self.write_policy(data, name),
+            approval_validator=self.approval_validator,
+        )
+
 
 class TestRiskLevel(unittest.TestCase):
     def test_risk_levels_exist_and_are_ordered(self):
@@ -267,10 +280,64 @@ class TestLoadPolicy(_PolicyFileTestCase):
             capabilities._repository_root = original_root
 
 
+    def test_load_policy_rejects_non_path_argument(self):
+        for bad in (123, None, object(), True):
+            with self.subTest(argument=repr(bad)):
+                with self.assertRaises(CapabilityPolicyError):
+                    load_policy(bad)
+
+    def test_load_policy_fails_closed_when_repository_root_undiscoverable(self):
+        # When the working-tree root cannot be discovered, the in-repo
+        # guarantee cannot be checked: loading must fail closed unless the
+        # operator explicitly overrides with allow_in_repo=True.
+        original_root = capabilities._repository_root
+        capabilities._repository_root = lambda: None
+        try:
+            with self.assertRaises(CapabilityPolicyError):
+                load_policy(self.write_policy(VALID_POLICY))
+            policy = load_policy(
+                self.write_policy(VALID_POLICY), allow_in_repo=True
+            )
+            self.assertIn("gandalf", policy.wizards)
+        finally:
+            capabilities._repository_root = original_root
+
+    def test_load_policy_binds_validator_declared_by_schema(self):
+        data = {**VALID_POLICY, "approval_validator": True}
+        policy = load_policy(
+            self.write_policy(data),
+            approval_validator=self.approval_validator,
+        )
+        decision = policy.evaluate(
+            "gandalf", "run_scanner", approval_token="exact:gandalf/run_scanner"
+        )
+        self.assertTrue(decision.allowed)
+
+    def test_load_policy_rejects_schema_requiring_validator_when_unbound(self):
+        data = {**VALID_POLICY, "approval_validator": True}
+        with self.assertRaises(CapabilityPolicyError):
+            self.load(data)
+
+    def test_load_policy_rejects_non_boolean_validator_flag(self):
+        data = {**VALID_POLICY, "approval_validator": "yes"}
+        with self.assertRaises(CapabilityPolicyError):
+            load_policy(
+                self.write_policy(data),
+                approval_validator=self.approval_validator,
+            )
+
+    def test_load_policy_rejects_empty_resource_pattern(self):
+        data = json.loads(json.dumps(VALID_POLICY))
+        data["wizards"]["blue"][0]["resource_pattern"] = ""
+        with self.assertRaises(CapabilityPolicyError):
+            self.load(data)
+
+
 class TestEvaluateFailsClosed(_PolicyFileTestCase):
     def setUp(self) -> None:
         super().setUp()
         self.policy = self.load(VALID_POLICY)
+        self.validated = self.load_validated(VALID_POLICY)
 
     def test_evaluate_unknown_wizard_fails_closed(self):
         decision = self.policy.evaluate("radagast", "web_search")
@@ -305,8 +372,8 @@ class TestEvaluateFailsClosed(_PolicyFileTestCase):
         self.assertFalse(denied.allowed)
         self.assertTrue(denied.needs_approval)
         self.assertIn("approval required", denied.reason)
-        granted = self.policy.evaluate(
-            "gandalf", "run_scanner", approval_token="tok-123"
+        granted = self.validated.evaluate(
+            "gandalf", "run_scanner", approval_token="exact:gandalf/run_scanner"
         )
         self.assertTrue(granted.allowed)
         self.assertFalse(granted.needs_approval)
@@ -315,8 +382,8 @@ class TestEvaluateFailsClosed(_PolicyFileTestCase):
         denied = self.policy.evaluate("gandalf", "delete_evidence")
         self.assertFalse(denied.allowed)
         self.assertTrue(denied.needs_approval)
-        granted = self.policy.evaluate(
-            "gandalf", "delete_evidence", approval_token="tok-456"
+        granted = self.validated.evaluate(
+            "gandalf", "delete_evidence", approval_token="exact:gandalf/delete_evidence"
         )
         self.assertTrue(granted.allowed)
 
@@ -324,11 +391,13 @@ class TestEvaluateFailsClosed(_PolicyFileTestCase):
         data = json.loads(json.dumps(VALID_POLICY))
         data["wizards"]["blue"][0]["risk"] = "low"
         data["wizards"]["blue"][0]["needs_approval"] = True
-        policy = self.load(data)
+        policy = self.load_validated(data)
         denied = policy.evaluate("blue", "read_docs")
         self.assertFalse(denied.allowed)
         self.assertTrue(denied.needs_approval)
-        granted = policy.evaluate("blue", "read_docs", approval_token="t")
+        granted = policy.evaluate(
+            "blue", "read_docs", approval_token="exact:blue/read_docs"
+        )
         self.assertTrue(granted.allowed)
 
     def test_evaluate_empty_token_is_not_an_approval(self):
@@ -355,6 +424,77 @@ class TestEvaluateFailsClosed(_PolicyFileTestCase):
         )
         self.assertTrue(right.allowed)
 
+    def test_evaluate_high_risk_denied_when_no_validator_bound(self):
+        # Fail closed: a HIGH grant with a token but no bound approval
+        # validator must still be denied.
+        decision = self.policy.evaluate(
+            "gandalf", "run_scanner", approval_token="tok-123"
+        )
+        self.assertFalse(decision.allowed)
+        self.assertTrue(decision.needs_approval)
+        self.assertIn("validator", decision.reason)
+
+    def test_evaluate_needs_approval_denied_when_no_validator_bound(self):
+        data = json.loads(json.dumps(VALID_POLICY))
+        data["wizards"]["blue"][0]["risk"] = "low"
+        data["wizards"]["blue"][0]["needs_approval"] = True
+        policy = self.load(data)
+        decision = policy.evaluate("blue", "read_docs", approval_token="tok-1")
+        self.assertFalse(decision.allowed)
+        self.assertTrue(decision.needs_approval)
+        self.assertIn("validator", decision.reason)
+
+    def test_evaluate_resource_matching_grant_pattern_allowed(self):
+        decision = self.policy.evaluate(
+            "gandalf",
+            "web_search",
+            resource="https://example.com/anything",
+        )
+        self.assertTrue(decision.allowed)
+
+    def test_evaluate_resource_outside_grant_pattern_denied(self):
+        decision = self.policy.evaluate(
+            "gandalf",
+            "web_search",
+            resource="https://evil.example.org/x",
+        )
+        self.assertFalse(decision.allowed)
+        self.assertIn("resource", decision.reason)
+
+    def test_evaluate_resource_enforced_on_high_risk_grant(self):
+        denied = self.validated.evaluate(
+            "gandalf",
+            "run_scanner",
+            approval_token="exact:gandalf/run_scanner",
+            resource="outside://sandbox",
+        )
+        self.assertFalse(denied.allowed)
+        self.assertIn("resource", denied.reason)
+
+    def test_evaluate_empty_pattern_grant_denies_resource_fail_closed(self):
+        policy = CapabilityPolicy(
+            {
+                "gandalf": [
+                    Capability(
+                        name="web_search",
+                        wizard="gandalf",
+                        risk=RiskLevel.LOW,
+                        read_only=True,
+                        resource_pattern="",
+                        needs_approval=False,
+                    )
+                ]
+            }
+        )
+        self.assertTrue(policy.evaluate("gandalf", "web_search").allowed)
+        denied = policy.evaluate("gandalf", "web_search", resource="x")
+        self.assertFalse(denied.allowed)
+        self.assertIn("resource_pattern", denied.reason)
+
+    def test_evaluate_non_string_resource_denied(self):
+        decision = self.policy.evaluate("gandalf", "web_search", resource=123)
+        self.assertFalse(decision.allowed)
+
     def test_evaluate_has_no_side_effects_on_policy_state(self):
         before = {
             wizard: [grant.name for grant in grants]
@@ -373,7 +513,7 @@ class TestEvaluateFailsClosed(_PolicyFileTestCase):
 class TestNarrow(_PolicyFileTestCase):
     def setUp(self) -> None:
         super().setUp()
-        self.policy = self.load(VALID_POLICY)
+        self.policy = self.load_validated(VALID_POLICY)
 
     def test_narrow_returns_intersection_and_cannot_widen(self):
         config = {
@@ -420,9 +560,15 @@ class TestNarrow(_PolicyFileTestCase):
         self.assertFalse(denied.allowed)
         self.assertTrue(denied.needs_approval)
         granted = narrowed.evaluate(
-            "gandalf", "run_scanner", approval_token="t"
+            "gandalf", "run_scanner", approval_token="exact:gandalf/run_scanner"
         )
         self.assertTrue(granted.allowed)
+
+    def test_narrow_rejects_wizard_absent_from_policy(self):
+        # A config naming a wizard the policy never granted must be
+        # diagnosed, not silently narrowed to empty grants.
+        with self.assertRaises(CapabilityPolicyError):
+            narrow(self.policy, {"gandalf": ["web_search"], "radagast": []})
 
     def test_narrow_rejects_malformed_config(self):
         cases = {
