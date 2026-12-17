@@ -11,7 +11,9 @@ Thin facade over three existing harness surfaces:
 
 Planned, not wired: provenance and SBOM tooling (e.g. cosign signature
 verification, Syft SBOM generation, GUAC graph) is recorded in the research
-log as a planned extension; nothing here invokes or wires those tools.
+log as a planned extension; nothing here invokes or wires those tools. The
+designed, inert provenance/SBOM gate contract lives in
+:mod:`istari.saruman.provenance` and is re-exported below.
 """
 
 from harness.deterministic.models import (
@@ -35,9 +37,21 @@ from harness.gate.integrity import (
     sha256_tree,
     verify_manifest,
 )
+from istari.saruman.provenance import (
+    Artifact,
+    ProvenanceError,
+    ProvenanceRecord,
+    describe as describe_provenance,
+    evaluate_provenance,
+)
 
 __all__ = [
     "ADAPTER_NAMES",
+    "Artifact",
+    "ProvenanceError",
+    "ProvenanceRecord",
+    "describe_provenance",
+    "evaluate_provenance",
     "PHASES",
     "SCANNER_NAMES",
     "Candidate",
