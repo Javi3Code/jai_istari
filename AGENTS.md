@@ -15,8 +15,7 @@ world — iterating toward a complete defensive-security agent.
 Wizard roles inside the Istari system:
 
 - **Gandalf** — the trust gate: the deterministic security gate, the trust boundary and the
-  safe-search workflows (implemented today; the `gandalf-master` skill keeps its name and
-  trigger for compatibility).
+  safe-search workflows (implemented today).
 - **Radagast** — scheduled monitoring: facade implemented (`istari/radagast/`); scheduler and daemon planned.
 - **Saruman** — acquisition and supply chain: facade implemented; provenance tooling planned.
 - **Blue Wizards** — exploratory research: facade and briefs implemented; live expeditions planned.
@@ -100,7 +99,7 @@ PYTHONPATH=. python3 -m unittest discover -s tests -t tests -v
 python3 -m unittest discover -s harness -t . -v
 ```
 
-Observed baseline on Python 3.15.2: 125 tests in `tests/` and 342 in `harness/` (467 total), all passing. The `-t tests` form is required because `tests/` has no `__init__.py`; use `-t .` for `harness/`.
+Observed baseline on Python 3.15.2: 125 tests in `tests/` and 365 in `harness/` (490 total), all passing. The `-t tests` form is required because `tests/` has no `__init__.py`; use `-t .` for `harness/`.
 
 ## Language split
 

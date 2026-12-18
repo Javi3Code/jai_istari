@@ -20,10 +20,16 @@ invariants:
 
 # wizard-capabilities — Istari capability manifest
 
-Concise capability manifest for the Istari wizard system (Gandalf, Radagast,
-Saruman, Blue Wizards) plus the shared `common` magic. Plain markdown + YAML
+Concise capability manifest for the Istari wizard system. Plain markdown + YAML
 frontmatter, vendor-neutral: no vendor-locked syntax. The human-facing Spanish
 companion is `docs/istari-capacidades.md`.
+
+Canon — four voices and one conductor: Gandalf conducts (the only allow/deny
+authority), Radagast keeps the watch, Saruman fetches and isolates, the Blue
+Wizards scout; `common` is shared magic, not a voice, and the designed connector
+is a Gandalf component, not a role. Sections run in canon order: gandalf →
+radagast → saruman → blue → common → designed connector. Role names, order and
+statuses are canonical here; every other surface cites this file.
 
 Status vocabulary:
 
@@ -35,24 +41,6 @@ Status vocabulary:
 Shared rule: grants (network, write, execution, tools) are declared in
 configuration the agent cannot write; unknown tools fail closed. Any widening
 is a scope change requiring explicit human authorization.
-
-## common — shared magic
-
-- trust_level: research (labels only; no authority)
-- allowed_tools: none of its own — re-exports harness primitives
-  (`istari/common/magic.py`: `TrustLevel`, `UntrustedDataSanitizer`,
-  `sanitize_untrusted`, `clean_untrusted_text`, `untrusted_markdown_quote`,
-  advisory `analyze_text`, `provenance`)
-- denied_by_default: injection detection claims; safety claims about content;
-  allow/deny decisions; runtime grant widening
-- approval_required: any change to the capability-grant policy (outside
-  agent-writable config)
-- evidence_path: provenance labels and sanitized-content markers only
-- status: implemented (primitives); designed: `istari/common/capabilities.py`
-  (exists and tested by `tests/test_istari_capabilities.py`, 39 test methods;
-  deny-only wiring point available in phase 5, no policy loaded by default —
-  designed, never implemented); planned activation by an operator-configured
-  policy
 
 ## gandalf — the trust gate
 
@@ -69,17 +57,18 @@ is a scope change requiring explicit human authorization.
 - approval_required: any policy-blocking change; any new scanner or detector
   integration
 - evidence_path: `harness/evidence/` (gate evidence, end-to-end flow records)
-- status: implemented; planned: LlamaFirewall, NeMo Guardrails, Lakera Guard,
-  Prompt Shields, local red-team suite (AgentDojo/Garak/promptfoo/PyRIT);
-  designed: abliterated-LLM reasoning-support connector (see below)
+- status:
+  - implemented: deterministic gate, scanners, integrity, advisory heuristics
+  - designed: abliterated-LLM reasoning-support connector (see below)
+  - planned: LlamaFirewall, NeMo Guardrails, Lakera Guard, Prompt Shields,
+    local red-team suite (AgentDojo/Garak/promptfoo/PyRIT)
 
 ## radagast — scheduled monitoring
 
 - trust_level: research (Level 1 only; read-only)
 - allowed_tools: Level-1 sanitize-and-record flow only
   (`harness/flows/sanitize_evidence.py` via `istari/radagast/`); no scheduler,
-  daemon or watcher exists; designed: `istari/radagast/monitor_plan.py` (inert
-  schedule plan, no scheduler)
+  daemon or watcher exists
 - denied_by_default: network; execution of external code; installation;
   automatic remediation; automatic promotion of advisory findings to blocking
 - approval_required: any schedule enablement (kill switch and single-instance
@@ -87,9 +76,12 @@ is a scope change requiring explicit human authorization.
   an explicit written allowlist
 - evidence_path: sanitized Level-1 evidence Markdown; planned append-only
   audit log of the P2 pilot
-- status: implemented (sanitize flow only); planned: P2 scheduled-monitoring
-  pilot (cron/launchd), Tetragon/Falco eBPF (Linux only), Sigma/DRL-1.1, MITRE
-  ATT&CK Navigator offline, Suricata
+- status:
+  - implemented: Level-1 sanitize-and-record flow only
+  - designed: `istari/radagast/monitor_plan.py` — inert schedule plan, no
+    scheduler, no wired consumer
+  - planned: P2 scheduled-monitoring pilot (cron/launchd), Tetragon/Falco eBPF
+    (Linux only), Sigma/DRL-1.1, MITRE ATT&CK Navigator offline, Suricata
 
 ## saruman — acquisition and supply chain
 
@@ -107,12 +99,13 @@ is a scope change requiring explicit human authorization.
   SBOM tooling integration (evidence first, never blocking without it)
 - evidence_path: per-phase `PhaseResult` evidence, pipeline JSON/Markdown
   reports, SHA-256 integrity manifests
-- status: implemented (pipeline, sandbox, integrity, normalization); designed:
-  `istari/saruman/provenance.py` (inert provenance gate contract, no
-  cosign/Syft/GUAC wired); planned: gVisor default with Firecracker/Kata
-  escalation, cosign offline signature verification, SLSA, Syft SBOM,
-  OSV-Scanner `--offline`, GUAC; GRYPE offline and SLSA v1.2 details
-  unconfirmed
+- status:
+  - implemented: nine-phase pipeline, sandbox, integrity, normalization
+  - designed: `istari/saruman/provenance.py` — inert provenance gate contract,
+    no cosign/Syft/GUAC wired
+  - planned: gVisor default with Firecracker/Kata escalation, cosign offline
+    signature verification, SLSA, Syft SBOM, OSV-Scanner `--offline`, GUAC;
+    GRYPE offline and SLSA v1.2 details unconfirmed
 
 ## blue — Blue Wizards, exploratory research
 
@@ -127,10 +120,30 @@ is a scope change requiring explicit human authorization.
   notification, persistent write) — HITL; any fetch beyond workflow scope
 - evidence_path: sanitized evidence with source paths and open questions,
   returned to the parent; never a verdict
-- status: implemented (read-only markers and briefs only); designed:
-  `istari/blue/expedition.py` (inert zero-egress expedition policy); planned:
-  live safe-search expeditions, preloaded local OSV database, HITL policy
-  enforcement
+- status:
+  - implemented: read-only markers and bounded markdown briefs only
+  - designed: `istari/blue/expedition.py` — inert zero-egress expedition policy
+  - planned: live safe-search expeditions, preloaded local OSV database, HITL
+    policy enforcement
+
+## common — shared magic
+
+- trust_level: research (labels only; no authority)
+- allowed_tools: none of its own — re-exports harness primitives
+  (`istari/common/magic.py`: `TrustLevel`, `UntrustedDataSanitizer`,
+  `sanitize_untrusted`, `clean_untrusted_text`, `untrusted_markdown_quote`,
+  advisory `analyze_text`, `provenance`)
+- denied_by_default: injection detection claims; safety claims about content;
+  allow/deny decisions; runtime grant widening
+- approval_required: any change to the capability-grant policy (outside
+  agent-writable config)
+- evidence_path: provenance labels and sanitized-content markers only
+- status:
+  - implemented: primitives re-exported by `istari/common/`
+  - designed: `istari/common/capabilities.py` — existing and tested
+    (`tests/test_istari_capabilities.py`, 39 test methods); deny-only wiring
+    point, no policy loaded by default
+  - planned: activation by an operator-configured policy
 
 ## designed connector — abliterated LLM (Gandalf reasoning support only)
 
@@ -144,7 +157,8 @@ is a scope change requiring explicit human authorization.
 - approval_required: explicit operator activation; every invocation is audited
 - evidence_path: audit record of each invocation; output sanitized and marked
   as untrusted data before any use
-- status: designed, disabled by default. Risk basis (third-party claims, not
-  locally verified): trigger-activated backdoors reported in modified
-  open-weight models (CSA research note, 2026-10-21); defense is architectural
-  (trust boundary), not detector-based.
+- status:
+  - designed: disabled by default; the only status this connector may hold
+  - risk basis (third-party claims, not locally verified): trigger-activated
+    backdoors reported in modified open-weight models (CSA research note,
+    2026-10-21); defense is architectural (trust boundary), not detector-based

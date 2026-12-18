@@ -39,10 +39,10 @@ Las concesiones de capacidad (red, escritura, ejecución, herramientas) se
 declaran en configuración que **el propio agente no puede escribir ni ampliar**
 (`documented`, alineado con OWASP AI Agent Security Cheat Sheet y MCP Tools
 spec, registradas en la entrada L2 de la spec). La política de concesiones
-compartida vive en `istari/common/capabilities.py` — **`diseñado`**: el módulo
-existe y está probado (`tests/test_istari_capabilities.py`, 39 pruebas), se
-exporta por `istari/common/`, con **punto de cableo deny-only disponible en la
-fase 5; sin política cargada por defecto** (ver sección 6). Concesiones por herramienta, niveles de
+compartida vive en `istari/common/capabilities.py` — **`diseñado`** según el
+manifest canónico `agents/wizard-capabilities.md § common — shared magic`
+(módulo existente y probado, exportado por `istari/common/`, sin política
+cargada por defecto; ver sección 6). Concesiones por herramienta, niveles de
 riesgo, allowlists, requisitos de aprobación y **fallo cerrado ante herramientas
 desconocidas**. Ningún mago puede ampliar sus propias concesiones en tiempo de
 ejecución; cualquier ampliación es un cambio de alcance que requiere decisión
@@ -408,10 +408,10 @@ sistema.
   aprobación, fuente de política **fuera de la configuración escribible del
   agente** y **fallo cerrado ante herramientas desconocidas**. Estado:
   `diseñado` — módulo existente y probado (39 pruebas en
-  `tests/test_istari_capabilities.py`), con **punto de cableo deny-only
-  disponible en la fase 5; sin política cargada por defecto**; un módulo
-  exportado y probado sin consumidor activo por defecto es `diseñado`, nunca
-  `implementado`.
+  `tests/test_istari_capabilities.py`), con punto de cableo deny-only y sin
+  política cargada por defecto (`agents/wizard-capabilities.md § common — shared
+  magic`); un módulo exportado y probado sin consumidor en ninguna ruta de
+  ejecución es `diseñado`, nunca `implementado`.
 
 ### 6.4 Concesiones, señales, evidencia y escalada
 
@@ -439,7 +439,7 @@ sistema.
 | Radagast | `implementado` solo flujo Nivel 1 sanitize-and-record; **sin scheduler**; módulo diseñado inerte `istari/radagast/monitor_plan.py` | Piloto P2 programado, eBPF, Sigma/DRL-1.1, ATT&CK offline, Suricata |
 | Saruman | `implementado` pipeline 9 fases, sandbox, integridad, normalización; **sin procedencia/SBOM**; módulo diseñado inerte `istari/saruman/provenance.py` | gVisor/Firecracker, cosign, SLSA, Syft, OSV offline, GUAC |
 | Magos Azules | `implementado` solo marcadores read-only y briefs; **sin expediciones implementadas**; módulo diseñado inerte `istari/blue/expedition.py` | Política cero-egreso, base OSV precargada, HITL |
-| `common` | `implementado` primitivas + `provenance` (etiquetas); `diseñado` `istari/common/capabilities.py` (módulo existente y probado; punto de cableo deny-only disponible en la fase 5, sin política cargada por defecto) | Activación de la política por el operador (`planificado`) |
+| `common` | `implementado` primitivas + `provenance` (etiquetas); `diseñado` `istari/common/capabilities.py` (estado canónico en `agents/wizard-capabilities.md § common — shared magic`) | Activación de la política por el operador (`planificado`) |
 | Conector abliterated | `diseñado`, inerte por defecto | Activación solo por operador; sin autoridad |
 
 Todo elemento marcado `planificado` o `diseñado` requiere autorización
