@@ -98,7 +98,7 @@ PYTHONPATH=. python3 -m unittest discover -s tests -t tests -v
 python3 -m unittest discover -s harness -t . -v
 ```
 
-Observed baseline on Python 3.15.2: 120 tests in `tests/` and 342 in `harness/` (462 total), all passing. The `-t tests` form is required because `tests/` has no `__init__.py`; use `-t .` for `harness/`.
+Observed baseline on Python 3.15.2: 125 tests in `tests/` and 342 in `harness/` (467 total), all passing. The `-t tests` form is required because `tests/` has no `__init__.py`; use `-t .` for `harness/`.
 
 ## Language split
 
