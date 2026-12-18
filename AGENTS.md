@@ -17,9 +17,12 @@ Wizard roles inside the Istari system:
 - **Gandalf** — the trust gate: the deterministic security gate, the trust boundary and the
   safe-search workflows (implemented today; the `gandalf-master` skill keeps its name and
   trigger for compatibility).
-- **Radagast** — scheduled monitoring (planned, not built).
-- **Saruman** — build and provenance (planned, not built).
-- **Blue Wizards** — exploratory research (planned, not built).
+- **Radagast** — scheduled monitoring: facade implemented (`istari/radagast/`); scheduler and daemon planned.
+- **Saruman** — acquisition and supply chain: facade implemented; provenance tooling planned.
+- **Blue Wizards** — exploratory research: facade and briefs implemented; live expeditions planned.
+
+Canonical status manifest: `agents/wizard-capabilities.md`. Every role name and status in
+`AGENTS.md`, `docs/**` and the skill must match it.
 
 The local directory rename from `jai_gandalf_agent` to `jai_istari` is a separate later step;
 the `gandalf-master` skill directory and trigger name are kept for compatibility.
@@ -66,6 +69,10 @@ Product directories (created):
   heuristics (`harness/gate/`), the untrusted-content sanitizer
   (`harness/probabilistic/`), the evidence flows (`harness/flows/`) and recorded
   evidence (`harness/evidence/`).
+- `istari/` — wizard facade package (`gandalf/`, `radagast/`, `saruman/`, `blue/`,
+  `common/`, `llm/`); thin re-exports plus designed-inert modules (`monitor_plan.py`,
+  `provenance.py`, `expedition.py`).
+- `tests/` — package tests.
 - `workflows/` — the agent workflow definitions (vendor-neutral markdown +
   frontmatter).
 - `agents/` — agent and subagent definitions (bounded markdown task briefs).
@@ -104,5 +111,5 @@ isolated sandbox.
 - Reusable stack knowledge → `docs/`.
 - ODD process records → `odd/`.
 - Repeatable agent procedures → `.agents/skills/`.
-- Product harness, workflows and agent definitions → their planned dirs (`harness/`,
-  `workflows/`, `agents/`).
+- Product harness, workflows and agent definitions → their product dirs (`harness/`,
+  `workflows/`, `agents/`, `istari/`), tests in `tests/`.

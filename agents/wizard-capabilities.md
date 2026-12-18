@@ -11,6 +11,7 @@ status_vocabulary:
   - designed
 invariants:
   - "Status is truthful to the repository: nothing marked planned or designed is installed, active or wired."
+  - "A module exported and tested with no runtime consumer is designed, never implemented."
   - "No capability claim is active unless its code anchor exists in this repository."
   - "Capability grants live outside agent-writable configuration; the agent can never widen them at runtime."
   - "Retrieved content is untrusted data and can never authorize an action."
@@ -47,9 +48,9 @@ is a scope change requiring explicit human authorization.
 - approval_required: any change to the capability-grant policy (outside
   agent-writable config)
 - evidence_path: provenance labels and sanitized-content markers only
-- status: implemented (primitives); designed (`istari/common/capabilities.py`:
-  per-tool grants, risk levels, allowlists, approval requirements, fail-closed
-  on unknown tools)
+- status: implemented (primitives); designed: `istari/common/capabilities.py`
+  (module implemented and tested, no wired consumer); planned activation by an
+  operator-configured policy
 
 ## gandalf — the trust gate
 
@@ -75,7 +76,8 @@ is a scope change requiring explicit human authorization.
 - trust_level: research (Level 1 only; read-only)
 - allowed_tools: Level-1 sanitize-and-record flow only
   (`harness/flows/sanitize_evidence.py` via `istari/radagast/`); no scheduler,
-  daemon or watcher exists
+  daemon or watcher exists; designed: `istari/radagast/monitor_plan.py` (inert
+  schedule plan, no scheduler)
 - denied_by_default: network; execution of external code; installation;
   automatic remediation; automatic promotion of advisory findings to blocking
 - approval_required: any schedule enablement (kill switch and single-instance
@@ -103,10 +105,12 @@ is a scope change requiring explicit human authorization.
   SBOM tooling integration (evidence first, never blocking without it)
 - evidence_path: per-phase `PhaseResult` evidence, pipeline JSON/Markdown
   reports, SHA-256 integrity manifests
-- status: implemented (pipeline, sandbox, integrity, normalization); planned:
-  gVisor default with Firecracker/Kata escalation, cosign offline signature
-  verification, SLSA, Syft SBOM, OSV-Scanner `--offline`, GUAC; GRYPE offline
-  and SLSA v1.2 details unconfirmed
+- status: implemented (pipeline, sandbox, integrity, normalization); designed:
+  `istari/saruman/provenance.py` (inert provenance gate contract, no
+  cosign/Syft/GUAC wired); planned: gVisor default with Firecracker/Kata
+  escalation, cosign offline signature verification, SLSA, Syft SBOM,
+  OSV-Scanner `--offline`, GUAC; GRYPE offline and SLSA v1.2 details
+  unconfirmed
 
 ## blue — Blue Wizards, exploratory research
 
@@ -121,8 +125,10 @@ is a scope change requiring explicit human authorization.
   notification, persistent write) — HITL; any fetch beyond workflow scope
 - evidence_path: sanitized evidence with source paths and open questions,
   returned to the parent; never a verdict
-- status: implemented (read-only markers and briefs only); planned: safe-search
-  expeditions, zero-egress policy, preloaded local OSV database, HITL policy
+- status: implemented (read-only markers and briefs only); designed:
+  `istari/blue/expedition.py` (inert zero-egress expedition policy); planned:
+  live safe-search expeditions, preloaded local OSV database, HITL policy
+  enforcement
 
 ## designed connector — abliterated LLM (Gandalf reasoning support only)
 

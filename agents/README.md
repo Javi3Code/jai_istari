@@ -2,8 +2,10 @@
 
 Owns the agent/subagent definitions as bounded markdown task briefs. The roster serves the
 `jai_istari` (Istari) security-agent system: the orchestrator plays the Gandalf trust-gate
-role, while the Radagast (scheduled monitoring), Saruman (build/provenance) and Blue Wizards
-(exploratory research) roles are planned, not built.
+role; Radagast (scheduled monitoring), Saruman (acquisition and supply chain) and the Blue
+Wizards (exploratory research) have implemented facades under `istari/` with designed-inert
+modules; their schedulers, provenance tooling and live expeditions are planned.
+`wizard-capabilities.md` is the canonical status manifest.
 
 ## Contract
 
@@ -33,3 +35,4 @@ into instructions.
 - `candidate-explorer.md` — the read-only explorer brief.
 - `independent-verifier.md` — the independent verification brief.
 - `orchestrator.md` — the parent/orchestrator brief.
+- `wizard-capabilities.md` — canonical capability/status manifest (read-only reference).
