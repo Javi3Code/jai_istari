@@ -72,7 +72,9 @@ Product directories (created):
 - `istari/` — wizard facade package (`gandalf/`, `radagast/`, `saruman/`, `blue/`,
   `common/`, `llm/`); thin re-exports plus designed-inert modules
   (`radagast/monitor_plan.py`, `saruman/provenance.py`, `blue/expedition.py`,
-  `common/capabilities.py`, `llm/abliterated.py` — `designed`, no wired consumer).
+  `llm/abliterated.py` — `designed`, no wired consumer; `common/capabilities.py` —
+  `designed`, deny-only wiring point available in phase 5, no policy loaded by
+  default).
 - `tests/` — package tests.
 - `workflows/` — the agent workflow definitions (vendor-neutral markdown +
   frontmatter).

@@ -50,8 +50,9 @@ is a scope change requiring explicit human authorization.
 - evidence_path: provenance labels and sanitized-content markers only
 - status: implemented (primitives); designed: `istari/common/capabilities.py`
   (exists and tested by `tests/test_istari_capabilities.py`, 39 test methods;
-  no wired consumer — designed, never implemented); planned activation by an
-  operator-configured policy
+  deny-only wiring point available in phase 5, no policy loaded by default —
+  designed, never implemented); planned activation by an operator-configured
+  policy
 
 ## gandalf — the trust gate
 
