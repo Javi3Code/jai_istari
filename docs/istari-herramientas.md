@@ -49,7 +49,13 @@ Anclas verificadas en el código de este repositorio (`verified`):
   datos no confiables.
 - **Protocolo de 9 fases**: `harness/deterministic/phases.py` y
   `harness/deterministic/pipeline.py`.
-- **Fachadas de mago**: `istari/` (`gandalf/`, `radagast/`, `saruman/`, `blue/`, `common/`) — reexportaciones finas del harness (`verified`); módulos diseñados inertes: `istari/radagast/monitor_plan.py`, `istari/saruman/provenance.py`, `istari/blue/expedition.py` (sin scheduler, sin tooling de procedencia, sin expediciones).
+- **Fachadas de mago**: `istari/` (`gandalf/`, `radagast/`, `saruman/`, `blue/`,
+  `common/`) — reexportaciones finas del harness (`verified`); módulos diseñados
+  inertes (`diseñado`, sin consumidor cableado): `istari/radagast/monitor_plan.py`,
+  `istari/saruman/provenance.py`, `istari/blue/expedition.py`,
+  `istari/common/capabilities.py` y `istari/llm/abliterated.py` (sin scheduler,
+  sin tooling de procedencia, sin expediciones, sin política cableada, conector
+  sin activación).
 
 El plan de esta sección extiende esa línea base; no la sustituye.
 

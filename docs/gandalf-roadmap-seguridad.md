@@ -17,8 +17,10 @@ date: 2026-12-16
 >
 > Identidad: el repositorio es `jai_istari`, el sistema de agentes Istari. Gandalf
 > (la puerta de confianza, trust gate) es la parte implementada hoy; Radagast
-> (monitorización programada), Saruman (build/procedencia) y los Magos Azules
-> (investigación exploratoria) tienen fachada implementada en `istari/` con módulos diseñados inertes; sus schedulers, tooling de procedencia y expediciones en vivo están planificados.
+> (monitorización programada), Saruman (adquisición y cadena de suministro) y los
+> Magos Azules (investigación exploratoria) tienen fachada implementada en
+> `istari/` con módulos diseñados inertes; sus schedulers, tooling de procedencia
+> y expediciones en vivo están planificados.
 
 ## 1. Estado actual (línea base verificada)
 

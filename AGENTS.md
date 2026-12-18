@@ -70,8 +70,9 @@ Product directories (created):
   (`harness/probabilistic/`), the evidence flows (`harness/flows/`) and recorded
   evidence (`harness/evidence/`).
 - `istari/` — wizard facade package (`gandalf/`, `radagast/`, `saruman/`, `blue/`,
-  `common/`, `llm/`); thin re-exports plus designed-inert modules (`monitor_plan.py`,
-  `provenance.py`, `expedition.py`).
+  `common/`, `llm/`); thin re-exports plus designed-inert modules
+  (`radagast/monitor_plan.py`, `saruman/provenance.py`, `blue/expedition.py`,
+  `common/capabilities.py`, `llm/abliterated.py` — `designed`, no wired consumer).
 - `tests/` — package tests.
 - `workflows/` — the agent workflow definitions (vendor-neutral markdown +
   frontmatter).

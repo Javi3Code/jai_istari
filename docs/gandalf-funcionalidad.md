@@ -7,8 +7,10 @@
 >
 > Identidad: el repositorio pasa a llamarse `jai_istari`, el sistema de agentes
 > Istari. Gandalf es la puerta de confianza (trust gate) del sistema; Radagast
-> (monitorización programada), Saruman (build/procedencia) y los Magos Azules
-> (investigación exploratoria) tienen fachada implementada en `istari/` con módulos diseñados inertes; sus schedulers, tooling de procedencia y expediciones en vivo están planificados.
+> (monitorización programada), Saruman (adquisición y cadena de suministro) y los
+> Magos Azules (investigación exploratoria) tienen fachada implementada en
+> `istari/` con módulos diseñados inertes; sus schedulers, tooling de procedencia
+> y expediciones en vivo están planificados.
 
 ## 1. En una frase
 
@@ -18,7 +20,9 @@ repositorios GitHub bajo una arquitectura zero-trust, con un harness determinist
 de nueve fases, una capa probabilística que marca el contenido externo como no
 confiable, y workflows y definiciones de agentes portables en markdown neutro
 respecto al vendor. Gandalf — la puerta de confianza determinista del sistema —
-es hoy la parte implementada; el resto de los magos tiene fachada implementada en `istari/` con módulos diseñados inertes; sus schedulers, tooling de procedencia y expediciones en vivo están planificados.
+es hoy la parte implementada; el resto de los magos tiene fachada implementada
+en `istari/` con módulos diseñados inertes; sus schedulers, tooling de
+procedencia y expediciones en vivo están planificados.
 
 ## 2. Los dos niveles de confianza y la frontera de confianza
 
