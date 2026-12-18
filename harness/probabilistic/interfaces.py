@@ -68,3 +68,17 @@ class SecurityGate(Protocol):
 
     def evaluate(self, evidence: GateEvidence) -> GateDecision:
         ...
+
+
+@runtime_checkable
+class CapabilityEvaluator(Protocol):
+    """Duck-typed capability policy evaluator; the harness never imports the policy."""
+
+    def evaluate(
+        self,
+        wizard: str,
+        tool: str,
+        approval_token: object = None,
+        resource: object = None,
+    ) -> object:
+        ...
