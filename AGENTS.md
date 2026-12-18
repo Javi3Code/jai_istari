@@ -91,6 +91,15 @@ Product directories (created):
 Capability suites are brought in or built as needed; testing happens in agentic flows with an
 isolated sandbox.
 
+Run the full suite with Python's standard library (no pytest dependency):
+
+```bash
+PYTHONPATH=. python3 -m unittest discover -s tests -t tests -v
+python3 -m unittest discover -s harness -t . -v
+```
+
+Observed baseline on Python 3.15.2: 120 tests in `tests/` and 342 in `harness/` (462 total), all passing. The `-t tests` form is required because `tests/` has no `__init__.py`; use `-t .` for `harness/`.
+
 ## Language split
 
 | Surface | Language |
