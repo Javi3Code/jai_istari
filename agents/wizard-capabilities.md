@@ -49,7 +49,8 @@ is a scope change requiring explicit human authorization.
   agent-writable config)
 - evidence_path: provenance labels and sanitized-content markers only
 - status: implemented (primitives); designed: `istari/common/capabilities.py`
-  (module implemented and tested, no wired consumer); planned activation by an
+  (exists and tested by `tests/test_istari_capabilities.py`, 39 test methods;
+  no wired consumer — designed, never implemented); planned activation by an
   operator-configured policy
 
 ## gandalf — the trust gate
@@ -133,6 +134,8 @@ is a scope change requiring explicit human authorization.
 ## designed connector — abliterated LLM (Gandalf reasoning support only)
 
 - trust_level: research (data only; no authority)
+- code anchor: `istari/llm/abliterated.py` (designed module, no runtime
+  consumer; `tests/test_istari_llm.py`)
 - allowed_tools: none — operator-provided callable only; the connector never
   loads models and never makes network calls by itself
 - denied_by_default: tool authority; verdict influence; self-activation;
