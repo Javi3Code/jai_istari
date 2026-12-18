@@ -645,6 +645,41 @@ def _scan_summary(scan: Any) -> dict:
     }
 
 
+def _capability_outcome(ctx: PipelineContext) -> tuple[bool, list] | None:
+    """Evaluate the optional capability request; deny-only and fail closed.
+
+    Returns ``None`` when either the policy or the request is absent, so the
+    phase-5 result and evidence stay byte-identical to the unwired adapter.
+    """
+    policy = getattr(ctx, "capability_policy", None)
+    request = getattr(ctx, "capability_request", None)
+    if policy is None or request is None:
+        return None
+    try:
+        from harness.gate.capability_check import check_capability
+
+        capability_decision = check_capability(
+            policy,
+            getattr(request, "wizard", None),
+            getattr(request, "tool", None),
+            resource=getattr(request, "resource", None),
+            approval_token=getattr(request, "approval_token", None),
+        )
+        capability_allow = getattr(capability_decision, "allow", False) is True
+        capability_reasons = [
+            json_safe(reason)
+            for reason in (getattr(capability_decision, "reasons", ()) or ())
+        ]
+    except Exception as exc:  # noqa: BLE001 - fail closed on any check failure
+        capability_allow = False
+        capability_reasons = [
+            f"capability: check failed: {type(exc).__name__}: {exc}"
+        ]
+    if not capability_allow and not capability_reasons:
+        capability_reasons = ["capability: denied without reason"]
+    return (capability_allow, capability_reasons)
+
+
 def adapter_static_scan(ctx: PipelineContext) -> PhaseResult:
     root_value = (ctx.evidence.get("download") or {}).get("root") or (
         ctx.evidence.get("inspect") or {}
@@ -710,12 +745,23 @@ def adapter_static_scan(ctx: PipelineContext) -> PhaseResult:
                 "analysis_completed": False,
             },
         )
+    capability = _capability_outcome(ctx)
+    if capability is not None:
+        capability_allow, capability_reasons = capability
+        allow = allow and capability_allow
+        if not capability_allow:
+            reasons.extend(capability_reasons)
     evidence = {
         "root": str(root),
         "scanners": summaries,
         "gate": {"allow": allow, "reasons": reasons},
         "analysis_completed": True,
     }
+    if capability is not None:
+        evidence["capability"] = {
+            "allow": capability[0],
+            "reasons": capability[1],
+        }
     if not allow:
         evidence["error"] = "security gate denied"
     return _result(5, allow, evidence)

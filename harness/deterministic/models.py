@@ -86,7 +86,19 @@ class PipelineResult:
 
 
 @dataclass
+class CapabilityRequest:
+    """Optional capability request evaluated by the deny-only capability check."""
+
+    wizard: str
+    tool: str
+    resource: str | None = None
+    approval_token: str | None = None
+
+
+@dataclass
 class PipelineContext:
     candidate: Candidate
     workdir: Path
     evidence: dict = field(default_factory=dict)
+    capability_policy: object | None = None
+    capability_request: CapabilityRequest | None = None
