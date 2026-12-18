@@ -39,9 +39,11 @@ Las concesiones de capacidad (red, escritura, ejecución, herramientas) se
 declaran en configuración que **el propio agente no puede escribir ni ampliar**
 (`documented`, alineado con OWASP AI Agent Security Cheat Sheet y MCP Tools
 spec, registradas en la entrada L2 de la spec). La política de concesiones
-compartida vive en `istari/common/capabilities.py` — estado `diseñado` en esta
-iteración (ver sección 6): concesiones por herramienta, niveles de riesgo,
-allowlists, requisitos de aprobación y **fallo cerrado ante herramientas
+compartida vive en `istari/common/capabilities.py` — módulo `implementado` y
+probado (`tests/test_istari_capabilities.py`), exportado por `istari/common/`,
+pero **sin consumidor cableado** en ninguna ruta de ejecución: su efecto
+operativo es `diseñado` (ver sección 6). Concesiones por herramienta, niveles de
+riesgo, allowlists, requisitos de aprobación y **fallo cerrado ante herramientas
 desconocidas**. Ningún mago puede ampliar sus propias concesiones en tiempo de
 ejecución; cualquier ampliación es un cambio de alcance que requiere decisión
 humana.
@@ -139,6 +141,7 @@ humana.
 - **No existe scheduler, daemon ni watcher**: el propio módulo lo declara en
   `planned_monitoring` (`status: planned`, `implemented: False`). La
   monitorización continua está **planificada, no implementada**.
+- **Plan diseñado (inerte)**: `istari/radagast/monitor_plan.py` (`MonitorSchedule`, `LocalSignal`, `build_monitoring_plan`, `describe`) — `diseñado`: valida entradas y devuelve un plan determinista; sin scheduler, sin proceso vigilado, sin red, sin lectura de archivos al importar.
 
 ### 2.2 Capacidad requerida (lo que debe disponer)
 
@@ -212,6 +215,7 @@ humana.
   normalización de informes de escáner con jq/yq (`harness/flows/normalize_report.py`).
 - **Fachada de importación**: `istari/saruman/` reexporta pipeline, integridad
   y normalización sin reimplementar nada.
+- **Contrato diseñado (inerte)**: `istari/saruman/provenance.py` (`Artifact`, `ProvenanceRecord`, `evaluate_provenance`) — `diseñado`: valida sha256/SLSA y decide sobre el registro que recibe; no verifica firmas ni invoca cosign/Syft/GUAC.
 
 ### 3.2 Capacidad requerida (lo que debe disponer)
 
@@ -281,6 +285,7 @@ humana.
   `workflows/level-1-research.md`). **No existe punto de entrada Python**
   (`PYTHON_ENTRY_POINT = None`): las expediciones existen solo como briefs
   markdown acotados. No se inventa ningún shim.
+- **Política diseñada (inerte)**: `istari/blue/expedition.py` (`ExpeditionScope`, `build_expedition_plan`, `evaluate_request`) — `diseñado`: egreso `none`, solo lectura, plan `executed=False`; no ejecuta ninguna expedición y `PYTHON_ENTRY_POINT` sigue en `None`.
 
 ### 4.2 Capacidad requerida (lo que debe disponer)
 
@@ -401,9 +406,9 @@ sistema.
 - `istari/common/capabilities.py` — política de concesiones compartida:
   concesiones por herramienta, niveles de riesgo, allowlists, requisitos de
   aprobación, fuente de política **fuera de la configuración escribible del
-  agente** y **fallo cerrado ante herramientas desconocidas**. Estado
-  `diseñado` en esta iteración (pieza A de la spec); su implementación se
-  registra en la propia pieza, no aquí.
+  agente** y **fallo cerrado ante herramientas desconocidas**. Estado: módulo
+  `implementado` con 25 pruebas (`tests/test_istari_capabilities.py`); **sin
+  consumidor cableado**, por lo que su efecto es `diseñado`.
 
 ### 6.4 Concesiones, señales, evidencia y escalada
 
@@ -428,10 +433,10 @@ sistema.
 | Mago / pieza | Estado hoy | Piezas futuras |
 | --- | --- | --- |
 | Gandalf | `implementado` (gate determinista, escáneres, integridad, advisory) | LlamaFirewall, suite red-team, conector abliterated (`diseñado`) |
-| Radagast | `implementado` solo flujo Nivel 1 sanitize-and-record; **sin scheduler** | Piloto P2 programado, eBPF, Sigma/DRL-1.1, ATT&CK offline, Suricata |
-| Saruman | `implementado` pipeline 9 fases, sandbox, integridad, normalización; **sin procedencia/SBOM** | gVisor/Firecracker, cosign, SLSA, Syft, OSV offline, GUAC |
-| Magos Azules | `implementado` solo marcadores read-only y briefs; **sin expediciones implementadas** | Política cero-egreso, base OSV precargada, HITL |
-| `common` | `implementado` primitivas + `provenance` (etiquetas) | `capabilities.py` (`diseñado`): concesiones, fallo cerrado |
+| Radagast | `implementado` solo flujo Nivel 1 sanitize-and-record; **sin scheduler**; módulo diseñado inerte `istari/radagast/monitor_plan.py` | Piloto P2 programado, eBPF, Sigma/DRL-1.1, ATT&CK offline, Suricata |
+| Saruman | `implementado` pipeline 9 fases, sandbox, integridad, normalización; **sin procedencia/SBOM**; módulo diseñado inerte `istari/saruman/provenance.py` | gVisor/Firecracker, cosign, SLSA, Syft, OSV offline, GUAC |
+| Magos Azules | `implementado` solo marcadores read-only y briefs; **sin expediciones implementadas**; módulo diseñado inerte `istari/blue/expedition.py` | Política cero-egreso, base OSV precargada, HITL |
+| `common` | `implementado` primitivas + `provenance` (etiquetas) | `capabilities.py`: módulo implementado sin consumidor cableado; activación por política del operador (`planificado`) |
 | Conector abliterated | `diseñado`, inerte por defecto | Activación solo por operador; sin autoridad |
 
 Todo elemento marcado `planificado` o `diseñado` requiere autorización

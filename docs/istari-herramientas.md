@@ -49,6 +49,7 @@ Anclas verificadas en el código de este repositorio (`verified`):
   datos no confiables.
 - **Protocolo de 9 fases**: `harness/deterministic/phases.py` y
   `harness/deterministic/pipeline.py`.
+- **Fachadas de mago**: `istari/` (`gandalf/`, `radagast/`, `saruman/`, `blue/`, `common/`) — reexportaciones finas del harness (`verified`); módulos diseñados inertes: `istari/radagast/monitor_plan.py`, `istari/saruman/provenance.py`, `istari/blue/expedition.py` (sin scheduler, sin tooling de procedencia, sin expediciones).
 
 El plan de esta sección extiende esa línea base; no la sustituye.
 
@@ -152,6 +153,7 @@ Objetivo: reforzar las fases 4–9 del protocolo determinista. Todo
   de datos precargada, sin consultar el servicio en línea.
 - **GUAC**: grafo de evidencia de cadena de suministro que une SBOM,
   procedencia y vulnerabilidades como artefacto consultable.
+- **Contrato diseñado inerte**: `istari/saruman/provenance.py` fija la forma del registro y la decisión determinista; ninguna herramienta de §5.2 está instalada ni cableada (`verified`).
 
 ### 5.3 No confirmado (`documented` como vacío)
 
@@ -177,6 +179,7 @@ privilegio posible. Todo `planificado` / `inferred` (diseño de política):
 - **HITL para efectos secundarios**: cualquier efecto observable fuera del
   sandbox (publicación, notificación, escritura persistente) requiere
   aprobación humana explícita.
+- **Política diseñada inerte**: `istari/blue/expedition.py` fija alcance relativo, egreso `none` y HITL por defecto; no ejecuta expediciones (`verified`).
 
 ## 7. No hacer (excluyentes)
 
