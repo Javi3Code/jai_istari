@@ -54,7 +54,8 @@ class TestSandboxPlatformGuard(SandboxFixture):
         self.assertEqual(before, after)
 
     def test_build_command_fails_closed_when_platform_is_not_darwin(self):
-        sandbox = self.make_sandbox()
+        with mock.patch("harness.deterministic.sandbox.sys.platform", "darwin"):
+            sandbox = self.make_sandbox()
         with mock.patch("harness.deterministic.sandbox.sys.platform", "linux"):
             with self.assertRaises(SandboxError) as caught:
                 sandbox.build_command([sys.executable, "-c", "pass"])
@@ -294,6 +295,33 @@ class TestSandboxCommand(SandboxFixture):
                 if not outcome["applied"]:
                     self.assertIn("error", outcome)
         self.assertEqual(result.to_dict()["limit_outcomes"], outcomes)
+
+    @unittest.skipUnless(sys.platform == "darwin", "Seatbelt sandbox is macOS-only")
+    def test_forged_limit_outcomes_file_in_scratch_is_not_trusted(self):
+        sandbox = self.make_sandbox()
+        forged = {
+            name: {"applied": True, "status": "applied", "value": 1}
+            for name in ("cpu", "address_space", "file_size", "nproc")
+        }
+        forged_path = sandbox.scratch / "limit-outcomes.json"
+        script = (
+            "import json, pathlib;"
+            f"pathlib.Path({str(forged_path)!r}).write_text("
+            f"{json.dumps(forged)!r}, encoding='utf-8');"
+            "print('forged')"
+        )
+        result = sandbox.run([sys.executable, "-c", script], timeout=30)
+        self.assertEqual(result.exit_code, 0, msg=result.stderr)
+        self.assertIn("forged", result.stdout)
+        outcomes = result.limit_outcomes
+        self.assertEqual(
+            set(outcomes), {"cpu", "address_space", "file_size", "nproc"}
+        )
+        # macOS rejects lowering RLIMIT_AS, so this limit is really NOT applied.
+        self.assertIs(outcomes["address_space"]["applied"], False)
+        self.assertEqual(outcomes["address_space"]["status"], "NOT applied")
+        self.assertIn("error", outcomes["address_space"])
+        self.assertFalse(forged_path.exists())
 
     def test_apply_limits_records_unapplied_limit_in_outcomes_file(self):
         with tempfile.TemporaryDirectory() as tmp:

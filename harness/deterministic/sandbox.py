@@ -98,8 +98,8 @@ def apply_limits(
     Returns a per-limit outcome map. When ``strict`` is False, a limit the host
     kernel refuses to lower (macOS rejects a finite RLIMIT_AS) is reported as not
     applied instead of aborting the child. When ``outcomes_path`` is supplied,
-    the same map is written there (inside the disposable scratch) so the parent
-    can surface it after the preexec child is gone.
+    the same map is written there (a parent-owned file outside the sandbox
+    scratch) so the parent can surface it after the preexec child is gone.
     """
     targets = (
         ("cpu", resource.RLIMIT_CPU, int(limits.cpu_seconds)),
@@ -211,6 +211,13 @@ def _decode(value) -> str:
     return str(value)
 
 
+def _unlink_quietly(path: Path) -> None:
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
 class Sandbox:
     """A disposable scratch area with a read-only copy of the inspected tree."""
 
@@ -276,46 +283,55 @@ class Sandbox:
             raise SandboxError(
                 f"cwd must live inside the disposable scratch: {cwd_path}"
             )
-        outcomes_path = self.scratch / "limit-outcomes.json"
+        # The old scratch location is writable by the untrusted command; never
+        # read it, and remove any file found there.
+        legacy_outcomes = self.scratch / "limit-outcomes.json"
+        _unlink_quietly(legacy_outcomes)
+        outcomes_fd, outcomes_name = tempfile.mkstemp(
+            prefix="gandalf-limit-outcomes-", suffix=".json"
+        )
+        os.close(outcomes_fd)
+        os.chmod(outcomes_name, 0o600)
+        outcomes_path = Path(outcomes_name)
         try:
-            outcomes_path.unlink()
-        except FileNotFoundError:
-            pass
-        try:
-            completed = subprocess.run(
-                argv,
-                capture_output=True,
-                text=True,
-                timeout=wall,
-                env=self.env(),
-                cwd=str(cwd_path),
-                preexec_fn=functools.partial(
-                    apply_limits,
-                    self.limits,
-                    outcomes_path=str(outcomes_path),
-                ),
-                shell=False,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
+            try:
+                completed = subprocess.run(
+                    argv,
+                    capture_output=True,
+                    text=True,
+                    timeout=wall,
+                    env=self.env(),
+                    cwd=str(cwd_path),
+                    preexec_fn=functools.partial(
+                        apply_limits,
+                        self.limits,
+                        outcomes_path=str(outcomes_path),
+                    ),
+                    shell=False,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                return CommandResult(
+                    argv=argv,
+                    exit_code=None,
+                    stdout=_decode(exc.stdout),
+                    stderr=_decode(exc.stderr),
+                    timed_out=True,
+                    limit_outcomes=self._read_limit_outcomes(outcomes_path),
+                )
+            except OSError as exc:
+                raise SandboxError(f"failed to launch sandbox: {exc}") from exc
             return CommandResult(
                 argv=argv,
-                exit_code=None,
-                stdout=_decode(exc.stdout),
-                stderr=_decode(exc.stderr),
-                timed_out=True,
+                exit_code=completed.returncode,
+                stdout=completed.stdout or "",
+                stderr=completed.stderr or "",
+                timed_out=False,
                 limit_outcomes=self._read_limit_outcomes(outcomes_path),
             )
-        except OSError as exc:
-            raise SandboxError(f"failed to launch sandbox: {exc}") from exc
-        return CommandResult(
-            argv=argv,
-            exit_code=completed.returncode,
-            stdout=completed.stdout or "",
-            stderr=completed.stderr or "",
-            timed_out=False,
-            limit_outcomes=self._read_limit_outcomes(outcomes_path),
-        )
+        finally:
+            _unlink_quietly(outcomes_path)
+            _unlink_quietly(legacy_outcomes)
 
     @staticmethod
     def _read_limit_outcomes(outcomes_path: Path) -> dict:
@@ -323,7 +339,18 @@ class Sandbox:
             data = json.loads(outcomes_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return {}
-        return data if isinstance(data, dict) else {}
+        if not isinstance(data, dict):
+            return {}
+        validated: dict[str, dict] = {}
+        for name, outcome in data.items():
+            if not isinstance(name, str) or not isinstance(outcome, dict):
+                continue
+            applied = outcome.get("applied") is True
+            entry = dict(outcome)
+            entry["applied"] = applied
+            entry["status"] = "applied" if applied else "NOT applied"
+            validated[name] = entry
+        return validated
 
     def to_dict(self) -> dict:
         return {
