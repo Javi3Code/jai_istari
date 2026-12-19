@@ -13,6 +13,8 @@ from harness.gate.integrity import (
     sha256_tree,
     verify_manifest,
 )
+from harness.gate.security_gate import evaluate_gate
+from harness.probabilistic.interfaces import GateEvidence
 
 EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 ABC_SHA256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
@@ -77,6 +79,125 @@ class VerifyManifestTests(unittest.TestCase):
                     f"missing.txt: missing (expected {EMPTY_SHA256})",
                     "extra.txt: unexpected file not in manifest",
                 ],
+            )
+
+
+def _write_chain_tree(root: Path) -> None:
+    """Write a small evidence -> report artifact tree to hash and verify."""
+    (root / "evidence").mkdir(parents=True)
+    (root / "report").mkdir()
+    (root / "evidence" / "phase4.json").write_bytes(
+        b'{"phase": 4, "executed": false}\n'
+    )
+    (root / "evidence" / "raw_scan.json").write_bytes(
+        b'{"scanner": "semgrep", "findings": []}\n'
+    )
+    (root / "report" / "summary.md").write_bytes(
+        b"# Inspection report\n\nverdict: clean\n"
+    )
+
+
+def _gate_decision(manifest, mismatches):
+    """Feed manifest and mismatches into the gate as inspection evidence."""
+    inspection = {
+        "sha256_manifest": dict(manifest),
+        "install_scripts": [],
+        "hooks": [],
+        "binaries": [],
+        "symlinks": [],
+        "path_traversal": [],
+        "integrity_mismatches": list(mismatches),
+    }
+    return evaluate_gate(
+        GateEvidence(inspection=inspection, scans=(), dependencies={})
+    )
+
+
+class EvidenceReportManifestChainTests(unittest.TestCase):
+    """Evidence -> report -> manifest chain detects a tampered intermediate artifact."""
+
+    def test_clean_chain_produces_no_mismatches_and_allows_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_chain_tree(root)
+            manifest = sha256_tree(root)
+            self.assertEqual(
+                list(manifest),
+                [
+                    "evidence/phase4.json",
+                    "evidence/raw_scan.json",
+                    "report/summary.md",
+                ],
+            )
+            mismatches = verify_manifest(root, manifest)
+            self.assertEqual(mismatches, [])
+            decision = _gate_decision(manifest, mismatches)
+            self.assertTrue(decision.allow, decision.reasons)
+            self.assertEqual(decision.reasons, ())
+
+    def test_changed_artifact_reports_hash_mismatch_and_denies_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_chain_tree(root)
+            manifest = sha256_tree(root)
+            target = root / "report" / "summary.md"
+            original = target.read_bytes()
+            # Change exactly one byte of the intermediate artifact.
+            target.write_bytes(original[:-1] + bytes([original[-1] ^ 0x01]))
+            expected_mismatch = (
+                "report/summary.md: hash mismatch "
+                f"(expected {manifest['report/summary.md']}, "
+                f"got {sha256_file(target)})"
+            )
+            mismatches = verify_manifest(root, manifest)
+            self.assertEqual(mismatches, [expected_mismatch])
+            decision = _gate_decision(manifest, mismatches)
+            self.assertFalse(decision.allow)
+            self.assertEqual(len(decision.reasons), 1)
+            self.assertIn("integrity mismatches", decision.reasons[0])
+            self.assertIn(
+                "report/summary.md: hash mismatch", decision.reasons[0]
+            )
+
+    def test_added_artifact_reports_unexpected_file_and_denies_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_chain_tree(root)
+            manifest = sha256_tree(root)
+            (root / "evidence" / "injected.json").write_bytes(
+                b'{"injected": true}\n'
+            )
+            expected_mismatch = (
+                "evidence/injected.json: unexpected file not in manifest"
+            )
+            mismatches = verify_manifest(root, manifest)
+            self.assertEqual(mismatches, [expected_mismatch])
+            decision = _gate_decision(manifest, mismatches)
+            self.assertFalse(decision.allow)
+            self.assertEqual(len(decision.reasons), 1)
+            self.assertIn(
+                "integrity mismatches", decision.reasons[0]
+            )
+            self.assertIn(expected_mismatch, decision.reasons[0])
+
+    def test_deleted_artifact_reports_missing_file_and_denies_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_chain_tree(root)
+            manifest = sha256_tree(root)
+            (root / "evidence" / "raw_scan.json").unlink()
+            expected_mismatch = (
+                "evidence/raw_scan.json: missing "
+                f"(expected {manifest['evidence/raw_scan.json']})"
+            )
+            mismatches = verify_manifest(root, manifest)
+            self.assertEqual(mismatches, [expected_mismatch])
+            decision = _gate_decision(manifest, mismatches)
+            self.assertFalse(decision.allow)
+            self.assertEqual(len(decision.reasons), 1)
+            self.assertIn("integrity mismatches", decision.reasons[0])
+            self.assertIn(
+                "evidence/raw_scan.json: missing", decision.reasons[0]
             )
 
 

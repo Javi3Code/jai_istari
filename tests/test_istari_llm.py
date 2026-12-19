@@ -10,14 +10,28 @@ from __future__ import annotations
 
 import ast
 import importlib
+import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ABLITERATED_SOURCE = REPO_ROOT / "istari" / "llm" / "abliterated.py"
+CONNECTOR_MODULE = "istari.llm.abliterated"
+FACTORY_NAME = "AbliteratedLLMAdapter"
+CONNECTOR_EXPORTS = frozenset(
+    {
+        FACTORY_NAME,
+        "abliterated",
+        "LLMResult",
+        "ConnectorDisabled",
+        "CONNECTOR_NAME",
+        "CONNECTOR_STATUS",
+    }
+)
 
 # Modules whose import would mean network, process or environment access.
 FORBIDDEN_IMPORTS = frozenset(
@@ -37,12 +51,17 @@ class _Forbidden:
         raise AssertionError(f"{self.label} invoked during istari.llm import")
 
 
-def _fresh_import(module_name: str):
-    """Import ``module_name`` fresh, with no process/thread side effects."""
+def _fresh_import_snapshot(module_name: str):
+    """Import ``module_name`` fresh; return (module, loaded istari.llm modules).
+
+    Network, subprocess and thread side effects during import fail loudly.
+    """
     popen_guard = _Forbidden("subprocess.Popen")
     thread_guard = _Forbidden("threading.Thread.start")
+    socket_guard = _Forbidden("socket.socket")
     original_popen = subprocess.Popen
     original_start = threading.Thread.start
+    original_socket = socket.socket
     saved = {
         name: mod
         for name, mod in sys.modules.items()
@@ -53,10 +72,17 @@ def _fresh_import(module_name: str):
             del sys.modules[name]
         subprocess.Popen = popen_guard
         threading.Thread.start = thread_guard
+        socket.socket = socket_guard
         module = importlib.import_module(module_name)
+        snapshot = {
+            name: mod
+            for name, mod in sys.modules.items()
+            if name == "istari.llm" or name.startswith("istari.llm.")
+        }
     finally:
         subprocess.Popen = original_popen
         threading.Thread.start = original_start
+        socket.socket = original_socket
         for name in [
             name
             for name in sys.modules
@@ -66,7 +92,104 @@ def _fresh_import(module_name: str):
         sys.modules.update(saved)
     assert popen_guard.calls == 0, "import started a subprocess"
     assert thread_guard.calls == 0, "import started a thread"
+    assert socket_guard.calls == 0, "import opened a network socket"
+    return module, snapshot
+
+
+def _fresh_import(module_name: str):
+    """Import ``module_name`` fresh, with no process/thread/network side effects."""
+    module, _snapshot = _fresh_import_snapshot(module_name)
     return module
+
+
+def _import_target(call: ast.Call):
+    """Return the literal string target of __import__/import_module, if any."""
+    if not call.args:
+        return None
+    first = call.args[0]
+    if isinstance(first, ast.Constant) and isinstance(first.value, str):
+        return first.value
+    return None
+
+
+def _scan_runtime_consumers(root: Path) -> list[str]:
+    """AST-scan harness/** and istari/** for runtime connector consumers.
+
+    ``istari/llm/__init__.py`` is the allowed re-export and the connector module
+    itself is skipped. Any import of ``istari.llm.abliterated`` or call to its
+    factory from another module is reported.
+    """
+    excluded = {
+        (root / "istari" / "llm" / "__init__.py").resolve(),
+        (root / "istari" / "llm" / "abliterated.py").resolve(),
+    }
+    violations: list[str] = []
+    for package in ("harness", "istari"):
+        base = root / package
+        if not base.is_dir():
+            continue
+        for path in sorted(base.rglob("*.py")):
+            if path.resolve() in excluded:
+                continue
+            relative = path.relative_to(root).as_posix()
+            tree = ast.parse(
+                path.read_text(encoding="utf-8"), filename=str(path)
+            )
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        name = alias.name
+                        if name == CONNECTOR_MODULE or name.startswith(
+                            CONNECTOR_MODULE + "."
+                        ):
+                            violations.append(
+                                f"{relative}:{node.lineno}: imports {name}"
+                            )
+                elif isinstance(node, ast.ImportFrom):
+                    module = node.module or ""
+                    if module == CONNECTOR_MODULE or module.startswith(
+                        CONNECTOR_MODULE + "."
+                    ):
+                        violations.append(
+                            f"{relative}:{node.lineno}: imports from {module}"
+                        )
+                    elif module == "istari.llm":
+                        for alias in node.names:
+                            if alias.name in CONNECTOR_EXPORTS:
+                                violations.append(
+                                    f"{relative}:{node.lineno}: imports "
+                                    f"{alias.name} from istari.llm"
+                                )
+                elif isinstance(node, ast.Call):
+                    func = node.func
+                    if isinstance(func, ast.Name) and func.id == FACTORY_NAME:
+                        violations.append(
+                            f"{relative}:{node.lineno}: calls {FACTORY_NAME}"
+                        )
+                    elif (
+                        isinstance(func, ast.Attribute)
+                        and func.attr == FACTORY_NAME
+                    ):
+                        violations.append(
+                            f"{relative}:{node.lineno}: calls {FACTORY_NAME}"
+                        )
+                    elif (
+                        isinstance(func, ast.Name)
+                        and func.id in ("__import__", "import_module")
+                    ) or (
+                        isinstance(func, ast.Attribute)
+                        and func.attr == "import_module"
+                    ):
+                        target = _import_target(node)
+                        if target and (
+                            target == CONNECTOR_MODULE
+                            or target.startswith(CONNECTOR_MODULE + ".")
+                        ):
+                            violations.append(
+                                f"{relative}:{node.lineno}: dynamically "
+                                f"imports {target}"
+                            )
+    return violations
 
 
 class TestAbliteratedConnectorDisabledByDefault(unittest.TestCase):
@@ -312,6 +435,105 @@ class TestAbliteratedConnectorTamperRevalidation(unittest.TestCase):
         adapter._invoke = None
         with self.assertRaises(ConnectorDisabled):
             adapter.complete("hello")
+
+
+class TestAbliteratedConnectorNoRuntimeConsumer(unittest.TestCase):
+    """The designed connector must not be wired into any runtime module."""
+
+    def test_no_runtime_module_imports_or_calls_the_connector(self):
+        violations = _scan_runtime_consumers(REPO_ROOT)
+        self.assertEqual(
+            violations,
+            [],
+            f"runtime consumer of {CONNECTOR_MODULE} found: {violations}",
+        )
+
+    def test_scanner_detects_a_wired_consumer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "istari" / "radagast").mkdir(parents=True)
+            (root / "harness" / "flows").mkdir(parents=True)
+            (root / "istari" / "radagast" / "wired.py").write_text(
+                "from istari.llm.abliterated import AbliteratedLLMAdapter\n"
+                "adapter = AbliteratedLLMAdapter()\n",
+                encoding="utf-8",
+            )
+            (root / "harness" / "flows" / "wired.py").write_text(
+                "import istari.llm.abliterated as connector\n"
+                "connector.AbliteratedLLMAdapter()\n",
+                encoding="utf-8",
+            )
+            violations = _scan_runtime_consumers(root)
+            self.assertEqual(len(violations), 4, violations)
+            joined = "\n".join(violations)
+            self.assertIn("istari/radagast/wired.py", joined)
+            self.assertIn("harness/flows/wired.py", joined)
+
+    def test_importing_istari_llm_is_inert_and_leaves_gate_decisions_unchanged(
+        self,
+    ):
+        from harness.gate.security_gate import evaluate_gate
+        from harness.probabilistic.interfaces import GateEvidence
+
+        def decisions():
+            clean = evaluate_gate(
+                GateEvidence(
+                    inspection={
+                        "sha256_manifest": {"app.py": "0" * 64},
+                        "install_scripts": [],
+                        "hooks": [],
+                        "binaries": [],
+                        "symlinks": [],
+                        "path_traversal": [],
+                        "integrity_mismatches": [],
+                    },
+                    scans=(),
+                    dependencies={},
+                )
+            )
+            tampered = evaluate_gate(
+                GateEvidence(
+                    inspection={
+                        "sha256_manifest": {"app.py": "0" * 64},
+                        "install_scripts": [],
+                        "hooks": [],
+                        "binaries": [],
+                        "symlinks": [],
+                        "path_traversal": [],
+                        "integrity_mismatches": [
+                            "app.py: hash mismatch (expected 0, got 1)"
+                        ],
+                    },
+                    scans=(),
+                    dependencies={},
+                )
+            )
+            return clean, tampered
+
+        before = decisions()
+        self.assertTrue(before[0].allow)
+        self.assertFalse(before[1].allow)
+        _module, fresh_modules = _fresh_import_snapshot("istari.llm")
+        after = decisions()
+        # Importing istari.llm never changes gate decisions.
+        self.assertEqual(after, before)
+
+        # The re-export loads the connector module but creates no instance and
+        # leaves it inactive.
+        connector_module = fresh_modules.get(CONNECTOR_MODULE)
+        self.assertIsNotNone(connector_module)
+        adapter_cls = connector_module.AbliteratedLLMAdapter
+        for loaded in fresh_modules.values():
+            for name, value in vars(loaded).items():
+                self.assertNotIsInstance(
+                    value,
+                    adapter_cls,
+                    f"import-time connector instance "
+                    f"{loaded.__name__}.{name}",
+                )
+        adapter = adapter_cls()
+        self.assertFalse(adapter.active)
+        self.assertEqual(connector_module.CONNECTOR_STATUS, "designed")
 
 
 if __name__ == "__main__":
