@@ -177,9 +177,16 @@ humana.
   reexporta `harness/flows/sanitize_evidence.py` — sanitiza texto ya aportado
   por el caller (sin red, sin fetch), ejecuta las heurísticas advisory y
   registra evidencia Markdown.
-- **No existe scheduler, daemon ni watcher**: el propio módulo lo declara en
+- **Watch local de una pasada (implementado)**: `istari/radagast/watch.py`
+  (CLI `python3 -m istari.radagast watch`, pruebas
+  `tests/test_istari_radagast_watch.py`) — lectura de una sola pasada de
+  señales locales declaradas por el operador, con kill switch, lock atómico
+  de instancia única y evidencia Markdown sanitizada append-only; sin
+  daemon, sin scheduler, sin red, sin subprocess.
+- **No existe scheduler ni daemon**: el propio módulo lo declara en
   `planned_monitoring` (`status: planned`, `implemented: False`). La
-  monitorización continua está **planificada, no implementada**.
+  monitorización continua y la programación están **planificadas, no
+  implementadas**.
 - **Plan diseñado (inerte)**: `istari/radagast/monitor_plan.py` (`MonitorSchedule`, `LocalSignal`, `build_monitoring_plan`, `describe`) — `diseñado`: valida entradas y devuelve un plan determinista; sin scheduler, sin proceso vigilado, sin red, sin lectura de archivos al importar.
 
 ### 2.2 Capacidad requerida (lo que debe disponer)
@@ -218,8 +225,9 @@ humana.
 
 ### 2.6 Evidencia producida
 
-- Evidencia Markdown sanitizada del flujo Nivel 1 (hoy) y, en el piloto
-  planificado, hallazgos deterministas archivados con marca de tiempo y log de
+- Evidencia Markdown sanitizada del flujo Nivel 1 y los registros
+  append-only del watch de una pasada (hoy) y, en el piloto planificado,
+  hallazgos deterministas archivados con marca de tiempo y log de
   auditoría append-only (inicio/fin, alcance, hallazgos, señal de salida).
 
 ### 2.7 Regla de escalada
@@ -252,6 +260,12 @@ humana.
   reducción de riesgo, no aislamiento absoluto.
 - **Integridad y normalización**: SHA-256 (`harness/gate/integrity.py`) y
   normalización de informes de escáner con jq/yq (`harness/flows/normalize_report.py`).
+- **SBOM offline local (implementado)**: `istari/saruman/sbom.py` (CLI
+  `python3 -m istari.saruman sbom` y `python3 -m istari.saruman verify`,
+  pruebas `tests/test_istari_saruman_sbom.py`) — generación y verificación
+  deterministas de manifiesto/SBOM SHA-256 sobre archivos regulares (rutas
+  ordenadas, tamaños, digests); solo stdlib, sin red, sin invocar
+  cosign/Syft/GUAC y sin escribir nunca en el árbol verificado.
 - **Fachada de importación**: `istari/saruman/` reexporta pipeline, integridad
   y normalización sin reimplementar nada.
 - **Contrato diseñado (inerte)**: `istari/saruman/provenance.py` (`Artifact`, `ProvenanceRecord`, `evaluate_provenance`) — `diseñado`: valida sha256/SLSA y decide sobre el registro que recibe; no verifica firmas ni invoca cosign/Syft/GUAC.
@@ -272,8 +286,10 @@ humana.
   OSV-Scanner `--offline`, GUAC — `planificado`.
 - GRYPE offline y detalles de SLSA v1.2 — **sin confirmar**; permanecen
   abiertos (`documented` como vacío).
-- La fachada `istari/saruman/` lo declara explícitamente: la tooling de
-  procedencia/SBOM está registrada como extensión planificada; nada la invoca.
+- La fachada `istari/saruman/` lo declara explícitamente: la tooling externa
+  de procedencia/SBOM (cosign, Syft, SLSA, GUAC) está registrada como
+  extensión planificada y nada la invoca; el SBOM offline local
+  (`istari/saruman/sbom.py`) es la capacidad ya implementada.
 
 ### 3.4 Concesiones de herramientas (solo lectura vs escritura)
 
@@ -318,13 +334,16 @@ humana.
 
 ### 4.1 Capacidad implementada hoy (`implementado`, `verified`)
 
-- **Solo marcadores de solo lectura y briefs**: la fachada `istari/blue/`
-  expone `READ_ONLY = True`, `TRUST_LEVEL = "research"` y las rutas de los
-  briefs existentes (`agents/candidate-explorer.md`,
-  `workflows/level-1-research.md`). **No existe punto de entrada Python**
-  (`PYTHON_ENTRY_POINT = None`): las expediciones existen solo como briefs
-  markdown acotados. No se inventa ningún shim.
-- **Política diseñada (inerte)**: `istari/blue/expedition.py` (`ExpeditionScope`, `build_expedition_plan`, `evaluate_request`) — `diseñado`: egreso `none`, solo lectura, plan `executed=False`; no ejecuta ninguna expedición y `PYTHON_ENTRY_POINT` sigue en `None`.
+- **Marcadores de solo lectura, briefs y runner de expediciones**: la fachada
+  `istari/blue/` expone `READ_ONLY = True`, `TRUST_LEVEL = "research"` y las
+  rutas de los briefs existentes (`agents/candidate-explorer.md`,
+  `workflows/level-1-research.md`). El punto de entrada real es
+  `python3 -m istari.blue plan`, con runner evidence-only
+  (`istari/blue/runner.py`) y fetcher con grants del operador
+  (`istari/blue/fetcher.py`; pruebas `tests/test_istari_blue_runner.py`):
+  por defecto egreso cero (`fetcher=None`), nunca ejecuta (`executed=False`)
+  y nunca emite veredictos.
+- **Política diseñada (inerte)**: `istari/blue/expedition.py` (`ExpeditionScope`, `build_expedition_plan`, `evaluate_request`) — `diseñado`: egreso `none`, solo lectura, plan `executed=False`; no ejecuta ninguna expedición por sí sola; `istari/blue/runner.py` es su único consumidor que convierte un plan en evidencia.
 
 ### 4.2 Capacidad requerida (lo que debe disponer)
 
@@ -339,7 +358,9 @@ humana.
 ### 4.3 Elementos planificados/diseñados
 
 - Expediciones de búsqueda seguras con subagentes de solo lectura —
-  `planificado` (hoy solo briefs markdown).
+  `planificado` (hoy el runner evidence-only con egreso cero por defecto;
+  las expediciones en vivo más allá de los dominios concedidos por el
+  operador siguen planificadas).
 - Política Blue Wizards completa (cero egreso, grants externos, HITL para
   efectos secundarios) — `planificado` (paso 8 de la secuencia de
   `docs/istari-herramientas.md`).
@@ -476,9 +497,9 @@ sistema.
 | --- | --- | --- |
 | Bombadil | `diseñado`: ancla inerte `istari/bombadil/domain_root.py` — chequeo deny-only de concesiones permanentes, sin consumidor cableado; nunca emite veredicto allow/deny ni amplía sus concesiones (`agents/wizard-capabilities.md § bombadil — the master of the domain`) | Toda ampliación de concesiones permanece como decisión de alcance humano |
 | Gandalf | `implementado` (gate determinista, escáneres, integridad, advisory) | LlamaFirewall, suite red-team, conector abliterated (`diseñado`) |
-| Radagast | `implementado` solo flujo Nivel 1 sanitize-and-record; **sin scheduler**; módulo diseñado inerte `istari/radagast/monitor_plan.py` | Piloto P2 programado, eBPF, Sigma/DRL-1.1, ATT&CK offline, Suricata |
-| Saruman | `implementado` pipeline 9 fases, sandbox, integridad, normalización; **sin procedencia/SBOM**; módulo diseñado inerte `istari/saruman/provenance.py` | gVisor/Firecracker, cosign, SLSA, Syft, OSV offline, GUAC |
-| Magos Azules | `implementado` solo marcadores read-only y briefs; **sin expediciones implementadas**; módulo diseñado inerte `istari/blue/expedition.py` | Política cero-egreso, base OSV precargada, HITL |
+| Radagast | `implementado` flujo Nivel 1 sanitize-and-record y watch local de una pasada (`istari/radagast/watch.py`, CLI `python3 -m istari.radagast watch`); **sin scheduler ni daemon**; módulo diseñado inerte `istari/radagast/monitor_plan.py` | Piloto P2 programado, eBPF, Sigma/DRL-1.1, ATT&CK offline, Suricata |
+| Saruman | `implementado` pipeline 9 fases, sandbox, integridad, normalización y SBOM offline local (`istari/saruman/sbom.py`, CLI `python3 -m istari.saruman sbom` y `verify`); **sin procedencia externa**; módulo diseñado inerte `istari/saruman/provenance.py` | gVisor/Firecracker, cosign, SLSA, Syft, OSV offline, GUAC |
+| Magos Azules | `implementado` marcadores read-only, briefs y runner de expediciones evidence-only con fetcher del operador y egreso cero por defecto (`istari/blue/runner.py`, `istari/blue/fetcher.py`, CLI `python3 -m istari.blue plan`); módulo diseñado inerte `istari/blue/expedition.py` | Expediciones en vivo más allá de los dominios concedidos, política cero-egreso completa, base OSV precargada, HITL |
 | `common` | `implementado` primitivas + `provenance` (etiquetas); `diseñado` `istari/common/capabilities.py` (estado canónico en `agents/wizard-capabilities.md § common — shared magic`) | Activación de la política por el operador (`planificado`) |
 | Conector abliterated | `diseñado`, inerte por defecto | Activación solo por operador; sin autoridad |
 

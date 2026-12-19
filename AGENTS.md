@@ -20,9 +20,9 @@ Wizard roles inside the Istari system:
   grants (designed-inert anchor `istari/bombadil/domain_root.py`).
 - **Gandalf** — the trust gate: the deterministic security gate, the trust boundary and the
   safe-search workflows (implemented today).
-- **Radagast** — scheduled monitoring: facade implemented (`istari/radagast/`); scheduler and daemon planned.
-- **Saruman** — acquisition and supply chain: facade implemented; provenance tooling planned.
-- **Blue Wizards** — exploratory research: facade and briefs implemented; live expeditions planned.
+- **Radagast** — scheduled monitoring: facade implemented (`istari/radagast/`); one-pass local watch implemented (`istari/radagast/watch.py`, CLI `python3 -m istari.radagast watch`); scheduler and daemon planned.
+- **Saruman** — acquisition and supply chain: facade implemented; local offline SHA-256 SBOM generation and verification implemented (`istari/saruman/sbom.py`, CLI `python3 -m istari.saruman sbom|verify`); provenance tooling planned.
+- **Blue Wizards** — exploratory research: facade and briefs implemented; evidence-only expedition runner with operator-injected fetcher and zero egress by default implemented (`istari/blue/runner.py`, `istari/blue/fetcher.py`, CLI `python3 -m istari.blue plan`); live expeditions beyond operator-granted domains planned.
 
 Canonical status manifest: `agents/wizard-capabilities.md`. Every role name and status in
 `AGENTS.md`, `docs/**` and the skill must match it.
@@ -74,8 +74,14 @@ Product directories (created):
   (`harness/probabilistic/`), the evidence flows (`harness/flows/`) and recorded
   evidence (`harness/evidence/`).
 - `istari/` — wizard facade package (`bombadil/`, `gandalf/`, `radagast/`,
-  `saruman/`, `blue/`, `common/`, `llm/`); thin re-exports plus designed-inert
-  modules (`radagast/monitor_plan.py`, `saruman/provenance.py`,
+  `saruman/`, `blue/`, `common/`, `llm/`); thin re-exports plus implemented
+  wizard capabilities (`radagast/watch.py` — one-pass local watch, CLI
+  `python3 -m istari.radagast watch`; `saruman/sbom.py` — local offline
+  SHA-256 SBOM generation and verification, CLI `python3 -m istari.saruman
+  sbom|verify`; `blue/runner.py` + `blue/fetcher.py` — evidence-only
+  expedition runner with operator-granted fetcher, CLI `python3 -m
+  istari.blue plan`) and designed-inert modules
+  (`radagast/monitor_plan.py`, `saruman/provenance.py`,
   `blue/expedition.py`, `llm/abliterated.py` — `designed`, no wired consumer;
   `bombadil/domain_root.py` — `designed`, deny-only grant check for the
   sovereign root; `common/capabilities.py` —

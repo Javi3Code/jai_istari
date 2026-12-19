@@ -17,6 +17,17 @@ STALE = (
     "Saruman (build",
     "Saruman (procedencia",
     "rol exploratorio",
+    # Retired once the wizard units landed (istari-pantheon T6): the one-pass
+    # watch, the local offline SBOM and the evidence-only expedition runner
+    # are implemented; only the claims that these do not exist are stale.
+    "no scheduler, daemon or watcher exists",
+    "daemon or watcher exists",
+    "No existe scheduler, daemon ni watcher",
+    "No existe punto de entrada Python",
+    "PYTHON_ENTRY_POINT = None",
+    "sin expediciones implementadas",
+    "expediciones en vivo están planificados",
+    "SBOM/provenance",
 )
 DOCS = (
     "AGENTS.md",
@@ -93,6 +104,28 @@ class SemanticConsistencyTest(unittest.TestCase):
         self.assertIn("acquisition and supply chain", agents)
         gandalf = (ROOT / "docs/gandalf-funcionalidad.md").read_text(encoding="utf-8")
         self.assertIn("adquisición y cadena de suministro", gandalf)
+
+    def test_manifest_status_truth_after_wizard_units(self):
+        manifest = (ROOT / "agents/wizard-capabilities.md").read_text(
+            encoding="utf-8"
+        )
+        for anchor in (
+            "istari/radagast/watch.py",
+            "python3 -m istari.radagast watch",
+            "istari/saruman/sbom.py",
+            "python3 -m istari.saruman",
+            "istari/blue/runner.py",
+            "istari/blue/fetcher.py",
+            "python3 -m istari.blue plan",
+        ):
+            self.assertIn(anchor, manifest, f"manifest lacks {anchor!r}")
+        agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+        for phrase in (
+            "python3 -m istari.radagast watch",
+            "python3 -m istari.saruman",
+            "python3 -m istari.blue plan",
+        ):
+            self.assertIn(phrase, agents, f"AGENTS.md lacks {phrase!r}")
 
     def test_capabilities_test_count_is_truthful(self):
         doc = (ROOT / "docs/istari-capacidades.md").read_text(encoding="utf-8")

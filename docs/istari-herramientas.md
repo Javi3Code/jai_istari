@@ -51,7 +51,13 @@ Anclas verificadas en el código de este repositorio (`verified`):
   `harness/deterministic/pipeline.py`.
 - **Fachadas de mago**: `istari/` (`bombadil/`, `gandalf/`, `radagast/`,
   `saruman/`, `blue/`, `common/`) — reexportaciones finas del harness
-  (`verified`); módulos diseñados
+  (`verified`); capacidades locales ya implementadas (`verified`):
+  `istari/radagast/watch.py` (watch local de una pasada, CLI
+  `python3 -m istari.radagast watch`), `istari/saruman/sbom.py` (SBOM
+  offline local, CLI `python3 -m istari.saruman sbom` y `verify`) y
+  `istari/blue/runner.py` + `istari/blue/fetcher.py` (runner evidence-only
+  con fetcher del operador, CLI `python3 -m istari.blue plan`); módulos
+  diseñados
   inertes (`diseñado`, sin consumidor cableado): `istari/radagast/monitor_plan.py`,
   `istari/saruman/provenance.py`, `istari/blue/expedition.py`,
   `istari/common/capabilities.py`, `istari/llm/abliterated.py` y
@@ -59,7 +65,7 @@ Anclas verificadas en el código de este repositorio (`verified`):
   deny-only y fail-closed de concesiones permanentes, sin veredicto
   allow/deny y sin ampliación de concesiones
   (`agents/wizard-capabilities.md § bombadil — the master of the domain`;
-  sin scheduler, sin tooling de procedencia, sin expediciones, sin política
+  sin scheduler ni daemon, sin tooling de procedencia externa, sin política
   cableada, conector sin activación).
 
 El plan de esta sección extiende esa línea base; no la sustituye.
@@ -165,6 +171,10 @@ Objetivo: reforzar las fases 4–9 del protocolo determinista. Todo
 - **GUAC**: grafo de evidencia de cadena de suministro que une SBOM,
   procedencia y vulnerabilidades como artefacto consultable.
 - **Contrato diseñado inerte**: `istari/saruman/provenance.py` fija la forma del registro y la decisión determinista; ninguna herramienta de §5.2 está instalada ni cableada (`verified`).
+- **Capacidad local implementada (`verified`)**: `istari/saruman/sbom.py`
+  genera y verifica SBOM/manifiestos SHA-256 offline sobre archivos
+  regulares (CLI `python3 -m istari.saruman sbom` y `verify`); ninguna
+  herramienta externa de esta sección está instalada ni invocada.
 
 ### 5.3 No confirmado (`documented` como vacío)
 
@@ -190,7 +200,7 @@ privilegio posible. Todo `planificado` / `inferred` (diseño de política):
 - **HITL para efectos secundarios**: cualquier efecto observable fuera del
   sandbox (publicación, notificación, escritura persistente) requiere
   aprobación humana explícita.
-- **Política diseñada inerte**: `istari/blue/expedition.py` fija alcance relativo, egreso `none` y HITL por defecto; no ejecuta expediciones (`verified`).
+- **Política diseñada inerte**: `istari/blue/expedition.py` fija alcance relativo, egreso `none` y HITL por defecto; no ejecuta expediciones por sí sola (`verified`). El runner evidence-only `istari/blue/runner.py` es su único consumidor: convierte un plan en evidencia con fetcher inyectado por el operador y egreso cero por defecto (`verified`).
 
 ## 7. No hacer (excluyentes)
 

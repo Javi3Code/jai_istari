@@ -92,21 +92,27 @@ is a scope change requiring explicit human authorization.
 
 - trust_level: research (Level 1 only; read-only)
 - allowed_tools: Level-1 sanitize-and-record flow only
-  (`harness/flows/sanitize_evidence.py` via `istari/radagast/`); no scheduler,
-  daemon or watcher exists
+  (`harness/flows/sanitize_evidence.py` via `istari/radagast/`) plus the
+  one-pass local watch (`istari/radagast/watch.py`, operator CLI
+  `python3 -m istari.radagast watch`): kill switch, atomic single-instance
+  lock and append-only sanitized evidence; no scheduler or daemon exists
 - denied_by_default: network; execution of external code; installation;
   automatic remediation; automatic promotion of advisory findings to blocking
 - approval_required: any schedule enablement (kill switch and single-instance
   lock proven first); any network need (scope change); any remediation outside
   an explicit written allowlist
-- evidence_path: sanitized Level-1 evidence Markdown; planned append-only
+- evidence_path: sanitized Level-1 evidence Markdown; append-only sanitized
+  watch records (`istari/radagast/watch.py`); planned append-only
   audit log of the P2 pilot
 - status:
-  - implemented: Level-1 sanitize-and-record flow only
+  - implemented: Level-1 sanitize-and-record flow; one-pass local watch
+    (`istari/radagast/watch.py`, CLI `python3 -m istari.radagast watch`,
+    `tests/test_istari_radagast_watch.py`)
   - designed: `istari/radagast/monitor_plan.py` — inert schedule plan, no
     scheduler, no wired consumer
-  - planned: P2 scheduled-monitoring pilot (cron/launchd), Tetragon/Falco eBPF
-    (Linux only), Sigma/DRL-1.1, MITRE ATT&CK Navigator offline, Suricata
+  - planned: continuous scheduling and daemon operation (P2 pilot
+    cron/launchd), Tetragon/Falco eBPF (Linux only), Sigma/DRL-1.1, MITRE
+    ATT&CK Navigator offline, Suricata
 
 ## saruman — acquisition and supply chain
 
@@ -115,7 +121,9 @@ is a scope change requiring explicit human authorization.
   (`harness/deterministic/`), sandboxed evaluation driver
   (`harness/flows/evaluate_repo.py`), integrity verification
   (`harness/gate/integrity.py`), report normalization
-  (`harness/flows/normalize_report.py`)
+  (`harness/flows/normalize_report.py`), local offline SHA-256 SBOM
+  generation and verification (`istari/saruman/sbom.py`, operator CLI
+  `python3 -m istari.saruman sbom|verify`)
 - denied_by_default: network beyond `api.github.com`/`codeload.github.com`
   HTTPS in acquisition phases; credentials; writes outside sandbox scratch;
   execution outside the disposable sandbox; auto-running install scripts,
@@ -125,7 +133,10 @@ is a scope change requiring explicit human authorization.
 - evidence_path: per-phase `PhaseResult` evidence, pipeline JSON/Markdown
   reports, SHA-256 integrity manifests
 - status:
-  - implemented: nine-phase pipeline, sandbox, integrity, normalization
+  - implemented: nine-phase pipeline, sandbox, integrity, normalization;
+    local offline SHA-256 SBOM generation and verification
+    (`istari/saruman/sbom.py`, CLI `python3 -m istari.saruman sbom|verify`,
+    `tests/test_istari_saruman_sbom.py`)
   - designed: `istari/saruman/provenance.py` — inert provenance gate contract,
     no cosign/Syft/GUAC wired
   - planned: gVisor default with Firecracker/Kata escalation, cosign offline
@@ -135,9 +146,12 @@ is a scope change requiring explicit human authorization.
 ## blue — Blue Wizards, exploratory research
 
 - trust_level: research (Level 1; strictly read-only)
-- allowed_tools: none as importable code — bounded markdown briefs only
-  (`agents/candidate-explorer.md`, `workflows/level-1-research.md`);
-  `istari/blue/` exposes read-only markers only (`PYTHON_ENTRY_POINT = None`)
+- allowed_tools: bounded markdown briefs
+  (`agents/candidate-explorer.md`, `workflows/level-1-research.md`) plus the
+  evidence-only expedition runner (`istari/blue/runner.py`) and the
+  operator-granted fetcher builders (`istari/blue/fetcher.py`), exposed as
+  `python3 -m istari.blue plan` — inert by default: `fetcher=None` means zero
+  egress and the runner never executes (`executed=False`)
 - denied_by_default: network beyond what the workflow explicitly authorizes
   (default: none); writes; execution; commits; exploring a second candidate;
   returning verdicts or recommendations
@@ -146,10 +160,13 @@ is a scope change requiring explicit human authorization.
 - evidence_path: sanitized evidence with source paths and open questions,
   returned to the parent; never a verdict
 - status:
-  - implemented: read-only markers and bounded markdown briefs only
+  - implemented: read-only markers, bounded markdown briefs and the
+    evidence-only expedition runner with operator-injected fetcher and zero
+    egress by default (`istari/blue/runner.py`, `istari/blue/fetcher.py`, CLI
+    `python3 -m istari.blue plan`, `tests/test_istari_blue_runner.py`)
   - designed: `istari/blue/expedition.py` — inert zero-egress expedition policy
-  - planned: live safe-search expeditions, preloaded local OSV database, HITL
-    policy enforcement
+  - planned: live network expeditions beyond operator-granted domains,
+    preloaded local OSV database, HITL policy enforcement
 
 ## common — shared magic
 
