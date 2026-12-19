@@ -169,7 +169,7 @@ class TestIstariPackage(unittest.TestCase):
 
         self.assertTrue(blue.READ_ONLY)
         self.assertEqual(blue.TRUST_LEVEL, "research")
-        self.assertIsNone(blue.PYTHON_ENTRY_POINT)
+        self.assertEqual(blue.PYTHON_ENTRY_POINT, "python3 -m istari.blue")
         self.assertIn("no importable Python entry point", blue.__doc__)
         # The referenced briefs exist in the repository.
         root = Path(__file__).resolve().parent.parent
