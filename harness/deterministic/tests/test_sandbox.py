@@ -2,6 +2,7 @@
 
 import json
 import os
+import resource
 import subprocess
 import sys
 import tempfile
@@ -17,6 +18,7 @@ from harness.deterministic.sandbox import (
     Sandbox,
     SandboxError,
     SandboxLimits,
+    apply_limits,
     build_profile_text,
     minimal_env,
 )
@@ -37,6 +39,27 @@ class SandboxFixture(unittest.TestCase):
         sandbox = Sandbox(self.source, **kwargs)
         self.addCleanup(sandbox.destroy)
         return sandbox
+
+
+class TestSandboxPlatformGuard(SandboxFixture):
+    def test_construction_fails_closed_on_non_darwin_host(self):
+        before = set(Path(tempfile.gettempdir()).glob("gandalf-sandbox-*"))
+        with mock.patch("harness.deterministic.sandbox.sys.platform", "linux"):
+            with self.assertRaises(SandboxError) as caught:
+                Sandbox(self.source)
+        message = str(caught.exception)
+        self.assertIn("unsupported platform", message)
+        self.assertIn("linux", message)
+        after = set(Path(tempfile.gettempdir()).glob("gandalf-sandbox-*"))
+        self.assertEqual(before, after)
+
+    def test_build_command_fails_closed_when_platform_is_not_darwin(self):
+        sandbox = self.make_sandbox()
+        with mock.patch("harness.deterministic.sandbox.sys.platform", "linux"):
+            with self.assertRaises(SandboxError) as caught:
+                sandbox.build_command([sys.executable, "-c", "pass"])
+        self.assertIn("unsupported platform", str(caught.exception))
+        self.assertIn("linux", str(caught.exception))
 
 
 class TestSandboxLayout(SandboxFixture):
@@ -248,6 +271,59 @@ class TestSandboxCommand(SandboxFixture):
         self.assertTrue(result.timed_out)
         self.assertIsNone(result.exit_code)
         self.assertIn("timed_out", result.to_dict())
+
+    @unittest.skipUnless(sys.platform == "darwin", "Seatbelt sandbox is macOS-only")
+    def test_run_reports_limit_outcomes_and_marks_unapplied(self):
+        sandbox = self.make_sandbox()
+        result = sandbox.run(
+            [sys.executable, "-c", "print('ok')"],
+            timeout=30,
+        )
+        self.assertEqual(result.exit_code, 0, msg=result.stderr)
+        self.assertIn("ok", result.stdout)
+        outcomes = result.limit_outcomes
+        self.assertEqual(
+            set(outcomes),
+            {"cpu", "address_space", "file_size", "nproc"},
+        )
+        for name, outcome in outcomes.items():
+            with self.subTest(limit=name):
+                self.assertIsInstance(outcome["applied"], bool)
+                expected = "applied" if outcome["applied"] else "NOT applied"
+                self.assertEqual(outcome["status"], expected)
+                if not outcome["applied"]:
+                    self.assertIn("error", outcome)
+        self.assertEqual(result.to_dict()["limit_outcomes"], outcomes)
+
+    def test_apply_limits_records_unapplied_limit_in_outcomes_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            outcomes_path = Path(tmp) / "outcomes.json"
+
+            def fake_setrlimit(limit, values):
+                if limit == resource.RLIMIT_AS:
+                    raise ValueError("current limit exceeds maximum limit")
+                return None
+
+            with mock.patch(
+                "harness.deterministic.sandbox.resource.setrlimit",
+                side_effect=fake_setrlimit,
+            ):
+                outcomes = apply_limits(
+                    SandboxLimits(), outcomes_path=str(outcomes_path)
+                )
+            written = json.loads(outcomes_path.read_text(encoding="utf-8"))
+            self.assertEqual(written, outcomes)
+            self.assertIs(outcomes["address_space"]["applied"], False)
+            self.assertEqual(outcomes["address_space"]["status"], "NOT applied")
+            self.assertIn("error", outcomes["address_space"])
+
+    def test_apply_limits_strict_still_fails_closed(self):
+        with mock.patch(
+            "harness.deterministic.sandbox.resource.setrlimit",
+            side_effect=ValueError("current limit exceeds maximum limit"),
+        ):
+            with self.assertRaises(SandboxError):
+                apply_limits(SandboxLimits(), strict=True)
 
     def test_apply_limits_sets_resource_limits_in_child(self):
         script = (

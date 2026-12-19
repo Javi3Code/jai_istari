@@ -2122,12 +2122,15 @@ class TestTrustedTestCommands(unittest.TestCase):
 
 
 class FakeSandbox:
-    def __init__(self, root, exit_codes=None, env=None, timed_out=False):
+    def __init__(
+        self, root, exit_codes=None, env=None, timed_out=False, limit_outcomes=None
+    ):
         self.root = Path(root)
         self.work = self.root.parent / "work"
         self.exit_codes = list(exit_codes or [])
         self.custom_env = env
         self.timed_out = timed_out
+        self.limit_outcomes = limit_outcomes
         self.calls = []
 
     def env(self):
@@ -2135,13 +2138,26 @@ class FakeSandbox:
 
     def run(self, argv, timeout=30, cwd=None):
         self.calls.append((list(argv), timeout, cwd))
+        extra = {}
+        if self.limit_outcomes is not None:
+            extra["limit_outcomes"] = dict(self.limit_outcomes)
         if self.timed_out:
             return CommandResult(
-                argv=list(argv), exit_code=None, stdout="", stderr="", timed_out=True
+                argv=list(argv),
+                exit_code=None,
+                stdout="",
+                stderr="",
+                timed_out=True,
+                **extra,
             )
         code = self.exit_codes.pop(0) if self.exit_codes else 0
         return CommandResult(
-            argv=list(argv), exit_code=code, stdout="ok\n", stderr="", timed_out=False
+            argv=list(argv),
+            exit_code=code,
+            stdout="ok\n",
+            stderr="",
+            timed_out=False,
+            **extra,
         )
 
 
@@ -2244,6 +2260,32 @@ class TestRunTestsAdapter(unittest.TestCase):
         self.assertEqual(result.evidence["commands"], [])
         self.assertEqual(result.evidence["results"], [])
         self.assertEqual(sandbox.calls, [])
+
+    def test_records_unapplied_limit_outcomes_as_not_applied(self):
+        outcomes = {
+            "cpu": {"applied": True, "value": 30, "status": "applied"},
+            "address_space": {
+                "applied": False,
+                "value": 4294967296,
+                "error": "ValueError: current limit exceeds maximum limit",
+                "status": "NOT applied",
+            },
+        }
+        sandbox = FakeSandbox(
+            self.sandbox_root, exit_codes=[0], limit_outcomes=outcomes
+        )
+        result = adapters.adapter_run_tests(self._ctx(sandbox))
+        self.assertTrue(result.passed)
+        recorded = result.evidence["results"][0]["limit_outcomes"]
+        self.assertEqual(recorded, outcomes)
+        self.assertIs(
+            result.evidence["limit_outcomes"]["address_space"]["applied"], False
+        )
+        self.assertEqual(
+            result.evidence["limit_outcomes"]["address_space"]["status"],
+            "NOT applied",
+        )
+        self.assertIn("NOT applied", json.dumps(result.evidence))
 
 
 class TestVerifyOutputsAdapter(unittest.TestCase):
@@ -2376,6 +2418,106 @@ class TestVerifyOutputsAdapter(unittest.TestCase):
         result = self._run(evidence)
         self.assertFalse(result.passed)
         self.assertIn("commit_pinned", self._failed_checks(result))
+
+
+class TestBuildSandboxPlatformGuard(unittest.TestCase):
+    def test_fails_closed_with_platform_error_on_non_darwin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = write_tree(Path(tmp) / "repo", {"README.md": "hello\n"})
+            workdir = Path(tmp) / "workdir"
+            workdir.mkdir()
+            ctx = make_ctx(workdir, evidence={"download": {"root": str(src)}})
+            with mock.patch("harness.deterministic.sandbox.sys.platform", "linux"):
+                result = adapters.adapter_build_sandbox(ctx)
+            sandbox = result.evidence.get("sandbox")
+            if sandbox is not None:
+                self.addCleanup(sandbox.destroy)
+            self.assertFalse(result.passed)
+            self.assertEqual(result.number, 7)
+            self.assertIs(result.evidence["unprivileged"], False)
+            self.assertIn("unsupported platform", result.evidence["error"])
+            self.assertIn("linux", result.evidence["error"])
+
+
+class TestLimitEvidenceRendering(unittest.TestCase):
+    def _report(self, limit_outcomes):
+        run_tests = {
+            "commands": [],
+            "results": [
+                {
+                    "argv": [],
+                    "path": "tests/test_x.py",
+                    "exit_code": 0,
+                    "timed_out": False,
+                    "stdout": "",
+                    "stderr": "",
+                }
+            ],
+            "env_keys": [],
+            "no_secrets": True,
+            "passed_tests": True,
+        }
+        if limit_outcomes is not None:
+            run_tests["limit_outcomes"] = limit_outcomes
+            run_tests["results"][0]["limit_outcomes"] = limit_outcomes
+        return {
+            "candidate": {"owner": "o", "repo": "r", "commit": "c" * 40},
+            "passed": True,
+            "phases": [],
+            "evidence": {
+                "build_sandbox": {
+                    "unprivileged": True,
+                    "uid": 501,
+                    "network": "denied",
+                    "writes": "scratch-only",
+                    "read_only_copy": True,
+                    "sandbox_exec": "/usr/bin/sandbox-exec",
+                    "sandbox_exec_available": True,
+                    "scratch": "/tmp/x",
+                    "profile_path": "/tmp/x/sandbox.sb",
+                    "limits": {
+                        "cpu_seconds": 30,
+                        "address_space_bytes": 4294967296,
+                        "file_size_bytes": 67108864,
+                        "wall_seconds": 30,
+                    },
+                },
+                "run_tests": run_tests,
+            },
+        }
+
+    def test_render_marks_unapplied_limit_as_not_applied(self):
+        from harness.flows import evaluate_repo
+
+        outcomes = {
+            "cpu": {"applied": True, "value": 30, "status": "applied"},
+            "address_space": {
+                "applied": False,
+                "value": 4294967296,
+                "error": "ValueError: refused",
+                "status": "NOT applied",
+            },
+        }
+        text = evaluate_repo.render_evidence(
+            self._report(outcomes),
+            command="cmd",
+            scanner_versions={},
+            generated_at="2026-12-19T00:00:00Z",
+        )
+        self.assertIn("address_space: NOT applied", text)
+        self.assertIn("cpu: applied", text)
+
+    def test_render_does_not_claim_unobserved_limit_outcomes_as_applied(self):
+        from harness.flows import evaluate_repo
+
+        text = evaluate_repo.render_evidence(
+            self._report(None),
+            command="cmd",
+            scanner_versions={},
+            generated_at="2026-12-19T00:00:00Z",
+        )
+        self.assertIn("limit application outcomes: not observed", text)
+        self.assertNotIn("cpu: applied", text)
 
 
 @unittest.skipUnless(

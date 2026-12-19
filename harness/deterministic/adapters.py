@@ -2530,6 +2530,27 @@ def _tail(text: Any, limit: int = 4000) -> str:
     return value[-limit:]
 
 
+def _limit_outcome_map(value: Any) -> dict[str, dict]:
+    """Normalizes limit outcomes and marks every non-applied limit NOT applied."""
+    if not isinstance(value, dict):
+        return {}
+    normalized: dict[str, dict] = {}
+    for name, outcome in value.items():
+        if not isinstance(outcome, dict):
+            normalized[str(name)] = {
+                "applied": False,
+                "status": "NOT applied",
+                "error": "unrecognised limit outcome",
+            }
+            continue
+        applied = outcome.get("applied") is True
+        entry = dict(outcome)
+        entry["applied"] = applied
+        entry["status"] = "applied" if applied else "NOT applied"
+        normalized[str(name)] = entry
+    return normalized
+
+
 def adapter_run_tests(ctx: PipelineContext) -> PhaseResult:
     sandbox = (ctx.evidence.get("build_sandbox") or {}).get("sandbox")
     if sandbox is None:
@@ -2572,6 +2593,7 @@ def adapter_run_tests(ctx: PipelineContext) -> PhaseResult:
     inventory = (ctx.evidence.get("inspect") or {}).get("inventory") or []
     commands = build_test_commands(inventory, Path(sandbox.root))
     results: list[dict] = []
+    aggregate_limit_outcomes: dict[str, dict] = {}
     for command in commands:
         try:
             outcome = sandbox.run(
@@ -2589,9 +2611,13 @@ def adapter_run_tests(ctx: PipelineContext) -> PhaseResult:
                     "stdout": "",
                     "stderr": f"sandbox error: {type(exc).__name__}: {exc}",
                     "error": True,
+                    "limit_outcomes": {},
                 }
             )
             continue
+        limit_outcomes = _limit_outcome_map(
+            getattr(outcome, "limit_outcomes", None)
+        )
         results.append(
             {
                 "argv": [
@@ -2603,8 +2629,13 @@ def adapter_run_tests(ctx: PipelineContext) -> PhaseResult:
                 "timed_out": bool(getattr(outcome, "timed_out", False)),
                 "stdout": _tail(getattr(outcome, "stdout", "")),
                 "stderr": _tail(getattr(outcome, "stderr", "")),
+                "limit_outcomes": limit_outcomes,
             }
         )
+        for name, entry in limit_outcomes.items():
+            existing = aggregate_limit_outcomes.get(name)
+            if existing is None or existing.get("applied") is True:
+                aggregate_limit_outcomes[name] = entry
     if results:
         passed_tests = all(
             result["exit_code"] == 0
@@ -2617,6 +2648,7 @@ def adapter_run_tests(ctx: PipelineContext) -> PhaseResult:
     evidence = {
         "commands": commands,
         "results": results,
+        "limit_outcomes": aggregate_limit_outcomes,
         "env_keys": sorted(env),
         "no_secrets": True,
         "passed_tests": passed_tests,

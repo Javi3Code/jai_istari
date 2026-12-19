@@ -10,13 +10,15 @@ scrubbed environment with no credentials.
 from __future__ import annotations
 
 import functools
+import json
 import os
 import resource
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
@@ -26,6 +28,15 @@ NPROC_LIMIT = 256
 
 class SandboxError(RuntimeError):
     """Raised when a sandbox cannot be built or a command cannot be launched."""
+
+
+def _require_darwin() -> None:
+    """Seatbelt (sandbox-exec) exists only on macOS; fail closed elsewhere."""
+    if sys.platform != "darwin":
+        raise SandboxError(
+            "Seatbelt sandbox requires macOS (darwin); "
+            f"unsupported platform: {sys.platform}"
+        )
 
 
 @dataclass(frozen=True)
@@ -51,6 +62,7 @@ class CommandResult:
     stdout: str
     stderr: str
     timed_out: bool
+    limit_outcomes: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return {
@@ -59,6 +71,7 @@ class CommandResult:
             "stdout": self.stdout,
             "stderr": self.stderr,
             "timed_out": self.timed_out,
+            "limit_outcomes": self.limit_outcomes,
         }
 
 
@@ -74,12 +87,19 @@ def minimal_env(writable_scratch: Path) -> dict[str, str]:
     }
 
 
-def apply_limits(limits: SandboxLimits, *, strict: bool = False) -> dict:
+def apply_limits(
+    limits: SandboxLimits,
+    *,
+    strict: bool = False,
+    outcomes_path: str | os.PathLike | None = None,
+) -> dict:
     """Apply resource limits; used as the child's preexec_fn.
 
     Returns a per-limit outcome map. When ``strict`` is False, a limit the host
     kernel refuses to lower (macOS rejects a finite RLIMIT_AS) is reported as not
-    applied instead of aborting the child.
+    applied instead of aborting the child. When ``outcomes_path`` is supplied,
+    the same map is written there (inside the disposable scratch) so the parent
+    can surface it after the preexec child is gone.
     """
     targets = (
         ("cpu", resource.RLIMIT_CPU, int(limits.cpu_seconds)),
@@ -100,11 +120,23 @@ def apply_limits(limits: SandboxLimits, *, strict: bool = False) -> dict:
                 ) from exc
             outcomes[name] = {
                 "applied": False,
+                "status": "NOT applied",
                 "value": value,
                 "error": f"{type(exc).__name__}: {exc}",
             }
             continue
-        outcomes[name] = {"applied": True, "value": target}
+        outcomes[name] = {
+            "applied": True,
+            "status": "applied",
+            "value": target,
+        }
+    if outcomes_path is not None:
+        try:
+            Path(outcomes_path).write_text(
+                json.dumps(outcomes), encoding="utf-8"
+            )
+        except OSError:
+            pass
     return outcomes
 
 
@@ -188,6 +220,7 @@ class Sandbox:
         limits: SandboxLimits | None = None,
         sandbox_exec: str = SANDBOX_EXEC,
     ) -> None:
+        _require_darwin()
         self.source_root = Path(source_root).resolve()
         if not self.source_root.is_dir():
             raise SandboxError(f"source root is not a directory: {self.source_root}")
@@ -220,6 +253,7 @@ class Sandbox:
         return minimal_env(self.work)
 
     def build_command(self, command) -> list[str]:
+        _require_darwin()
         if isinstance(command, (str, bytes)) or not isinstance(command, (list, tuple)):
             raise SandboxError(
                 "command must be a non-empty argv sequence, never a shell string"
@@ -242,6 +276,11 @@ class Sandbox:
             raise SandboxError(
                 f"cwd must live inside the disposable scratch: {cwd_path}"
             )
+        outcomes_path = self.scratch / "limit-outcomes.json"
+        try:
+            outcomes_path.unlink()
+        except FileNotFoundError:
+            pass
         try:
             completed = subprocess.run(
                 argv,
@@ -250,7 +289,11 @@ class Sandbox:
                 timeout=wall,
                 env=self.env(),
                 cwd=str(cwd_path),
-                preexec_fn=functools.partial(apply_limits, self.limits),
+                preexec_fn=functools.partial(
+                    apply_limits,
+                    self.limits,
+                    outcomes_path=str(outcomes_path),
+                ),
                 shell=False,
                 check=False,
             )
@@ -261,6 +304,7 @@ class Sandbox:
                 stdout=_decode(exc.stdout),
                 stderr=_decode(exc.stderr),
                 timed_out=True,
+                limit_outcomes=self._read_limit_outcomes(outcomes_path),
             )
         except OSError as exc:
             raise SandboxError(f"failed to launch sandbox: {exc}") from exc
@@ -270,7 +314,16 @@ class Sandbox:
             stdout=completed.stdout or "",
             stderr=completed.stderr or "",
             timed_out=False,
+            limit_outcomes=self._read_limit_outcomes(outcomes_path),
         )
+
+    @staticmethod
+    def _read_limit_outcomes(outcomes_path: Path) -> dict:
+        try:
+            data = json.loads(outcomes_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
 
     def to_dict(self) -> dict:
         return {

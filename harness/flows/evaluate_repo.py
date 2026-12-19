@@ -293,6 +293,39 @@ def _test_outcomes(run_tests: dict) -> tuple[int, list[dict]]:
     return total, outcomes
 
 
+def _limit_outcomes(run_tests: Any) -> dict:
+    """Merges recorded limit outcomes; any unapplied limit always wins."""
+    outcomes: dict = {}
+    if not isinstance(run_tests, dict):
+        return outcomes
+    sources: list[dict] = []
+    top = run_tests.get("limit_outcomes")
+    if isinstance(top, dict):
+        sources.append(top)
+    for result in run_tests.get("results") or []:
+        if isinstance(result, dict):
+            source = result.get("limit_outcomes")
+            if isinstance(source, dict):
+                sources.append(source)
+    for source in sources:
+        for name, outcome in source.items():
+            if isinstance(outcome, dict):
+                applied = outcome.get("applied") is True
+                entry = dict(outcome)
+                entry["applied"] = applied
+                entry["status"] = "applied" if applied else "NOT applied"
+            else:
+                entry = {
+                    "applied": False,
+                    "status": "NOT applied",
+                    "error": "unrecognised limit outcome",
+                }
+            existing = outcomes.get(str(name))
+            if existing is None or existing.get("applied") is True:
+                outcomes[str(name)] = entry
+    return outcomes
+
+
 def _aggregate_outcome(outcomes: list[dict]) -> str:
     """Summarizes every phase-8 test outcome, never only the first."""
     if not outcomes:
@@ -743,12 +776,27 @@ def render_evidence(
         lines.append(f"- scratch: `{sandbox.get('scratch')}`")
         lines.append(f"- profile: `{sandbox.get('profile_path')}`")
         lines.append(
-            "- limits: "
+            "- configured limits (requested, not proof of application): "
             f"cpu={limits.get('cpu_seconds')}s, "
             f"address_space={limits.get('address_space_bytes')} bytes, "
             f"file_size={limits.get('file_size_bytes')} bytes, "
             f"wall={limits.get('wall_seconds')}s"
         )
+        limit_outcomes = _limit_outcomes(evidence.get("run_tests") or {})
+        if limit_outcomes:
+            lines.append("- limit application outcomes:")
+            for name, outcome in limit_outcomes.items():
+                applied = outcome.get("applied") is True
+                status = "applied" if applied else "NOT applied"
+                detail = f"value={outcome.get('value')}"
+                if not applied and outcome.get("error"):
+                    detail += f"; error={_short(outcome.get('error'), 160)}"
+                lines.append(f"  - {name}: {status} ({detail})")
+        else:
+            lines.append(
+                "- limit application outcomes: not observed "
+                "(no limit is claimed as applied)"
+            )
     else:
         lines.append("- Not observed (phase 7 did not run).")
     lines.append(
