@@ -21,8 +21,7 @@ invariants:
 # wizard-capabilities — Istari capability manifest
 
 Concise capability manifest for the Istari wizard system. Plain markdown + YAML
-frontmatter, vendor-neutral: no vendor-locked syntax. The human-facing Spanish
-companion is `docs/istari-capacidades.md`.
+frontmatter, vendor-neutral: no vendor-locked syntax.
 
 Canon — one sovereign, four voices and one conductor: Bombadil is the
 sovereign root of the domain (master of his land, untouched by untrusted

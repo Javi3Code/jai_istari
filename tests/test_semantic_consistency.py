@@ -1,5 +1,9 @@
-"""Pin the wizard status vocabulary so the drift recorded in
-odd/tasks/istari-ontology-status-truth.md cannot recur."""
+"""Pin the wizard status vocabulary of the public repository.
+
+Every check reads only tracked artifacts (``agents/``, ``workflows/``,
+``harness/``) of the self-contained public repository, so the suite holds in
+any fresh clone that carries no local-only material.
+"""
 
 from __future__ import annotations
 
@@ -29,14 +33,16 @@ STALE = (
     "expediciones en vivo están planificados",
     "SBOM/provenance",
 )
-DOCS = (
-    "AGENTS.md",
+
+# Tracked surfaces scanned for stale status/role strings. Only public-repo
+# files appear here; local-only material is never part of the tracked tree.
+TRACKED = (
     "agents/wizard-capabilities.md",
-    "docs/istari-capacidades.md",
-    "docs/istari-herramientas.md",
-    "docs/gandalf-funcionalidad.md",
-    "docs/gandalf-roadmap-seguridad.md",
-    ".agents/skills/istari/SKILL.md",
+    "agents/istari-trust-boundary.md",
+    "agents/istari-explorer.md",
+    "workflows/level-1-research.md",
+    "workflows/level-2-execution.md",
+    "harness/README.md",
 )
 
 
@@ -72,38 +78,14 @@ class SemanticConsistencyTest(unittest.TestCase):
         )
 
     def test_no_stale_status_or_role_strings(self):
-        for rel in DOCS:
+        for rel in TRACKED:
             text = (ROOT / rel).read_text(encoding="utf-8")
             for stale in STALE:
                 self.assertNotIn(stale, text, f"{rel} contains stale string {stale!r}")
 
-    def test_skill_reference_anchors_resolve(self):
-        skill = (ROOT / ".agents/skills/istari/SKILL.md").read_text(encoding="utf-8")
-        section = skill.split("## 8. Wizard reference map", 1)[1].split(
-            "## 9. Iteration path", 1
-        )[0]
-        checked = 0
-        for span in re.findall(r"`([^`]+)`", section):
-            match = re.match(r"^([^\s`]+\.md)(?:\s*§\s*(.+))?$", span)
-            if not match:
-                continue
-            rel, anchor = match.group(1), match.group(2)
-            path = ROOT / rel
-            self.assertTrue(path.is_file(), f"missing reference file {rel}")
-            if anchor is not None:
-                checked += 1
-                self.assertIn(
-                    anchor.lower(),
-                    path.read_text(encoding="utf-8").lower(),
-                    f"{rel} lacks anchor {anchor!r}",
-                )
-        self.assertGreaterEqual(checked, 10, f"only {checked} anchors checked")
-
     def test_saruman_role_name_is_canonical(self):
-        agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
-        self.assertIn("acquisition and supply chain", agents)
-        gandalf = (ROOT / "docs/gandalf-funcionalidad.md").read_text(encoding="utf-8")
-        self.assertIn("adquisición y cadena de suministro", gandalf)
+        manifest = (ROOT / "agents/wizard-capabilities.md").read_text(encoding="utf-8")
+        self.assertIn("## saruman — acquisition and supply chain", manifest)
 
     def test_manifest_status_truth_after_wizard_units(self):
         manifest = (ROOT / "agents/wizard-capabilities.md").read_text(
@@ -119,17 +101,10 @@ class SemanticConsistencyTest(unittest.TestCase):
             "python3 -m istari.blue plan",
         ):
             self.assertIn(anchor, manifest, f"manifest lacks {anchor!r}")
-        agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
-        for phrase in (
-            "python3 -m istari.radagast watch",
-            "python3 -m istari.saruman",
-            "python3 -m istari.blue plan",
-        ):
-            self.assertIn(phrase, agents, f"AGENTS.md lacks {phrase!r}")
 
     def test_capabilities_test_count_is_truthful(self):
-        doc = (ROOT / "docs/istari-capacidades.md").read_text(encoding="utf-8")
-        self.assertIn("39 pruebas", doc)
+        manifest = (ROOT / "agents/wizard-capabilities.md").read_text(encoding="utf-8")
+        self.assertIn("39 test methods", manifest)
         source = (ROOT / "tests/test_istari_capabilities.py").read_text(encoding="utf-8")
         count = len(re.findall(r"^\s*def test_", source, re.MULTILINE))
         self.assertEqual(count, 39)

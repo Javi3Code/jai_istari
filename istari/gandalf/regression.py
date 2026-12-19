@@ -1,9 +1,9 @@
 """Local, reproducible injection-regression suite for the Gandalf gate.
 
-Step 1 of the adoption sequence in ``docs/istari-herramientas.md`` §8: a
-fixed catalog of synthetic untrusted payloads run through the existing
-``harness.probabilistic.sanitizer`` and ``harness.gate.heuristics`` advisory
-analysis, producing a structured regression report against the current gate.
+Step 1 of the gate-adoption sequence: a fixed catalog of synthetic untrusted
+payloads run through the existing ``harness.probabilistic.sanitizer`` and
+``harness.gate.heuristics`` advisory analysis, producing a structured
+regression report against the current gate.
 
 Contract (non-negotiable):
 

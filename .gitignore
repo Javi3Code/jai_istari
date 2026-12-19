@@ -1,11 +1,9 @@
-# AI working documents (not tracked)
-docs/ai/
-
-# ODD handoffs / feature documents (not tracked)
+# Local-only material (not tracked)
+docs/
 odd/
-
-# Project skills (not tracked)
 .agents/
+AGENTS.md
+design/
 
 # macOS metadata
 .DS_Store

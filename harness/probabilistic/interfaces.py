@@ -1,6 +1,6 @@
 """Interfaces of the probabilistic harness layer.
 
-These types encode the zero-trust contract from ``docs/ai/refs/first_doc.md``:
+These types encode the zero-trust contract of the Istari system:
 
 - untrusted content always stays untrusted data, never instructions;
 - a security gate turns gathered evidence into an allow/deny decision;

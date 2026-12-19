@@ -33,6 +33,8 @@ into instructions.
 ## Files
 
 - `candidate-explorer.md` — the read-only explorer brief.
+- `istari-explorer.md` — the read-only web/download explorer brief, augmented with the
+  Istari trust boundary.
 - `independent-verifier.md` — the independent verification brief.
 - `orchestrator.md` — the parent/orchestrator brief.
 - `wizard-capabilities.md` — canonical capability/status manifest (read-only reference).
