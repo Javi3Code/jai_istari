@@ -2,7 +2,7 @@
 
 Operating contract for every session opened in this repository. It carries behaviour,
 invariants and routing; procedure belongs to the master skill at
-`.agents/skills/gandalf-master/SKILL.md`.
+`.agents/skills/istari/SKILL.md`.
 
 ## What this repo is
 
@@ -14,6 +14,10 @@ world — iterating toward a complete defensive-security agent.
 
 Wizard roles inside the Istari system:
 
+- **Bombadil** — sovereign root of the domain: master of his land, untouched by
+  untrusted content, holding only the standing grants declared in configuration an
+  agent cannot write; never issues an allow/deny verdict and never widens his own
+  grants (designed-inert anchor `istari/bombadil/domain_root.py`).
 - **Gandalf** — the trust gate: the deterministic security gate, the trust boundary and the
   safe-search workflows (implemented today).
 - **Radagast** — scheduled monitoring: facade implemented (`istari/radagast/`); scheduler and daemon planned.
@@ -24,7 +28,8 @@ Canonical status manifest: `agents/wizard-capabilities.md`. Every role name and 
 `AGENTS.md`, `docs/**` and the skill must match it.
 
 The local directory rename from `jai_gandalf_agent` to `jai_istari` is a separate later step;
-the `gandalf-master` skill directory and trigger name are kept for compatibility.
+the master skill is now `.agents/skills/istari/SKILL.md`, with `gandalf-master` kept only as a
+legacy trigger word.
 
 ## Reference
 
@@ -57,7 +62,7 @@ LlamaFirewall, Semgrep, OSV-Scanner, Trivy, Gitleaks, Firecracker, SHA-256.
 Current:
 
 - `AGENTS.md` — this contract (tracked).
-- `.agents/skills/gandalf-master/` — the master skill (local, gitignored by user choice).
+- `.agents/skills/istari/` — the master skill (local, gitignored by user choice).
 - `docs/ai/` — local architecture references (gitignored).
 - `odd/` — local ODD process documents (gitignored).
 
@@ -68,10 +73,12 @@ Product directories (created):
   heuristics (`harness/gate/`), the untrusted-content sanitizer
   (`harness/probabilistic/`), the evidence flows (`harness/flows/`) and recorded
   evidence (`harness/evidence/`).
-- `istari/` — wizard facade package (`gandalf/`, `radagast/`, `saruman/`, `blue/`,
-  `common/`, `llm/`); thin re-exports plus designed-inert modules
-  (`radagast/monitor_plan.py`, `saruman/provenance.py`, `blue/expedition.py`,
-  `llm/abliterated.py` — `designed`, no wired consumer; `common/capabilities.py` —
+- `istari/` — wizard facade package (`bombadil/`, `gandalf/`, `radagast/`,
+  `saruman/`, `blue/`, `common/`, `llm/`); thin re-exports plus designed-inert
+  modules (`radagast/monitor_plan.py`, `saruman/provenance.py`,
+  `blue/expedition.py`, `llm/abliterated.py` — `designed`, no wired consumer;
+  `bombadil/domain_root.py` — `designed`, deny-only grant check for the
+  sovereign root; `common/capabilities.py` —
   `designed`, deny-only wiring point available in phase 5, no policy loaded by
   default).
 - `tests/` — package tests.

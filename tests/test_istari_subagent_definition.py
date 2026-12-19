@@ -2,14 +2,14 @@
 
 S2: the artifact is the existing web/download exploration subagent, augmented with the
 Istari trust boundary.
-S3: the install workflow lives in ``gandalf-master``.
+S3: the install workflow lives in the ``istari`` master skill.
 S5: the installed subagent is a NEW definition that never edits the package-managed
 ``gentle-ai-explore.md``; read-only web/download surface plus the trust boundary.
 S6/S7/S8: the exact user-facing installer trigger is unknown and must not be invented;
 the install target is the live agent home ``~/.gentle-shell/agent/agents/`` with an
 explicit viability gate, deterministic install/verification and a rollback path.
 
-``.agents/skills/gandalf-master/`` is gitignored by repository policy (user choice), so a
+``.agents/skills/istari/`` is gitignored by repository policy (user choice), so a
 fresh clone carries the tracked brief but not ``SKILL.md`` or
 ``references/install-upgrade-workflow.md``. The tests that assert on those local-only
 artifacts skip with an explicit reason when the files are absent; the tracked brief's
@@ -25,8 +25,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 BRIEF = "agents/istari-explorer.md"
-SKILL = ".agents/skills/gandalf-master/SKILL.md"
-REFERENCE = ".agents/skills/gandalf-master/references/install-upgrade-workflow.md"
+SKILL = ".agents/skills/istari/SKILL.md"
+REFERENCE = ".agents/skills/istari/references/install-upgrade-workflow.md"
 
 PACKAGE_MANAGED_AGENT = "gentle-ai-explore"
 ALLOWED_TOOLS = (
@@ -108,7 +108,7 @@ def _frontmatter(text: str) -> dict[str, object]:
 def _require_local_skill_file(case: unittest.TestCase, rel: str) -> str:
     """Read a gitignored local-only skill artifact, or skip the test.
 
-    `.agents/skills/gandalf-master/` is gitignored by repository policy (user choice),
+    `.agents/skills/istari/` is gitignored by repository policy (user choice),
     so a fresh clone carries the tracked brief but neither `SKILL.md` nor
     `references/install-upgrade-workflow.md`. Those artifacts are local-only by design;
     the tests that assert on them skip with an explicit reason instead of failing.

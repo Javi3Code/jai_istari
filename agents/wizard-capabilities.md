@@ -24,12 +24,17 @@ Concise capability manifest for the Istari wizard system. Plain markdown + YAML
 frontmatter, vendor-neutral: no vendor-locked syntax. The human-facing Spanish
 companion is `docs/istari-capacidades.md`.
 
-Canon — four voices and one conductor: Gandalf conducts (the only allow/deny
-authority), Radagast keeps the watch, Saruman fetches and isolates, the Blue
-Wizards scout; `common` is shared magic, not a voice, and the designed connector
-is a Gandalf component, not a role. Sections run in canon order: gandalf →
-radagast → saruman → blue → common → designed connector. Role names, order and
-statuses are canonical here; every other surface cites this file.
+Canon — one sovereign, four voices and one conductor: Bombadil is the
+sovereign root of the domain (master of his land, untouched by untrusted
+content, holding only the standing grants declared in configuration an
+agent cannot write; he never issues an allow/deny verdict and never
+widens his own grants), Gandalf conducts (the only allow/deny authority),
+Radagast keeps the watch, Saruman fetches and isolates, the Blue Wizards
+scout; `common` is shared magic, not a voice, and the designed connector
+is a Gandalf component, not a role. Sections run in canon order: bombadil
+→ gandalf → radagast → saruman → blue → common → designed connector.
+Role names, order and statuses are canonical here; every other surface
+cites this file.
 
 Status vocabulary:
 
@@ -41,6 +46,26 @@ Status vocabulary:
 Shared rule: grants (network, write, execution, tools) are declared in
 configuration the agent cannot write; unknown tools fail closed. Any widening
 is a scope change requiring explicit human authorization.
+
+## bombadil — the master of the domain
+
+- trust_level: research (sovereign root; untouched by untrusted content)
+- allowed_tools: none — holds only the standing grants declared in
+  configuration an agent cannot write
+  (`istari/bombadil/domain_root.py`, designed-inert); never issues an
+  allow/deny verdict and never widens its own grants
+- denied_by_default: allow/deny security verdicts (the deterministic gate
+  stays the only allow/deny authority); grant widening; network;
+  execution; any authority over the other wizards
+- approval_required: any widening of standing grants is a human scope
+  decision; any change to the declared grant configuration
+- evidence_path: `istari/bombadil/domain_root.py` — designed-inert
+  deny-only grant check reporting `in_domain`, `widens` and
+  `human_authorization_required` (`tests/test_istari_bombadil.py`);
+  never an allow/deny verdict
+- status:
+  - designed: `istari/bombadil/domain_root.py` — inert domain-root grant
+    check, no wired consumer
 
 ## gandalf — the trust gate
 

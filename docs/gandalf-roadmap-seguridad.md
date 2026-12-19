@@ -63,7 +63,7 @@ verificadas en el código:
 
 ## 2. Brechas verificadas frente al registro de herramientas del skill
 
-Comparación con `.agents/skills/gandalf-master/SKILL.md` §5 (registro de
+Comparación con `.agents/skills/istari/SKILL.md` §5 (registro de
 herramientas). Cada elemento de la lista siguiente **no está instalado ni
 activo**: todo es `planificado`.
 

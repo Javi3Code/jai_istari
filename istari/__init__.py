@@ -1,12 +1,14 @@
 """Istari: the wizard modules of the jai_istari safe-search agent.
 
-A scalable, importable facade layer over the existing ``harness`` code: one
-submodule per wizard (``gandalf``, ``radagast``, ``saruman``, ``blue``) plus
-``istari.common`` as the shared magic. Every facade is thin: it resolves to
+A scalable, importable facade layer over the existing ``harness`` code:
+one sovereign root (``bombadil``), one submodule per wizard
+(``gandalf``, ``radagast``, ``saruman``, ``blue``) and ``istari.common``
+as the shared magic. Every wizard facade is thin: it resolves to
 the same underlying harness callables and changes no harness behavior.
 """
 
 WIZARDS: tuple[str, ...] = ("gandalf", "radagast", "saruman", "blue")
+ROOT: str = "bombadil"
 COMMON: str = "common"
 
-__all__ = ["WIZARDS", "COMMON"]
+__all__ = ["WIZARDS", "ROOT", "COMMON"]

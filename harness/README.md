@@ -75,7 +75,7 @@ The probabilistic layer is an interface boundary, never an authority.
 
 ## Deterministic 9-phase protocol
 
-Every repository acquisition follows the protocol of `.agents/skills/gandalf-master/SKILL.md`
+Every repository acquisition follows the protocol of `.agents/skills/istari/SKILL.md`
 §4, in order, each phase gated by its condition to advance:
 
 search → verify owner/repo via GitHub API → download at a pinned commit → inspect without

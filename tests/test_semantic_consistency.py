@@ -25,7 +25,7 @@ DOCS = (
     "docs/istari-herramientas.md",
     "docs/gandalf-funcionalidad.md",
     "docs/gandalf-roadmap-seguridad.md",
-    ".agents/skills/gandalf-master/SKILL.md",
+    ".agents/skills/istari/SKILL.md",
 )
 
 
@@ -37,6 +37,29 @@ class SemanticConsistencyTest(unittest.TestCase):
             text,
         )
 
+    def test_manifest_canon_order(self):
+        text = (ROOT / "agents/wizard-capabilities.md").read_text(encoding="utf-8")
+        canon = (
+            "bombadil",
+            "gandalf",
+            "radagast",
+            "saruman",
+            "blue",
+            "common",
+            "designed connector",
+        )
+        positions = []
+        for name in canon:
+            marker = f"## {name} —"
+            idx = text.find(marker)
+            self.assertGreaterEqual(idx, 0, f"missing canon section {marker!r}")
+            positions.append(idx)
+        self.assertEqual(
+            positions,
+            sorted(positions),
+            f"canon order broken: {dict(zip(canon, positions))}",
+        )
+
     def test_no_stale_status_or_role_strings(self):
         for rel in DOCS:
             text = (ROOT / rel).read_text(encoding="utf-8")
@@ -44,7 +67,7 @@ class SemanticConsistencyTest(unittest.TestCase):
                 self.assertNotIn(stale, text, f"{rel} contains stale string {stale!r}")
 
     def test_skill_reference_anchors_resolve(self):
-        skill = (ROOT / ".agents/skills/gandalf-master/SKILL.md").read_text(encoding="utf-8")
+        skill = (ROOT / ".agents/skills/istari/SKILL.md").read_text(encoding="utf-8")
         section = skill.split("## 8. Wizard reference map", 1)[1].split(
             "## 9. Iteration path", 1
         )[0]

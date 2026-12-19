@@ -10,7 +10,7 @@ date: 2026-12-17
 # Capacidades por mago — Istari
 
 > Documento humano en español. Define **qué debe disponer cada mago** del sistema
-> Istari (Gandalf, Radagast, Saruman, Magos Azules) y la magia compartida
+> Istari (Bombadil, Gandalf, Radagast, Saruman, Magos Azules) y la magia compartida
 > `common`, marcando de forma veraz qué está implementado hoy y qué no.
 >
 > Convenciones de estado (obligatorias en todo el documento):
@@ -47,6 +47,45 @@ riesgo, allowlists, requisitos de aprobación y **fallo cerrado ante herramienta
 desconocidas**. Ningún mago puede ampliar sus propias concesiones en tiempo de
 ejecución; cualquier ampliación es un cambio de alcance que requiere decisión
 humana.
+
+---
+
+## Bombadil — el señor del dominio
+
+Estado: **`diseñado`**, inerte por defecto. Raíz soberana del canon, fijada
+por la decisión canónica del manifest `agents/wizard-capabilities.md
+§ bombadil — the master of the domain`.
+
+### Qué es
+
+Tom Bombadil es la **raíz soberana del dominio**: señor de su tierra,
+intocado por contenido no confiable, y portador solo de las concesiones
+permanentes declaradas en configuración que el propio agente no puede
+escribir. Nunca emite un veredicto allow/deny — la puerta determinista de
+Gandalf sigue siendo la única autoridad allow/deny — y nunca amplía sus
+propias concesiones: toda ampliación permanece como decisión de alcance
+humana.
+
+### Ancla de código (`diseñado`, inerte, `verified`)
+
+- `istari/bombadil/domain_root.py` (`DomainRootError`, `StandingGrant`,
+  `DomainRoot`, `evaluate_grant_request`, `describe`) — módulo puro, sin
+  E/S, sin red, sin ejecución: chequeo de concesiones **deny-only** y
+  **fail-closed** que reporta `in_domain`, `widens` y
+  `human_authorization_required`, **nunca un veredicto de seguridad
+  allow/deny**. Sin consumidor cableado en ninguna ruta de ejecución: un
+  módulo exportado y probado sin consumidor es `diseñado`, nunca
+  `implementado`. Pruebas: `tests/test_istari_bombadil.py`.
+- `istari/__init__.py` exporta `ROOT = "bombadil"`; la tupla `WIZARDS` no
+  cambia: Bombadil es la raíz, no una voz.
+
+### No-objetivos
+
+- Nunca decide allow/deny ni sustituye al gate determinista.
+- Nunca amplía concesiones permanentes en tiempo de ejecución.
+- No es una autoridad sobre los otros magos. El canon es un soberano,
+  cuatro voces y un conductor, en este orden: bombadil → gandalf →
+  radagast → saruman → blue → common → designed connector.
 
 ---
 
@@ -435,6 +474,7 @@ sistema.
 
 | Mago / pieza | Estado hoy | Piezas futuras |
 | --- | --- | --- |
+| Bombadil | `diseñado`: ancla inerte `istari/bombadil/domain_root.py` — chequeo deny-only de concesiones permanentes, sin consumidor cableado; nunca emite veredicto allow/deny ni amplía sus concesiones (`agents/wizard-capabilities.md § bombadil — the master of the domain`) | Toda ampliación de concesiones permanece como decisión de alcance humano |
 | Gandalf | `implementado` (gate determinista, escáneres, integridad, advisory) | LlamaFirewall, suite red-team, conector abliterated (`diseñado`) |
 | Radagast | `implementado` solo flujo Nivel 1 sanitize-and-record; **sin scheduler**; módulo diseñado inerte `istari/radagast/monitor_plan.py` | Piloto P2 programado, eBPF, Sigma/DRL-1.1, ATT&CK offline, Suricata |
 | Saruman | `implementado` pipeline 9 fases, sandbox, integridad, normalización; **sin procedencia/SBOM**; módulo diseñado inerte `istari/saruman/provenance.py` | gVisor/Firecracker, cosign, SLSA, Syft, OSV offline, GUAC |
