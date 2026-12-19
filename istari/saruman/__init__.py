@@ -9,11 +9,15 @@ Thin facade over three existing harness surfaces:
 - ``harness.flows.normalize_report`` — normalization of already-produced
   scanner JSON into one stable evidence document.
 
-Planned, not wired: provenance and SBOM tooling (e.g. cosign signature
-verification, Syft SBOM generation, GUAC graph) is recorded in the research
-log as a planned extension; nothing here invokes or wires those tools. The
-designed, inert provenance/SBOM gate contract lives in
-:mod:`istari.saruman.provenance` and is re-exported below.
+Local SBOM tooling is implemented: :mod:`istari.saruman.sbom` builds a
+deterministic offline SBOM/manifest over regular files (sorted relative
+paths, byte sizes, SHA-256 digests) with an operator CLI at
+``python3 -m istari.saruman``. Planned, not wired: external provenance
+tooling (cosign signature verification, Syft SBOM generation, SLSA
+verification, GUAC graph) is recorded in the research log as a planned
+extension; nothing here invokes or wires those tools. The designed, inert
+provenance gate contract lives in :mod:`istari.saruman.provenance` and is
+re-exported below.
 """
 
 from harness.deterministic.models import (
@@ -44,14 +48,30 @@ from istari.saruman.provenance import (
     describe as describe_provenance,
     evaluate_provenance,
 )
+from istari.saruman.sbom import (
+    SBOM_SCHEMA,
+    SbomError,
+    build_sbom,
+    describe as describe_sbom,
+    load_manifest,
+    verify_root,
+    write_manifest,
+)
 
 __all__ = [
     "ADAPTER_NAMES",
     "Artifact",
     "ProvenanceError",
     "ProvenanceRecord",
+    "SBOM_SCHEMA",
+    "SbomError",
+    "build_sbom",
     "describe_provenance",
+    "describe_sbom",
     "evaluate_provenance",
+    "load_manifest",
+    "verify_root",
+    "write_manifest",
     "PHASES",
     "SCANNER_NAMES",
     "Candidate",
