@@ -25,6 +25,9 @@ from harness.gate.scanners import (
     run_trivy,
 )
 
+# Both fake shapes below are built from adjacent string literals so the
+# source never contains the secret shape verbatim; the runtime values are
+# byte-identical to the original single literals.
 SECRET_VALUE = "ghp_" "SUPERSECRETVALUE0123456789abcdefghij"
 
 # Obvious fake shape matched only by gitleaks' embedded default rules
