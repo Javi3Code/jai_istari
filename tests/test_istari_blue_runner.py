@@ -60,6 +60,18 @@ class ExplodingFetcher:
         raise AssertionError(f"fetcher must never be called, got {url!r}")
 
 
+def _fake_opener_patch(fn):
+    """Patch build_opener so opener.open delegates to ``fn(request, timeout)``."""
+
+    class FakeOpener:
+        def open(self, request, timeout=None):
+            return fn(request, timeout)
+
+    return mock.patch(
+        "urllib.request.build_opener", lambda *a, **k: FakeOpener()
+    )
+
+
 class RunExpeditionTests(unittest.TestCase):
     def test_denied_requests_never_reach_the_fetcher(self):
         result = runner.run_expedition(
@@ -101,6 +113,25 @@ class RunExpeditionTests(unittest.TestCase):
         self.assertEqual(result["evidence"], [])
         self.assertEqual(len(result["denied_requests"]), 1)
         self.assertIsNotNone(result["denied_requests"][0]["reason"])
+
+    def test_findings_budget_stops_fetching_at_the_limit(self):
+        scope = ExpeditionScope("collect evidence", ("repos/candidate-x",), 1)
+        spy = SpyFetcher()
+        result = runner.run_expedition(
+            scope,
+            [
+                {"action": "read", "resource": "repos/candidate-x/a.md"},
+                {"action": "read", "resource": "repos/candidate-x/b.md"},
+            ],
+            fetcher=spy,
+        )
+        self.assertEqual(spy.calls, ["repos/candidate-x/a.md"])
+        self.assertEqual(len(result["evidence"]), 1)
+        self.assertEqual(len(result["not_fetched_requests"]), 1)
+        second = result["not_fetched_requests"][0]
+        self.assertEqual(second["resource"], "repos/candidate-x/b.md")
+        self.assertEqual(second["reason"], "findings_budget_exhausted")
+        self.assertFalse(result["executed"])
 
     def test_fetcher_none_performs_no_fetch(self):
         result = runner.run_expedition(
@@ -227,8 +258,8 @@ class BuildFetcherTests(unittest.TestCase):
     def test_out_of_grant_domain_is_refused_before_any_network_call(self):
         fetch = build_fetcher(self._grant(), timeout=5, max_bytes=1024)
         with mock.patch(
-            "urllib.request.urlopen",
-            side_effect=AssertionError("network attempt before grant check"),
+            "urllib.request.build_opener",
+            side_effect=AssertionError("opener built before grant check"),
         ):
             for url in (
                 "https://evil.example/x",
@@ -243,8 +274,8 @@ class BuildFetcherTests(unittest.TestCase):
     def test_ungranted_scheme_and_malformed_urls_are_refused_before_network(self):
         fetch = build_fetcher(self._grant(), timeout=5, max_bytes=1024)
         with mock.patch(
-            "urllib.request.urlopen",
-            side_effect=AssertionError("network attempt before grant check"),
+            "urllib.request.build_opener",
+            side_effect=AssertionError("opener built before grant check"),
         ):
             for url in ("ftp://allowed.example/x", "file:///etc/passwd", "", None, 5):
                 with self.subTest(url=url):
@@ -281,13 +312,13 @@ class BuildFetcherTests(unittest.TestCase):
             def __exit__(self, *exc):
                 return False
 
-        def fake_urlopen(request, timeout=None):
+        def fake_transport(request, timeout=None):
             captured["timeout"] = timeout
             captured["url"] = request.full_url
             return FakeResponse(b"x" * 200)
 
         fetch = build_fetcher(self._grant(), timeout=7, max_bytes=100)
-        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        with _fake_opener_patch(fake_transport):
             with self.assertRaises(FetcherError):
                 fetch("https://allowed.example/big")
         self.assertEqual(captured["timeout"], 7)
@@ -307,8 +338,36 @@ class BuildFetcherTests(unittest.TestCase):
                 return False
 
         fetch = build_fetcher(self._grant(), timeout=5, max_bytes=len(payload))
-        with mock.patch("urllib.request.urlopen", side_effect=lambda r, timeout=None: FakeResponse()):
+        with _fake_opener_patch(lambda r, timeout=None: FakeResponse()):
             self.assertEqual(fetch("https://allowed.example/x"), payload)
+
+
+    def test_redirect_is_refused_and_no_second_request_is_made(self):
+        fetch = build_fetcher(self._grant(), timeout=5, max_bytes=1024)
+        attempted = []
+
+        def fake_build_opener(*handlers):
+            class FakeOpener:
+                def open(self, request, timeout=None):
+                    attempted.append(request.full_url)
+                    # urllib routes a 302 through the installed redirect
+                    # handler; the fetcher's handler must refuse first.
+                    handlers[0].redirect_request(
+                        request, None, 302, "Found", {}, "https://evil.example/x")
+                    return b""
+
+            return FakeOpener()
+
+        with mock.patch(
+            "urllib.request.build_opener", side_effect=fake_build_opener
+        ), mock.patch(
+            "urllib.request.urlopen",
+            side_effect=AssertionError("urlopen must not be used")):
+            with self.assertRaises(FetcherError) as ctx:
+                fetch("https://allowed.example/start")
+        self.assertIn("redirect", str(ctx.exception).lower())
+        self.assertIn("evil.example", str(ctx.exception))
+        self.assertEqual(attempted, ["https://allowed.example/start"])
 
 
 class FetcherModuleHygieneTests(unittest.TestCase):

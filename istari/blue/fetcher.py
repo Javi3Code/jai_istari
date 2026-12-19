@@ -9,6 +9,8 @@ grant check happens BEFORE any network call:
   the transport is touched.
 - ``timeout`` caps the time budget (passed to the transport) and ``max_bytes``
   caps the response size; a body larger than ``max_bytes`` is refused.
+- Redirects are never followed: the transport runs behind a handler that
+  refuses any redirect before a second request is made.
 - Fetched content is returned as raw bytes only. Nothing here ever executes
   fetched content; sanitization and quoting belong to the runner via
   ``istari.common.magic``.
@@ -35,6 +37,11 @@ _FORBIDDEN_DOMAIN_CHARS = "/:\\@?# "
 
 class FetcherError(ValueError):
     """A grant refusal or a capped-fetch failure. Never wraps content."""
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise FetcherError(f"redirect refused: HTTP {code} to {newurl!r}")
 
 
 class OperatorGrant:
@@ -101,7 +108,8 @@ def build_fetcher(grant: OperatorGrant, *, timeout, max_bytes):
         request = urllib.request.Request(
             url, headers={"User-Agent": USER_AGENT}, method="GET"
         )
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        opener = urllib.request.build_opener(_NoRedirectHandler())
+        with opener.open(request, timeout=timeout) as response:
             data = response.read(max_bytes + 1)
         if len(data) > max_bytes:
             raise FetcherError(f"response exceeds max_bytes={max_bytes}")

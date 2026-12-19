@@ -6,6 +6,8 @@ anything:
 
 - Every request is evaluated through ``istari.blue.expedition.evaluate_request``
   before anything else: a denied request never reaches the fetcher.
+- The scope's findings budget (``max_findings``, the plan's ``findings_budget``)
+  is enforced hard: surplus allowed requests are recorded as not fetched.
 - ``fetcher=None`` means zero egress: any request that would need fetching is
   recorded as not fetched, and nothing leaves the process.
 - ``fetcher`` is an operator-injected callable ``(url) -> str | bytes``; it is
@@ -58,6 +60,7 @@ def run_expedition(scope, requests, fetcher=None) -> dict:
     open_questions: list[str] = []
     denied_requests: list[dict] = []
     not_fetched_requests: list[dict] = []
+    findings_budget = plan.get("findings_budget")
 
     for request in requests:
         action, resource = _request_fields(request)
@@ -73,6 +76,16 @@ def run_expedition(scope, requests, fetcher=None) -> dict:
             open_questions.append(
                 f"denied request action={action!r} resource={resource!r}: "
                 f"{evaluation.get('reason')}; no evidence collected"
+            )
+            continue
+        if findings_budget is not None and len(evidence) >= findings_budget:
+            reason = "findings_budget_exhausted"
+            not_fetched_requests.append(
+                {"action": action, "resource": resource, "reason": reason}
+            )
+            open_questions.append(
+                f"request action={action!r} resource={resource!r}: not fetched "
+                f"({reason}); no evidence collected"
             )
             continue
         if fetcher is None:

@@ -20,6 +20,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 SCHEMA = "istari.saruman.sbom/v1"
@@ -273,6 +274,43 @@ class VerifyCommandTests(SarumanTreeTestCase):
         result = self.run_verify(tree=self.tmp / "nope")
         self.assertEqual(result.returncode, 2)
         self.assertIn("nope", result.stderr)
+
+
+class SbomTraversalFailureTests(SarumanTreeTestCase):
+    def test_unreadable_directory_refuses_build_and_verify(self):
+        self.write_file("a.txt", b"hello\n")
+        self.assertEqual(self.run_sbom().returncode, 0)
+        locked = self.tree / "locked"
+        locked.mkdir()
+        (locked / "hidden.txt").write_bytes(b"hidden\n")
+        locked.chmod(0o000)
+        try:
+            again = self.run_sbom(out=self.tmp / "again.json")
+            self.assertEqual(again.returncode, 2)
+            self.assertIn("sbom error", again.stderr)
+            self.assertNotIn("sbom ok", again.stdout)
+            self.assertFalse((self.tmp / "again.json").exists())
+            verified = self.run_verify()
+            self.assertEqual(verified.returncode, 2)
+            self.assertIn("verify error", verified.stderr)
+            self.assertNotIn("verify ok", verified.stdout)
+        finally:
+            locked.chmod(0o700)
+
+    def test_raising_lstat_refuses_with_sbom_error(self):
+        from istari.saruman import sbom as sbom_module
+
+        self.write_file("x.txt", b"data\n")
+        manifest = sbom_module.build_sbom(self.tree)
+
+        def fake_lstat(*args, **kwargs):
+            raise PermissionError(13, "Permission denied")
+
+        with mock.patch.object(sbom_module.os, "lstat", fake_lstat):
+            with self.assertRaises(sbom_module.SbomError):
+                sbom_module.build_sbom(self.tree)
+            with self.assertRaises(sbom_module.SbomError):
+                sbom_module.verify_root(self.tree, manifest)
 
 
 class NoExternalProcessTests(unittest.TestCase):

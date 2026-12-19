@@ -11,7 +11,8 @@ the Saruman wizard (istari-pantheon T3):
   anything; cosign, Syft, SLSA verifiers and GUAC are never invoked — they
   remain planned external extensions;
 - never writes into the verified tree: ``verify`` is read-only and
-  ``write_manifest`` refuses an output path inside the root.
+  ``write_manifest`` refuses an output path inside the root;
+- traversal fails closed: traversal or stat failures raise ``SbomError``.
 
 Symlinks (files and directories) are excluded deterministically, and any
 path resolving outside the resolved root is excluded as well.
@@ -50,6 +51,10 @@ class SbomError(ValueError):
     """Raised when an SBOM input violates the local contract."""
 
 
+def _walk_error(err):
+    raise SbomError(f"directory traversal failed for {err.filename!r}: {err}")
+
+
 def _iter_regular_files(root: Path):
     """Yield ``(relative posix path, absolute path)`` for regular files.
 
@@ -58,14 +63,16 @@ def _iter_regular_files(root: Path):
     path escapes the resolved root.
     """
     root_real = Path(os.path.realpath(root))
-    for directory, dirnames, filenames in os.walk(root, followlinks=False):
+    for directory, dirnames, filenames in os.walk(
+        root, followlinks=False, onerror=_walk_error
+    ):
         dirnames.sort()
         for name in sorted(filenames):
             full = Path(directory) / name
             try:
                 mode = os.lstat(full).st_mode
-            except OSError:
-                continue
+            except OSError as exc:
+                raise SbomError(f"cannot stat {full}: {exc}") from exc
             if not stat.S_ISREG(mode):
                 continue
             if full.is_symlink():
