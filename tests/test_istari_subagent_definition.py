@@ -41,6 +41,26 @@ ALLOWED_TOOLS = (
 )
 DENIED_TOOLS = ("write", "edit", "bash", "task", "codemode")
 
+# T4/L7: the live runtime ignores semantic frontmatter labels and warns on them; the
+# registered tool allowlist plus the brief body are what enforce the contract.
+SUPPORTED_FRONTMATTER_KEYS = (
+    "name",
+    "description",
+    "model",
+    "thinking",
+    "tools",
+)
+RUNTIME_IGNORED_KEYS = (
+    "role",
+    "read_only",
+    "trust_level",
+    "inputs",
+    "outputs",
+    "invariants",
+)
+INPUT_NAMES = ("scope", "allowed_domains", "question")
+OUTPUT_NAMES = ("evidence", "source_paths", "open_questions")
+
 EXISTING_HEADINGS = (
     "## 1. When to load",
     "## 2. Architecture — zero trust",
@@ -111,17 +131,40 @@ def _section(text: str, heading: str) -> str:
 
 
 class TestIstariSubagentDefinition(unittest.TestCase):
-    def test_brief_frontmatter_declares_identity_and_read_only_trust_level(self):
+    def test_brief_frontmatter_uses_only_the_supported_keys(self):
         brief = _frontmatter((ROOT / BRIEF).read_text(encoding="utf-8"))
         self.assertEqual(brief.get("name"), "istari-explorer")
         self.assertTrue(str(brief.get("description", "")).strip())
-        self.assertEqual(brief.get("role"), "subagent")
-        self.assertEqual(str(brief.get("read_only")).lower(), "true")
-        self.assertEqual(brief.get("trust_level"), "research")
+        # Exactly the supported keys, no unknown key and none of the runtime-ignored ones.
+        self.assertEqual(set(brief), set(SUPPORTED_FRONTMATTER_KEYS))
+        for ignored in RUNTIME_IGNORED_KEYS:
+            with self.subTest(ignored=ignored):
+                self.assertNotIn(ignored, brief)
+        for supported in SUPPORTED_FRONTMATTER_KEYS:
+            with self.subTest(supported=supported):
+                self.assertIn(supported, brief)
         # Optional explorer fields observed in this Gentle Shell stay optional and valid.
         for optional in ("model", "thinking"):
             if optional in brief:
                 self.assertTrue(str(brief[optional]).strip())
+
+    def test_brief_body_states_read_only_level_1_inputs_and_outputs(self):
+        body = (ROOT / BRIEF).read_text(encoding="utf-8")
+        lowered = body.lower()
+        # The removed labels stay enforced as prose: read-only, Level 1 (Research) trust.
+        self.assertIn("read-only", lowered)
+        self.assertIn("level 1", lowered)
+        self.assertIn("research", lowered)
+        self.assertIn("trust level", lowered)
+        for name in INPUT_NAMES:
+            with self.subTest(input=name):
+                self.assertIn(name, body)
+        for name in OUTPUT_NAMES:
+            with self.subTest(output=name):
+                self.assertIn(name, body)
+        # The contract is still stated explicitly in prose in the body.
+        self.assertIn("never a verdict", lowered)
+        self.assertIn("never a grant", lowered)
 
     def test_brief_name_is_distinct_from_package_managed_agent(self):
         brief = _frontmatter((ROOT / BRIEF).read_text(encoding="utf-8"))
