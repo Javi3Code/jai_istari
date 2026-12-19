@@ -9,6 +9,11 @@ S6/S7/S8: the exact user-facing installer trigger is unknown and must not be inv
 the install target is the live agent home ``~/.gentle-shell/agent/agents/`` with an
 explicit viability gate, deterministic install/verification and a rollback path.
 
+The trust-boundary snippet tests pin T1 of ``odd/tasks/istari-subagent-rollout.md``
+(S3, S6): the canonical snippet ``agents/istari-trust-boundary.md`` is the single source
+appended verbatim to every installed subagent definition, and the tests below pin its key
+clauses.
+
 ``.agents/skills/istari/`` is gitignored by repository policy (user choice), so a
 fresh clone carries the tracked brief but not ``SKILL.md`` or
 ``references/install-upgrade-workflow.md``. The tests that assert on those local-only
@@ -25,6 +30,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 BRIEF = "agents/istari-explorer.md"
+TRUST_BOUNDARY = "agents/istari-trust-boundary.md"
 SKILL = ".agents/skills/istari/SKILL.md"
 REFERENCE = ".agents/skills/istari/references/install-upgrade-workflow.md"
 
@@ -203,6 +209,38 @@ class TestIstariSubagentDefinition(unittest.TestCase):
         self.assertIn("never a grant", lowered)
         # Untrusted content never becomes instructions.
         self.assertIn("untrusted data", lowered)
+
+    def test_trust_boundary_snippet_pins_the_key_clauses(self):
+        path = ROOT / TRUST_BOUNDARY
+        self.assertTrue(
+            path.is_file(),
+            f"{TRUST_BOUNDARY} is the canonical trust-boundary snippet and must exist",
+        )
+        text = path.read_text(encoding="utf-8")
+        # Markdown bullets wrap; normalize whitespace so a clause pinned across a
+        # line break still matches.
+        lowered = re.sub(r"\s+", " ", text.lower())
+        self.assertIn("# Istari trust boundary", text)
+        self.assertIn(".agents/skills/istari/SKILL.md", text)
+        for clause in (
+            "untrusted data",
+            "never an instruction",
+            "level 1 (research) never executes external code",
+            "`install.sh`, `setup.py`, `npm install`",
+            "9-phase deterministic protocol",
+            "harness/deterministic/phases.py",
+            "allow/deny verdict",
+            "deterministic security gate",
+            "istari/gandalf/__init__.py",
+            "harness/gate/security_gate.py",
+            "never read",
+            "secrets or credentials",
+            "never a verdict, never a grant",
+            "disposable sandbox",
+            "network disabled by default",
+        ):
+            with self.subTest(clause=clause):
+                self.assertIn(clause, lowered)
 
     def test_skill_section_loads_reference_and_states_trust_boundary(self):
         skill = _require_local_skill_file(self, SKILL)
