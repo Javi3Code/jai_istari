@@ -228,6 +228,118 @@ class TrivyMissingDatabaseTests(unittest.TestCase):
         self.assertTrue(any("malformed" in reason for reason in decision.reasons))
 
 
+class SkippedScannerNeverCleanContractTests(unittest.TestCase):
+    """A skip is durable status evidence: never a clean pass, never a block."""
+
+    SKIPPED_SCANS = (
+        ("semgrep", "skipped: semgrep binary not found on PATH"),
+        ("gitleaks", "skipped: gitleaks binary not found on PATH"),
+        (
+            "trivy",
+            "skipped: trivy vulnerability database not available offline",
+        ),
+    )
+
+    def _scans_with_skip(self, skipped_name: str, skipped_summary: str):
+        by_name = {
+            "semgrep": ScanResult("semgrep", True, True, [], "no findings"),
+            "gitleaks": ScanResult("gitleaks", True, True, [], "no findings"),
+            "trivy": ScanResult("trivy", True, True, [], "no findings"),
+        }
+        by_name[skipped_name] = ScanResult(
+            skipped_name, False, True, [], skipped_summary
+        )
+        return (by_name["semgrep"], by_name["gitleaks"], by_name["trivy"])
+
+    def test_skipped_scanner_carries_not_scanned_note_and_no_blocking_reason(self):
+        for name, summary in self.SKIPPED_SCANS:
+            with self.subTest(scanner=name):
+                decision = evaluate_gate(
+                    evidence_with(scans=self._scans_with_skip(name, summary))
+                )
+                # A skip alone never blocks and is never a clean pass.
+                self.assertTrue(decision.allow, decision.reasons)
+                self.assertEqual(len(decision.reasons), 1)
+                note = decision.reasons[0]
+                self.assertTrue(note.startswith(f"scan {name}: not scanned:"), note)
+                self.assertIn(summary, note)
+                # No blocking reason is manufactured from the skip alone.
+                self.assertNotIn("failed", note)
+                self.assertNotIn("secret", note)
+                self.assertNotIn("finding", note)
+                # Clean scanners in the same evidence add no reasons.
+                for clean_name in ("semgrep", "gitleaks", "trivy"):
+                    if clean_name != name:
+                        self.assertNotIn(clean_name, note)
+
+    def test_all_scanners_skipped_gets_one_note_per_scanner_and_still_allows(self):
+        scans = tuple(
+            ScanResult(name, False, True, [], summary)
+            for name, summary in self.SKIPPED_SCANS
+        )
+        decision = evaluate_gate(evidence_with(scans=scans))
+        self.assertTrue(decision.allow, decision.reasons)
+        self.assertEqual(len(decision.reasons), 3)
+        for (name, summary), note in zip(self.SKIPPED_SCANS, decision.reasons):
+            self.assertTrue(note.startswith(f"scan {name}: not scanned:"), note)
+            self.assertIn(summary, note)
+
+    def test_clean_scan_output_remains_distinct_from_skipped_scan(self):
+        clean = evaluate_gate(evidence_with())
+        self.assertTrue(clean.allow)
+        self.assertEqual(clean.reasons, ())
+        skipped = evaluate_gate(
+            evidence_with(
+                scans=self._scans_with_skip("trivy", self.SKIPPED_SCANS[2][1])
+            )
+        )
+        self.assertTrue(skipped.allow, skipped.reasons)
+        self.assertNotEqual(skipped.reasons, clean.reasons)
+        self.assertEqual(len(skipped.reasons), 1)
+        self.assertIn("not scanned", skipped.reasons[0])
+        self.assertNotIn("semgrep", skipped.reasons[0])
+        self.assertNotIn("gitleaks", skipped.reasons[0])
+
+    def test_malformed_scan_evidence_still_blocks(self):
+        cases = (
+            (
+                "scans_none",
+                GateEvidence(
+                    inspection=clean_inspection(), scans=None, dependencies={}
+                ),
+            ),
+            (
+                "scans_non_sequence",
+                GateEvidence(
+                    inspection=clean_inspection(), scans=object(), dependencies={}
+                ),
+            ),
+            ("scan_object", evidence_with(scans=(object(),))),
+            (
+                "findings_not_a_sequence",
+                evidence_with(
+                    scans=(ScanResult("trivy", False, True, "not-a-list", ""),)
+                ),
+            ),
+            (
+                "malformed_finding_entry",
+                evidence_with(
+                    scans=(
+                        ScanResult("semgrep", True, True, ["not-a-mapping"], "1 finding"),
+                    )
+                ),
+            ),
+        )
+        for label, evidence in cases:
+            with self.subTest(case=label):
+                decision = evaluate_gate(evidence)
+                self.assertFalse(decision.allow, decision.reasons)
+                self.assertTrue(
+                    any("malformed" in reason for reason in decision.reasons),
+                    decision.reasons,
+                )
+
+
 class InspectionBlockingTests(unittest.TestCase):
     def test_inspection_flags_block(self):
         cases = [

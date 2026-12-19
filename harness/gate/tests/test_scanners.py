@@ -599,6 +599,113 @@ class ScannerProcessTests(unittest.TestCase):
             self.assertIn("1", result.summary)
 
 
+class MissingBinaryAndDatabaseSkipContractTests(unittest.TestCase):
+    """A skip is explicit evidence, never an empty clean scan or a finding."""
+
+    def _empty_path_env(self, tmp_path: Path) -> dict[str, str]:
+        empty_bin = tmp_path / "bin"
+        empty_bin.mkdir(exist_ok=True)
+        return {"PATH": str(empty_bin), "HOME": str(tmp_path / "home")}
+
+    def test_each_missing_binary_is_an_explicit_skip_not_a_clean_scan(self):
+        runners = (
+            ("semgrep", run_semgrep),
+            ("gitleaks", run_gitleaks),
+            ("trivy", run_trivy),
+        )
+        for name, runner in runners:
+            with self.subTest(scanner=name):
+                with tempfile.TemporaryDirectory() as tmp:
+                    tmp_path = Path(tmp)
+                    root = tmp_path / "repo"
+                    root.mkdir()
+                    result = runner(root, timeout=30, env=self._empty_path_env(tmp_path))
+                    self.assertEqual(result.name, name)
+                    self.assertFalse(result.available)
+                    self.assertTrue(result.ok)
+                    # Not a finding.
+                    self.assertEqual(result.findings, [])
+                    # The detail says skipped explicitly and is never the clean summary.
+                    self.assertIn("skipped", result.summary)
+                    self.assertIn(name, result.summary)
+                    self.assertIn("not found on PATH", result.summary)
+                    self.assertNotEqual(result.summary, "no findings")
+
+    def test_missing_offline_trivy_database_is_an_explicit_skip_not_a_clean_scan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            root = tmp_path / "repo"
+            root.mkdir()
+            bin_dir = tmp_path / "bin"
+            bin_dir.mkdir()
+            write_script(
+                bin_dir,
+                "trivy",
+                "echo 'fatal error: run error: init error: DB error: database error: "
+                "--skip-db-update cannot be specified on the first run' >&2\n"
+                "exit 1\n",
+            )
+            env = {"PATH": str(bin_dir), "HOME": str(tmp_path / "home")}
+            result = run_trivy(root, timeout=30, env=env)
+            self.assertEqual(result.name, "trivy")
+            self.assertFalse(result.available)
+            self.assertTrue(result.ok)
+            self.assertEqual(result.findings, [])
+            self.assertIn("skipped", result.summary)
+            self.assertIn("database", result.summary)
+            self.assertNotEqual(result.summary, "no findings")
+
+    def test_scanner_that_ran_clean_is_distinct_from_a_skipped_scanner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            root = tmp_path / "repo"
+            root.mkdir()
+            stub_bin = tmp_path / "stub-bin"
+            stub_bin.mkdir()
+            write_script(
+                stub_bin,
+                "trivy",
+                "printf '%s' '{\"Results\": []}'\nexit 0\n",
+            )
+            ran_clean = run_trivy(
+                root,
+                timeout=30,
+                env={"PATH": str(stub_bin), "HOME": str(tmp_path / "home")},
+            )
+            self.assertTrue(ran_clean.available, ran_clean.summary)
+            self.assertTrue(ran_clean.ok, ran_clean.summary)
+            self.assertEqual(ran_clean.findings, [])
+            self.assertEqual(ran_clean.summary, "no findings")
+            skipped = run_trivy(root, timeout=30, env=self._empty_path_env(tmp_path))
+        self.assertFalse(skipped.available)
+        self.assertTrue(skipped.ok)
+        self.assertNotEqual(skipped.summary, ran_clean.summary)
+
+    def test_missing_binary_skips_reach_the_gate_as_not_scanned_notes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            root = tmp_path / "repo"
+            root.mkdir()
+            env = self._empty_path_env(tmp_path)
+            scans = tuple(run_all_scanners(root, timeout=30, env=env))
+        self.assertEqual([scan.name for scan in scans], ["semgrep", "gitleaks", "trivy"])
+        decision = evaluate_gate(
+            GateEvidence(
+                inspection=inspection_evidence("repo"),
+                scans=scans,
+                dependencies={},
+            )
+        )
+        self.assertTrue(decision.allow, decision.reasons)
+        self.assertEqual(len(decision.reasons), 3)
+        for scan, note in zip(scans, decision.reasons):
+            self.assertFalse(scan.available)
+            self.assertTrue(scan.ok)
+            self.assertIn(scan.name, note)
+            self.assertIn("not scanned", note)
+            self.assertIn(scan.summary, note)
+
+
 class GitleaksConfigTests(unittest.TestCase):
     """The local ruleset must augment, not replace, the embedded defaults."""
 
