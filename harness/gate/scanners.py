@@ -37,6 +37,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping
 
+# S3/R3-S2: the root identity-gate degradation contract is user-visible
+# evidence text shared with harness/deterministic/adapters.py (the
+# govulncheck bridge). It lives in the neutral harness.evidence_contract
+# module — which imports neither harness layer, so there is no layering
+# cycle — and both modules consume it, so the mirrored strings cannot drift.
+from harness.evidence_contract import (
+    ROOT_IDENTITY_GATE_DEGRADATION,
+    identity_gate_degradations as _identity_gate_degradations,
+)
+
 try:  # F4/R3-resource-import-portability: the Unix-only resource module is
     # optional; without it this module stays importable and the scanner
     # limits degrade to a recorded NOT applied (see _apply_scanner_limits).
@@ -319,26 +329,12 @@ def _binary_provenance(name: str, executable: str) -> dict | None:
     return {"tool": name, "binary": str(path), "binary_sha256": digest}
 
 
-# F9/R4-A5: the "no provenance, no execution" identity gate relies on file
-# permissions: a binary that cannot be read cannot be hashed, so it is never
-# executed. As root every file is readable, so the gate silently degrades — a
-# binary unhashable to other users is still hashed and executed — and the unit
-# test proving the non-root behaviour is skipped under root. The root
-# deployment shape would keep that degradation invisible, so every scan result
-# carries a ``degradations`` map (empty in a normal deployment) and root runs
-# record this signal in the scan evidence.
-ROOT_IDENTITY_GATE_DEGRADATION = (
-    "running as root: the binary-identity gate is degraded — root can read "
-    "execute-only files, so a binary unhashable to other users would still "
-    "be executed"
-)
-
-
-def _identity_gate_degradations() -> dict:
-    """F9: root-deployment degradation signal; empty in a normal deployment."""
-    if hasattr(os, "geteuid") and os.geteuid() == 0:
-        return {"binary_identity_gate": ROOT_IDENTITY_GATE_DEGRADATION}
-    return {}
+# F9/R4-A5: the root identity-gate degradation contract (the evidence string
+# and the root-deployment signal) is defined once in the neutral
+# harness.evidence_contract module and imported above (S3/R3-S2): the two
+# consumer modules cannot import each other at module level, but both can
+# import the neutral contract, so the user-visible evidence string cannot
+# drift between the gate scanners and the deterministic adapters.
 
 
 def _scan_result(

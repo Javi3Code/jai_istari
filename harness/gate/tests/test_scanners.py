@@ -9,7 +9,6 @@ import json
 import os
 import shutil
 import stat
-import subprocess
 import tempfile
 import tomllib
 import unittest
@@ -29,6 +28,10 @@ from harness.gate.scanners import (
     run_gitleaks,
     run_semgrep,
     run_trivy,
+)
+from harness.scanner_test_doubles import (
+    EventuallyReapedScannerProcess as _EventuallyReapedScannerProcess,
+    StuckScannerProcess as _StuckScannerProcess,
 )
 
 # Both fake shapes below are built from adjacent string literals so the
@@ -67,42 +70,9 @@ def write_script(bin_dir: Path, name: str, body: str) -> Path:
     return path
 
 
-class _StuckScannerProcess:
-    """Fake scanner child stuck in uninterruptible sleep (F7 test double).
-
-    Every ``communicate`` times out — the grace period expires — and
-    ``poll`` never reports an exit, so the bounded reap deadline is the
-    only way out: exactly the shape ``_bounded_reap``'s expiry branch
-    handles. The pid is never a real process, so the process-group kill
-    falls back harmlessly.
-    """
-
-    pid = 999999
-    returncode = None
-
-    def communicate(self, timeout=None):
-        raise subprocess.TimeoutExpired(cmd=["stuck-scanner"], timeout=timeout)
-
-    def poll(self):
-        return None
-
-    def kill(self):
-        pass
-
-
-class _EventuallyReapedScannerProcess(_StuckScannerProcess):
-    """Stuck child that exits after a few polls: the bounded reap loop
-    succeeds instead of expiring (the loop's True branch)."""
-
-    def __init__(self, polls_until_exit: int = 3):
-        self._polls_until_exit = polls_until_exit
-        self._polls = 0
-
-    def poll(self):
-        self._polls += 1
-        if self._polls >= self._polls_until_exit:
-            return -9  # SIGKILL delivery observed by the poll loop
-        return None
+# The stuck/reaped scanner doubles are shared with the deterministic adapter
+# tests via harness.scanner_test_doubles (S2/R3-S1): one definition, and a
+# pid that can never name a real process group on this host.
 
 
 class ScanResultTests(unittest.TestCase):
@@ -1372,6 +1342,22 @@ class ScannerLimitPolicyTests(unittest.TestCase):
         outcomes = result.limit_outcomes
         self.assertIs(outcomes["cpu"]["applied"], False)
         self.assertEqual(outcomes["cpu"]["status"], "NOT applied")
+
+
+class SharedScannerDoubleTests(unittest.TestCase):
+    """S2/R3-S1: the shared reap test doubles must use a pid that can never
+    name a real process or process group on this host, so the production
+    ``os.getpgid``/``os.killpg`` path falls back harmlessly instead of
+    targeting an unrelated process group."""
+
+    def test_double_pid_cannot_name_a_real_process_group(self):
+        from harness.scanner_test_doubles import FAKE_SCANNER_PID
+
+        # Above any kernel pid space: Linux kernel.pid_max caps at 4194304,
+        # this host's macOS kern.maxproc is 16000.
+        self.assertGreater(FAKE_SCANNER_PID, 4194304)
+        with self.assertRaises(ProcessLookupError):
+            os.getpgid(FAKE_SCANNER_PID)
 
 
 if __name__ == "__main__":

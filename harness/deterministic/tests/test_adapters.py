@@ -21,6 +21,10 @@ from harness.deterministic import adapters
 from harness.deterministic.models import Candidate, PipelineContext
 from harness.deterministic.phases import PHASES
 from harness.deterministic.sandbox import CommandResult, minimal_env
+from harness.scanner_test_doubles import (
+    EventuallyReapedScannerProcess as _EventuallyReapedScannerProcess,
+    StuckScannerProcess as _StuckScannerProcess,
+)
 
 COMMIT = "b" * 40
 
@@ -1064,39 +1068,9 @@ class FakeGovulncheckRunner:
         )
 
 
-class _StuckScannerProcess:
-    """Fake scanner child stuck in uninterruptible sleep (F7 test double):
-    every ``communicate`` times out — the grace period expires — and
-    ``poll`` never reports an exit, so the bounded reap deadline is the only
-    way out. The pid is never a real process, so the process-group kill falls
-    back harmlessly."""
-
-    pid = 999999
-    returncode = None
-
-    def communicate(self, timeout=None):
-        raise subprocess.TimeoutExpired(cmd=["stuck-scanner"], timeout=timeout)
-
-    def poll(self):
-        return None
-
-    def kill(self):
-        pass
-
-
-class _EventuallyReapedScannerProcess(_StuckScannerProcess):
-    """Stuck child that exits after a few polls: the bounded reap loop
-    succeeds instead of expiring (the loop's True branch)."""
-
-    def __init__(self, polls_until_exit: int = 3):
-        self._polls_until_exit = polls_until_exit
-        self._polls = 0
-
-    def poll(self):
-        self._polls += 1
-        if self._polls >= self._polls_until_exit:
-            return -9  # SIGKILL delivery observed by the poll loop
-        return None
+# The stuck/reaped scanner doubles are shared with the gate scanner tests via
+# harness.scanner_test_doubles (S2/R3-S1): one definition, and a pid that can
+# never name a real process group on this host.
 
 
 class TestGovulncheckBridge(unittest.TestCase):
@@ -2002,7 +1976,48 @@ class TestAnalyzerProcessHardening(unittest.TestCase):
                 self.root, binary=binary, db_dir=str(self.db)
             )
         self.assertEqual(result["status"], "advisory", msg=result)
-        self.assertEqual(result["degradations"], {})
+        # S6/R3-W3: the empty case omits the key entirely (byte-identical to
+        # the baseline evidence), matching the _scan_summary convention.
+        self.assertNotIn("degradations", result)
+
+    def test_normal_deployment_govulncheck_key_set_is_pinned(self):
+        # S6/R3-W3: a normal (non-root) deployment result must stay
+        # byte-identical to the baseline evidence — no empty "degradations"
+        # key — matching the _scan_summary convention. The exact key set of
+        # an executed advisory result is pinned here so any shape drift
+        # fails loudly.
+        binary = self._script_binary(
+            "govulncheck",
+            "import json\n"
+            "print(json.dumps({'config': {'protocol_version': '1.11.0'}}))\n",
+        )
+        with mock.patch.object(adapters.os, "geteuid", return_value=1000):
+            result = adapters.govulncheck_advisory(
+                self.root, binary=binary, db_dir=str(self.db)
+            )
+        self.assertEqual(result["status"], "advisory", msg=result)
+        self.assertNotIn("degradations", result)
+        self.assertEqual(
+            set(result),
+            {
+                "tool",
+                "advisory_only",
+                "executed",
+                "status",
+                "offline",
+                "exit_code",
+                "finding_count",
+                "findings",
+                "argv",
+                "db",
+                "provenance",
+                "limit_outcomes",
+            },
+        )
+        # The skip path keeps the same convention: no empty key.
+        skipped = adapters.govulncheck_advisory(self.base / "absent")
+        self.assertEqual(skipped["status"], "skipped")
+        self.assertNotIn("degradations", skipped)
 
     def test_killed_scanner_is_failure_never_clean(self):
         binary = self._script_binary(
@@ -3335,6 +3350,38 @@ class GovulncheckLimitPolicyTests(unittest.TestCase):
         self.assertEqual(outcomes["address_space"]["status"], "NOT applied")
         self.assertIs(outcomes["cpu"]["applied"], True)
         self.assertIs(outcomes["file_size"]["applied"], True)
+
+
+class SharedIdentityGateContractTests(unittest.TestCase):
+    """S3/R3-S2: the root-degradation evidence string is user-visible text
+    shared by the gate scanners and the deterministic adapters. Both modules
+    must consume the single neutral contract (harness.evidence_contract) so
+    the mirrored strings cannot drift silently."""
+
+    def test_both_modules_consume_the_shared_contract(self):
+        from harness import evidence_contract
+        from harness.gate import scanners
+
+        self.assertIs(
+            scanners.ROOT_IDENTITY_GATE_DEGRADATION,
+            evidence_contract.ROOT_IDENTITY_GATE_DEGRADATION,
+        )
+        self.assertIs(
+            adapters.ROOT_IDENTITY_GATE_DEGRADATION,
+            evidence_contract.ROOT_IDENTITY_GATE_DEGRADATION,
+        )
+        self.assertIs(
+            scanners._identity_gate_degradations,
+            evidence_contract.identity_gate_degradations,
+        )
+        self.assertIs(
+            adapters._identity_gate_degradations,
+            evidence_contract.identity_gate_degradations,
+        )
+        self.assertEqual(
+            scanners.ROOT_IDENTITY_GATE_DEGRADATION,
+            adapters.ROOT_IDENTITY_GATE_DEGRADATION,
+        )
 
 
 if __name__ == "__main__":

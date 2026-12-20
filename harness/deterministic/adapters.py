@@ -48,6 +48,16 @@ try:  # F4/R3-resource-import-portability: the Unix-only resource module is
 except ImportError:  # pragma: no cover - platform-dependent
     resource = None  # type: ignore[assignment]
 
+# S3/R3-S2: the root identity-gate degradation contract is user-visible
+# evidence text shared with harness/gate/scanners.py. It lives in the neutral
+# harness.evidence_contract module — which imports neither harness layer, so
+# there is no layering cycle — and both modules consume it, so the mirrored
+# strings cannot drift.
+from harness.evidence_contract import (
+    ROOT_IDENTITY_GATE_DEGRADATION,
+    identity_gate_degradations as _identity_gate_degradations,
+)
+
 from .models import Candidate, PhaseResult, PipelineContext, json_safe
 from .phases import PHASES
 from .pipeline import PhaseAdapters
@@ -1982,25 +1992,12 @@ SCANNER_FILE_SIZE_BYTES = 64 * 1024 * 1024
 SCANNER_MAX_CONFIG_KEYS = 8
 SCANNER_MAX_CONFIG_KEY_CHARS = 64
 
-# F9/R4-A5: the "no provenance, no execution" identity gate relies on file
-# permissions, so it silently degrades as root (root can read execute-only
-# files; a binary unhashable to other users is still hashed and executed).
-# The advisory evidence records this deployment-shape degradation so a root
-# CI shape keeps it visible. Mirrored from harness/gate/scanners.py — the two
-# modules cannot import each other at module level without a layering cycle
-# (the same reason the SCANNER_* bounds are duplicated).
-ROOT_IDENTITY_GATE_DEGRADATION = (
-    "running as root: the binary-identity gate is degraded — root can read "
-    "execute-only files, so a binary unhashable to other users would still "
-    "be executed"
-)
-
-
-def _identity_gate_degradations() -> dict:
-    """F9: root-deployment degradation signal; empty in a normal deployment."""
-    if hasattr(os, "geteuid") and os.geteuid() == 0:
-        return {"binary_identity_gate": ROOT_IDENTITY_GATE_DEGRADATION}
-    return {}
+# F9/R4-A5: the root identity-gate degradation contract (the evidence string
+# and the root-deployment signal) is defined once in the neutral
+# harness.evidence_contract module and imported above (S3/R3-S2): the two
+# consumer modules cannot import each other at module level, but both can
+# import the neutral contract, so the user-visible evidence string cannot
+# drift between the gate scanners and the deterministic adapters.
 
 
 def _write_limit_outcomes(
@@ -2605,11 +2602,15 @@ def govulncheck_advisory(
         "tool": "govulncheck",
         "advisory_only": True,
         "executed": False,
-        # F9/R4-A5: the deployment-shape degradation signal rides on every
-        # result (empty in a normal deployment), so a root CI shape keeps it
-        # visible in the advisory evidence.
-        "degradations": _identity_gate_degradations(),
     }
+    # F9/R4-A5 + S6/R3-W3: the deployment-shape degradation signal rides on
+    # the result only when non-empty, so a root CI shape keeps it visible
+    # while a normal (non-root) deployment stays byte-identical to the
+    # baseline evidence (no empty "degradations" key), matching the
+    # _scan_summary convention.
+    base_degradations = _identity_gate_degradations()
+    if base_degradations:
+        base["degradations"] = base_degradations
     if not (root_path / "go.mod").is_file():
         return {**base, "status": "skipped", "reason": "not a go module: go.mod absent"}
     if binary is None:
@@ -2827,8 +2828,13 @@ def adapter_dependency_review(
             "executed": False,
             "status": "skipped",
             "reason": "; ".join(config_problems),
-            "degradations": _identity_gate_degradations(),
         }
+        # S6/R3-W3: same convention as govulncheck_advisory — the key is
+        # present only when the signal is non-empty, keeping the
+        # normal-deployment evidence byte-identical.
+        config_degradations = _identity_gate_degradations()
+        if config_degradations:
+            govulncheck["degradations"] = config_degradations
     else:
         govulncheck = govulncheck_advisory(
             root, db_dir=db_dir, binary=binary, runner=runner, timeout=timeout
