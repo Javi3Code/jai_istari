@@ -7,7 +7,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from .models import Candidate, PhaseResult, PipelineContext, PipelineResult
+from .models import (
+    Candidate,
+    CapabilityRequest,
+    PhaseResult,
+    PipelineContext,
+    PipelineResult,
+    json_safe,
+)
 from .phases import PHASES, PhaseSpec
 
 ADAPTER_NAMES: tuple[str, ...] = (
@@ -46,7 +53,13 @@ class Pipeline:
     def __init__(self, adapters: PhaseAdapters) -> None:
         self.adapters = adapters
 
-    def run(self, candidate: Candidate, workdir: Path | str | None = None) -> PipelineResult:
+    def run(
+        self,
+        candidate: Candidate,
+        workdir: Path | str | None = None,
+        capability_policy: object | None = None,
+        capability_request: CapabilityRequest | None = None,
+    ) -> PipelineResult:
         if workdir is None:
             workdir_path = Path(tempfile.mkdtemp(prefix="gandalf-workdir-"))
         else:
@@ -58,8 +71,27 @@ class Pipeline:
             "phase_conditions": [],
         }
         context = PipelineContext(
-            candidate=candidate, workdir=workdir_path, evidence=evidence
+            candidate=candidate,
+            workdir=workdir_path,
+            evidence=evidence,
+            capability_policy=capability_policy,
+            capability_request=capability_request,
         )
+        # S1: capability governance at the entry point. The policy stays
+        # optional at the API level, but its presence or absence is durable
+        # evidence; a supplied policy is evaluated deny-only and fail closed
+        # before any phase runs.
+        governance = self._capability_governance(
+            capability_policy, capability_request
+        )
+        evidence["capability_governance"] = governance
+        if governance["active"] and not governance["allow"]:
+            return PipelineResult(
+                candidate=candidate,
+                phases=[],
+                passed=False,
+                evidence=evidence,
+            )
         results: list[PhaseResult] = []
 
         for spec, adapter_name in zip(PHASES, ADAPTER_NAMES):
@@ -99,6 +131,55 @@ class Pipeline:
             passed=passed,
             evidence=evidence,
         )
+
+    @staticmethod
+    def _capability_governance(
+        policy: object | None, request: CapabilityRequest | None
+    ) -> dict:
+        """Evaluate the optional capability policy at the entry point.
+
+        Deny-only and fail closed, reusing the same deny-only helper the
+        Gandalf adapter reads (``harness.gate.capability_check``). A supplied
+        policy without a request, a raising policy, or any check failure
+        yields ``allow=False`` with a recorded reason; the run never crashes.
+        With no policy the governance record is explicitly inactive, so the
+        evidence states honestly that capability governance was not active.
+        """
+        if policy is None:
+            return {"active": False}
+        if request is None:
+            return {
+                "active": True,
+                "allow": False,
+                "reasons": [
+                    "capability: policy supplied without a capability "
+                    "request; denying fail closed"
+                ],
+            }
+        try:
+            from harness.gate.capability_check import check_capability
+
+            decision = check_capability(
+                policy,
+                getattr(request, "wizard", None),
+                getattr(request, "tool", None),
+                resource=getattr(request, "resource", None),
+                approval_token=getattr(request, "approval_token", None),
+            )
+            allow = getattr(decision, "allow", False) is True
+            reasons = [
+                json_safe(reason)
+                for reason in (getattr(decision, "reasons", ()) or ())
+            ]
+        except Exception as exc:  # noqa: BLE001 - governance never crashes the run
+            allow = False
+            reasons = [
+                f"capability: governance check failed: "
+                f"{type(exc).__name__}: {exc}"
+            ]
+        if not allow and not reasons:
+            reasons = ["capability: denied without reason"]
+        return {"active": True, "allow": allow, "reasons": reasons}
 
     @staticmethod
     def _validate(spec: PhaseSpec, raw: Any) -> PhaseResult:

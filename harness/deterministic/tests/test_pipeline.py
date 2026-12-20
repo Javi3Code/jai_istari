@@ -8,10 +8,12 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from harness.deterministic.models import (
     Candidate,
+    CapabilityRequest,
     PhaseResult,
     PipelineContext,
     PipelineResult,
@@ -46,6 +48,42 @@ EXPECTED_ADAPTERS = (
 
 def make_candidate(commit="a" * 40):
     return Candidate(owner="octocat", repo="Hello-World", commit=commit, query="small repo")
+
+
+class _RecordingPolicy:
+    """Duck-typed capability evaluator that records the forwarded request."""
+
+    def __init__(self, decision):
+        self._decision = decision
+        self.calls = []
+
+    def evaluate(self, wizard, tool, approval_token=None, resource=None):
+        self.calls.append(
+            {
+                "wizard": wizard,
+                "tool": tool,
+                "approval_token": approval_token,
+                "resource": resource,
+            }
+        )
+        if isinstance(self._decision, BaseException):
+            raise self._decision
+        return self._decision
+
+
+class _RaisingPolicy:
+    """Duck-typed capability evaluator that always raises."""
+
+    def evaluate(self, wizard, tool, approval_token=None, resource=None):
+        raise RuntimeError("evaluator exploded")
+
+
+def _allow_decision():
+    return SimpleNamespace(allowed=True, reason="granted")
+
+
+def _deny_decision(reason):
+    return SimpleNamespace(allowed=False, reason=reason)
 
 
 def make_adapters(records, override=None):
@@ -142,6 +180,9 @@ class TestPipeline(unittest.TestCase):
                 [
                     "workdir",
                     "phase_conditions",
+                    # S1: capability governance state is durable evidence
+                    # even when no policy is supplied (governance inactive).
+                    "capability_governance",
                     "search",
                     "verify",
                     "download",
@@ -418,6 +459,139 @@ class TestCli(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.code, 2)
         self.assertIn("gate-profile", stderr.getvalue())
+
+
+class TestCapabilityGovernance(unittest.TestCase):
+    """S1: capability governance at the pipeline entry point (``Pipeline.run``).
+
+    The policy stays optional at the API level, but its presence or absence
+    must be recorded in the run evidence. A supplied policy is evaluated
+    deny-only and fail closed through the same helper the Gandalf adapter
+    uses; a denial, a raising policy or a missing request blocks the run
+    before any phase executes, and the run never crashes.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.workdir = Path(self._tmp.name)
+
+    def test_no_policy_records_governance_inactive_and_run_proceeds(self):
+        records = []
+        result = Pipeline(make_adapters(records)).run(
+            make_candidate(), workdir=self.workdir
+        )
+        self.assertTrue(result.passed)
+        self.assertEqual(records, list(EXPECTED_ADAPTERS))
+        self.assertEqual(
+            result.evidence["capability_governance"], {"active": False}
+        )
+        json.dumps(result.to_dict())
+
+    def test_policy_and_request_are_injected_into_the_pipeline_context(self):
+        records = []
+        seen = {}
+
+        def verify_outputs(ctx):
+            seen["policy"] = ctx.capability_policy
+            seen["request"] = ctx.capability_request
+            return PhaseResult(
+                number=9,
+                name="verify results",
+                passed=True,
+                condition="Evidence verified",
+                evidence={"marker_9": 9},
+            )
+
+        policy = _RecordingPolicy(_allow_decision())
+        request = CapabilityRequest(
+            wizard="gandalf",
+            tool="static_scan",
+            resource="octocat/Hello-World",
+            approval_token="token-1",
+        )
+        adapters = make_adapters(
+            records, override={"verify_outputs": verify_outputs}
+        )
+        result = Pipeline(adapters).run(
+            make_candidate(),
+            workdir=self.workdir,
+            capability_policy=policy,
+            capability_request=request,
+        )
+        self.assertTrue(result.passed)
+        self.assertEqual(records, list(EXPECTED_ADAPTERS))
+        # The existing injection path: adapters read the context fields.
+        self.assertIs(seen["policy"], policy)
+        self.assertIs(seen["request"], request)
+        self.assertEqual(
+            policy.calls,
+            [
+                {
+                    "wizard": "gandalf",
+                    "tool": "static_scan",
+                    "approval_token": "token-1",
+                    "resource": "octocat/Hello-World",
+                }
+            ],
+        )
+        self.assertEqual(
+            result.evidence["capability_governance"],
+            {"active": True, "allow": True, "reasons": []},
+        )
+
+    def test_denied_policy_fails_closed_before_any_phase(self):
+        records = []
+        policy = _RecordingPolicy(_deny_decision("unknown wizard: sauron"))
+        request = CapabilityRequest(wizard="sauron", tool="static_scan")
+        result = Pipeline(make_adapters(records)).run(
+            make_candidate(),
+            workdir=self.workdir,
+            capability_policy=policy,
+            capability_request=request,
+        )
+        self.assertFalse(result.passed)
+        self.assertEqual(records, [])
+        self.assertEqual(result.phases, [])
+        governance = result.evidence["capability_governance"]
+        self.assertTrue(governance["active"])
+        self.assertFalse(governance["allow"])
+        self.assertIn("unknown wizard: sauron", governance["reasons"])
+        json.dumps(result.to_dict())
+
+    def test_raising_policy_fails_closed_and_is_recorded(self):
+        records = []
+        request = CapabilityRequest(wizard="gandalf", tool="static_scan")
+        result = Pipeline(make_adapters(records)).run(
+            make_candidate(),
+            workdir=self.workdir,
+            capability_policy=_RaisingPolicy(),
+            capability_request=request,
+        )
+        self.assertFalse(result.passed)
+        self.assertEqual(records, [])
+        governance = result.evidence["capability_governance"]
+        self.assertTrue(governance["active"])
+        self.assertFalse(governance["allow"])
+        self.assertTrue(governance["reasons"])
+        self.assertIn("RuntimeError", " ".join(governance["reasons"]))
+
+    def test_policy_without_request_denies_fail_closed(self):
+        records = []
+        policy = _RecordingPolicy(_allow_decision())
+        result = Pipeline(make_adapters(records)).run(
+            make_candidate(),
+            workdir=self.workdir,
+            capability_policy=policy,
+        )
+        self.assertFalse(result.passed)
+        self.assertEqual(records, [])
+        governance = result.evidence["capability_governance"]
+        self.assertTrue(governance["active"])
+        self.assertFalse(governance["allow"])
+        self.assertTrue(governance["reasons"])
+        # The evaluator is never consulted without a request to evaluate.
+        self.assertEqual(policy.calls, [])
 
 
 class TestFullPipelineWithFakeAdapters(unittest.TestCase):
