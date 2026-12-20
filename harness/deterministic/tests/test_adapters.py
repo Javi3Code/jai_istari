@@ -2103,7 +2103,17 @@ class TestStaticScanAdapter(unittest.TestCase):
             calls["evidence"] = evidence
             return decision
 
+        class DeterministicSecurityGate:
+            def __init__(self, profile="normal"):
+                calls["profile"] = profile
+                self.profile = profile
+
+            def evaluate(self, evidence):
+                calls["evidence"] = evidence
+                return decision
+
         gate.evaluate_gate = evaluate_gate
+        gate.DeterministicSecurityGate = DeterministicSecurityGate
         interfaces = types.ModuleType("harness.probabilistic.interfaces")
 
         def GateEvidence(*, inspection, scans, dependencies):
@@ -2176,6 +2186,201 @@ class TestStaticScanAdapter(unittest.TestCase):
         self.assertEqual(result.condition, "Analysis completed")
         self.assertIn("error", result.evidence)
         self.assertEqual(result.evidence["scanners"], [])
+
+    # -- S4: operator-selectable gate profile -------------------------------
+
+    def test_default_profile_is_strict_and_recorded_in_evidence(self):
+        calls = {}
+        decision = SimpleNamespace(allow=True, reasons=("all clear",))
+        with mock.patch.dict(sys.modules, self._fake_modules(decision, calls)):
+            result = adapters.adapter_static_scan(self._ctx())
+        self.assertTrue(result.passed)
+        self.assertEqual(calls["profile"], "strict")
+        self.assertEqual(result.evidence["gate_profile"], "strict")
+
+    def test_explicit_profiles_are_threaded_to_the_gate(self):
+        for profile in ("normal", "exploratory"):
+            with self.subTest(profile=profile):
+                calls = {}
+                decision = SimpleNamespace(allow=True, reasons=())
+                with mock.patch.dict(sys.modules, self._fake_modules(decision, calls)):
+                    result = adapters.adapter_static_scan(
+                        self._ctx(), gate_profile=profile
+                    )
+                self.assertTrue(result.passed)
+                self.assertEqual(calls["profile"], profile)
+                self.assertEqual(result.evidence["gate_profile"], profile)
+
+    def test_invalid_profile_fails_closed_without_scanning(self):
+        calls = {}
+        decision = SimpleNamespace(allow=True, reasons=())
+        with mock.patch.dict(sys.modules, self._fake_modules(decision, calls)):
+            result = adapters.adapter_static_scan(
+                self._ctx(), gate_profile="permissive"
+            )
+        self.assertFalse(result.passed)
+        self.assertEqual(result.number, 5)
+        self.assertEqual(result.condition, "Analysis completed")
+        self.assertIn("permissive", result.evidence["error"])
+        self.assertEqual(result.evidence["scanners"], [])
+        self.assertIs(result.evidence["analysis_completed"], False)
+        self.assertEqual(result.evidence["gate_profile"], "permissive")
+        # The scanners and the gate never ran for an invalid profile.
+        self.assertEqual(calls, {})
+
+    def test_gate_profiles_mirror_the_gate_module(self):
+        from harness.gate.security_gate import (
+            GATE_PROFILES as GATE_MODULE_PROFILES,
+        )
+
+        self.assertEqual(adapters.GATE_PROFILES, GATE_MODULE_PROFILES)
+        self.assertEqual(adapters.DEFAULT_GATE_PROFILE, "strict")
+
+    def test_default_adapters_rejects_invalid_profile(self):
+        with self.assertRaises(ValueError):
+            adapters.default_adapters("permissive")
+
+
+class TestGateProfileIntegration(unittest.TestCase):
+    """S4 wiring: the real deterministic gate enforces the selected profile
+    through adapter_static_scan (fake scanner bridge, real gate module).
+
+    An incomplete scan set under strict must never be presented as a
+    successful security validation; normal and exploratory remain available
+    to the operator.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = write_tree(
+            Path(self._tmp.name) / "repo", {"app.py": "print(1)\n"}
+        )
+        self.inspect = {
+            "root": str(self.root),
+            "file_count": 1,
+            "inventory": [{"path": "app.py"}],
+            "flags": {},
+            "sha256_manifest": {"app.py": "a" * 64},
+            "install_scripts": [],
+            "hooks": [],
+            "binaries": [],
+            "symlinks": [],
+            "path_traversal": [],
+            "integrity_mismatches": [],
+            "no_execution": True,
+        }
+
+    def _ctx(self):
+        return make_ctx(
+            Path(self._tmp.name),
+            evidence={"download": {"root": str(self.root)}, "inspect": self.inspect},
+        )
+
+    def _fake_scanners(self, scans):
+        scanners = types.ModuleType("harness.gate.scanners")
+
+        def run_all_scanners(root, timeout=0):
+            return list(scans)
+
+        scanners.run_all_scanners = run_all_scanners
+        return {"harness.gate.scanners": scanners}
+
+    @staticmethod
+    def _mixed_scans():
+        return [
+            SimpleNamespace(
+                name="semgrep", available=True, ok=True, findings=[], summary="clean"
+            ),
+            SimpleNamespace(
+                name="trivy",
+                available=False,
+                ok=True,
+                findings=[],
+                summary="skipped: vulnerability database not available offline",
+            ),
+        ]
+
+    def test_strict_blocks_when_a_scanner_did_not_run(self):
+        with mock.patch.dict(
+            sys.modules, self._fake_scanners(self._mixed_scans())
+        ):
+            result = adapters.adapter_static_scan(self._ctx())  # default: strict
+        self.assertFalse(result.passed)
+        self.assertEqual(result.evidence["gate_profile"], "strict")
+        self.assertFalse(result.evidence["gate"]["allow"])
+        reasons = result.evidence["gate"]["reasons"]
+        self.assertTrue(
+            any("strict profile" in reason for reason in reasons), reasons
+        )
+        self.assertTrue(
+            any("trivy" in reason and "not scanned" in reason for reason in reasons),
+            reasons,
+        )
+
+    def test_normal_profile_allows_with_a_not_scanned_note(self):
+        with mock.patch.dict(
+            sys.modules, self._fake_scanners(self._mixed_scans())
+        ):
+            result = adapters.adapter_static_scan(
+                self._ctx(), gate_profile="normal"
+            )
+        self.assertTrue(result.passed)
+        self.assertEqual(result.evidence["gate_profile"], "normal")
+        self.assertTrue(result.evidence["gate"]["allow"])
+        reasons = result.evidence["gate"]["reasons"]
+        self.assertTrue(
+            any("trivy" in reason and "not scanned" in reason for reason in reasons),
+            reasons,
+        )
+        self.assertFalse(
+            any("strict profile" in reason for reason in reasons), reasons
+        )
+
+    def test_exploratory_profile_marks_incomplete_evaluation(self):
+        with mock.patch.dict(
+            sys.modules, self._fake_scanners(self._mixed_scans())
+        ):
+            result = adapters.adapter_static_scan(
+                self._ctx(), gate_profile="exploratory"
+            )
+        self.assertTrue(result.passed)
+        self.assertEqual(result.evidence["gate_profile"], "exploratory")
+        self.assertTrue(result.evidence["gate"]["allow"])
+        reasons = result.evidence["gate"]["reasons"]
+        self.assertTrue(
+            any(
+                "profile exploratory: evaluation incomplete" in reason
+                for reason in reasons
+            ),
+            reasons,
+        )
+
+    def test_strict_allows_fully_run_clean_scans(self):
+        scans = [
+            SimpleNamespace(
+                name=name, available=True, ok=True, findings=[], summary="clean"
+            )
+            for name in ("semgrep", "gitleaks", "trivy")
+        ]
+        with mock.patch.dict(sys.modules, self._fake_scanners(scans)):
+            result = adapters.adapter_static_scan(self._ctx())
+        self.assertTrue(result.passed)
+        self.assertTrue(result.evidence["gate"]["allow"])
+        self.assertEqual(result.evidence["gate"]["reasons"], [])
+
+    def test_default_adapters_binds_the_selected_profile(self):
+        with mock.patch.dict(
+            sys.modules, self._fake_scanners(self._mixed_scans())
+        ):
+            strict_result = adapters.default_adapters().static_scan(self._ctx())
+            normal_result = adapters.default_adapters(
+                gate_profile="normal"
+            ).static_scan(self._ctx())
+        self.assertFalse(strict_result.passed)
+        self.assertEqual(strict_result.evidence["gate_profile"], "strict")
+        self.assertTrue(normal_result.passed)
+        self.assertEqual(normal_result.evidence["gate_profile"], "normal")
 
 
 class TestTrustedTestCommands(unittest.TestCase):
@@ -2437,15 +2642,95 @@ class TestRunTestsAdapter(unittest.TestCase):
         self.assertEqual(result.condition, "No access to secrets")
         self.assertIn("error", result.evidence)
 
-    def test_passes_without_allowlisted_tests(self):
+    def test_no_tests_is_explicitly_not_applicable_and_completes_phase(self):
+        # S5 (parent decision): the audit accepts that some repositories
+        # have no tests, so the phase completes; but the evidence must keep
+        # the explicit NOT APPLICABLE marker, must not claim test
+        # verification (passed_tests stays null, no error), and must stay
+        # distinguishable from NOT EXECUTED and failed.
         sandbox = FakeSandbox(self.sandbox_root)
         result = adapters.adapter_run_tests(
             self._ctx(sandbox, inventory=[{"path": "src/app.py", "symlink": False}])
         )
         self.assertTrue(result.passed)
+        self.assertEqual(result.evidence["test_outcome"], "NOT APPLICABLE")
+        self.assertIsNone(result.evidence["passed_tests"])
+        self.assertNotIn("error", result.evidence)
         self.assertEqual(result.evidence["commands"], [])
         self.assertEqual(result.evidence["results"], [])
         self.assertEqual(sandbox.calls, [])
+
+    def test_passing_tests_record_passed_outcome(self):
+        # PRESERVE: executed-and-passed stays a success, now with the
+        # explicit outcome field.
+        sandbox = FakeSandbox(self.sandbox_root, exit_codes=[0])
+        result = adapters.adapter_run_tests(self._ctx(sandbox))
+        self.assertTrue(result.passed)
+        self.assertEqual(result.evidence["test_outcome"], "passed")
+        self.assertIs(result.evidence["passed_tests"], True)
+
+    def test_failing_tests_record_failed_outcome(self):
+        # PRESERVE: a failing test command still fails the phase with the
+        # same error text, now classified as "failed" (executed, not passed).
+        sandbox = FakeSandbox(self.sandbox_root, exit_codes=[1])
+        result = adapters.adapter_run_tests(self._ctx(sandbox))
+        self.assertFalse(result.passed)
+        self.assertEqual(result.evidence["test_outcome"], "failed")
+        self.assertIs(result.evidence["passed_tests"], False)
+        self.assertEqual(
+            result.evidence["error"],
+            "one or more allowlisted test commands failed",
+        )
+
+    def test_timeout_records_not_executed_outcome(self):
+        sandbox = FakeSandbox(self.sandbox_root, timed_out=True)
+        result = adapters.adapter_run_tests(self._ctx(sandbox))
+        self.assertFalse(result.passed)
+        self.assertEqual(result.evidence["test_outcome"], "NOT EXECUTED")
+        self.assertIs(result.evidence["passed_tests"], False)
+
+    def test_sandbox_error_records_not_executed_outcome(self):
+        class ErroringSandbox(FakeSandbox):
+            def run(self, argv, timeout=30, cwd=None):
+                self.calls.append((list(argv), timeout, cwd))
+                raise RuntimeError("sandbox refused")
+
+        sandbox = ErroringSandbox(self.sandbox_root, exit_codes=[0])
+        result = adapters.adapter_run_tests(self._ctx(sandbox))
+        self.assertFalse(result.passed)
+        self.assertEqual(result.evidence["test_outcome"], "NOT EXECUTED")
+        self.assertIs(result.evidence["passed_tests"], False)
+        self.assertTrue(result.evidence["results"][0]["error"])
+
+    def test_missing_sandbox_records_not_executed_outcome(self):
+        ctx = make_ctx(
+            self.workdir,
+            evidence={"inspect": {"inventory": []}, "build_sandbox": {}},
+        )
+        result = adapters.adapter_run_tests(ctx)
+        self.assertFalse(result.passed)
+        self.assertEqual(result.evidence["test_outcome"], "NOT EXECUTED")
+        self.assertIn("error", result.evidence)
+
+    def test_env_read_failure_records_not_executed_outcome(self):
+        class BadEnvSandbox(FakeSandbox):
+            def env(self):
+                raise RuntimeError("env unreadable")
+
+        sandbox = BadEnvSandbox(self.sandbox_root)
+        result = adapters.adapter_run_tests(self._ctx(sandbox))
+        self.assertFalse(result.passed)
+        self.assertEqual(result.evidence["test_outcome"], "NOT EXECUTED")
+        self.assertIn("error", result.evidence)
+
+    def test_secret_env_records_not_executed_outcome(self):
+        env = minimal_env(self.base / "work")
+        env["GITHUB_TOKEN"] = "ghp_leak"
+        sandbox = FakeSandbox(self.sandbox_root, exit_codes=[0], env=env)
+        result = adapters.adapter_run_tests(self._ctx(sandbox))
+        self.assertFalse(result.passed)
+        self.assertEqual(result.evidence["test_outcome"], "NOT EXECUTED")
+        self.assertIs(result.evidence["no_secrets"], False)
 
     def test_records_unapplied_limit_outcomes_as_not_applied(self):
         outcomes = {
@@ -2533,6 +2818,7 @@ class TestVerifyOutputsAdapter(unittest.TestCase):
                 ],
                 "no_secrets": True,
                 "passed_tests": True,
+                "test_outcome": "passed",
             },
         }
 
@@ -2587,6 +2873,40 @@ class TestVerifyOutputsAdapter(unittest.TestCase):
     def test_denies_when_tests_failed(self):
         evidence = self._evidence()
         evidence["run_tests"]["results"][0]["exit_code"] = 1
+        result = self._run(evidence)
+        self.assertFalse(result.passed)
+        self.assertIn("tests", self._failed_checks(result))
+
+    def test_denies_when_tests_not_applicable(self):
+        # S5 (parent decision): phase 8 completes a repository without
+        # tests with an explicit NOT APPLICABLE marker, but phase 9 must
+        # never present that as a successful test execution.
+        evidence = self._evidence()
+        evidence["run_tests"] = {
+            "commands": [],
+            "results": [],
+            "no_secrets": True,
+            "passed_tests": None,
+            "test_outcome": "NOT APPLICABLE",
+        }
+        result = self._run(evidence)
+        self.assertFalse(result.passed)
+        self.assertEqual(result.evidence["verdict"], "Evidence not verified")
+        self.assertIn("tests", self._failed_checks(result))
+        tests_check = next(
+            check
+            for check in result.evidence["checks"]
+            if check["name"] == "tests"
+        )
+        self.assertIn("NOT APPLICABLE", tests_check["detail"])
+        self.assertIn("not verified", tests_check["detail"])
+
+    def test_denies_when_test_outcome_is_missing(self):
+        # Fail closed: evidence without an explicit outcome cannot prove
+        # tests were executed and passed, even when every recorded result
+        # looks clean.
+        evidence = self._evidence()
+        evidence["run_tests"].pop("test_outcome", None)
         result = self._run(evidence)
         self.assertFalse(result.passed)
         self.assertIn("tests", self._failed_checks(result))

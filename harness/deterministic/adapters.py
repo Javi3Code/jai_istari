@@ -23,6 +23,7 @@ if scanners are ever invoked from threads, a spawn-safe mechanism must replace
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
@@ -148,6 +149,33 @@ SECRET_ENV_RE = re.compile(
     re.IGNORECASE,
 )
 
+# ---------------------------------------------------------------------------
+# S4 (audit-2): operator-selectable security gate profile
+#
+# Mirrors harness.gate.security_gate.GATE_PROFILES; the gate module stays
+# lazily imported by phase 5 so an unavailable gate degrades to an explicit
+# failure. Security-result evaluations (the main pipeline flow) use strict by
+# default; the gate library default (evaluate_gate -> normal) is unchanged,
+# so existing library callers are not silently broken.
+# ---------------------------------------------------------------------------
+
+GATE_PROFILES = ("strict", "normal", "exploratory")
+DEFAULT_GATE_PROFILE = "strict"
+
+# ---------------------------------------------------------------------------
+# S5 (audit-2): explicit phase-8 test outcomes
+#
+# Three outcomes must stay distinguishable through the public interface:
+# tests executed and passed; repository has no tests (explicit NOT
+# APPLICABLE, never a success); tests not executed because of a problem.
+# "failed" (executed, not satisfactory) is the historical failure case.
+# ---------------------------------------------------------------------------
+
+TEST_OUTCOME_PASSED = "passed"
+TEST_OUTCOME_NOT_APPLICABLE = "NOT APPLICABLE"
+TEST_OUTCOME_NOT_EXECUTED = "NOT EXECUTED"
+TEST_OUTCOME_FAILED = "failed"
+
 
 class UnsafeArchiveError(RuntimeError):
     """Raised when a tarball contains paths or members we refuse to extract."""
@@ -163,6 +191,20 @@ class HttpFetchError(RuntimeError):
 
 class RedirectError(RuntimeError):
     """Raised when a redirect leaves the allowlisted GitHub hosts."""
+
+
+def validate_gate_profile(value: Any) -> str:
+    """Validates an operator-selected security gate profile (S4).
+
+    Returns the profile unchanged; raises ValueError naming the valid
+    profiles for anything else, so an invalid selection fails closed at
+    every entry point instead of silently falling back to a default.
+    """
+    if not isinstance(value, str) or value not in GATE_PROFILES:
+        raise ValueError(
+            f"unknown gate profile {value!r}; expected one of {GATE_PROFILES}"
+        )
+    return value
 
 
 # ---------------------------------------------------------------------------
@@ -706,14 +748,29 @@ def _capability_outcome(ctx: PipelineContext) -> tuple[bool, list] | None:
     return (capability_allow, capability_reasons)
 
 
-def adapter_static_scan(ctx: PipelineContext) -> PhaseResult:
+def adapter_static_scan(
+    ctx: PipelineContext, *, gate_profile: str = DEFAULT_GATE_PROFILE
+) -> PhaseResult:
+    try:
+        profile = validate_gate_profile(gate_profile)
+    except ValueError as exc:
+        return _result(
+            5,
+            False,
+            {
+                "error": str(exc),
+                "gate_profile": gate_profile,
+                "scanners": [],
+                "analysis_completed": False,
+            },
+        )
     root_value = (ctx.evidence.get("download") or {}).get("root") or (
         ctx.evidence.get("inspect") or {}
     ).get("root")
     inspect_evidence = dict(ctx.evidence.get("inspect") or {})
     try:
         from harness.gate.scanners import run_all_scanners
-        from harness.gate.security_gate import evaluate_gate
+        from harness.gate.security_gate import DeterministicSecurityGate
         from harness.probabilistic.interfaces import GateEvidence
     except Exception as exc:
         return _result(
@@ -721,6 +778,7 @@ def adapter_static_scan(ctx: PipelineContext) -> PhaseResult:
             False,
             {
                 "error": f"security gate unavailable: {type(exc).__name__}: {exc}",
+                "gate_profile": profile,
                 "scanners": [],
                 "analysis_completed": False,
             },
@@ -731,6 +789,7 @@ def adapter_static_scan(ctx: PipelineContext) -> PhaseResult:
             False,
             {
                 "error": "no downloaded root available for scanning",
+                "gate_profile": profile,
                 "scanners": [],
                 "analysis_completed": False,
             },
@@ -744,6 +803,7 @@ def adapter_static_scan(ctx: PipelineContext) -> PhaseResult:
             False,
             {
                 "error": f"scanner execution failed: {type(exc).__name__}: {exc}",
+                "gate_profile": profile,
                 "scanners": [],
                 "analysis_completed": False,
             },
@@ -755,7 +815,12 @@ def adapter_static_scan(ctx: PipelineContext) -> PhaseResult:
             scans=tuple(scans),
             dependencies={},
         )
-        decision = evaluate_gate(gate_evidence)
+        # S4: the operator-selected profile is applied explicitly; the
+        # strict profile blocks an incomplete scan set, so it can never be
+        # presented as a successful security validation.
+        decision = DeterministicSecurityGate(profile=profile).evaluate(
+            gate_evidence
+        )
         allow = getattr(decision, "allow", False) is True
         reasons = [
             json_safe(reason)
@@ -767,6 +832,7 @@ def adapter_static_scan(ctx: PipelineContext) -> PhaseResult:
             False,
             {
                 "error": f"gate evaluation failed: {type(exc).__name__}: {exc}",
+                "gate_profile": profile,
                 "scanners": summaries,
                 "analysis_completed": False,
             },
@@ -782,6 +848,7 @@ def adapter_static_scan(ctx: PipelineContext) -> PhaseResult:
         "scanners": summaries,
         "gate": {"allow": allow, "reasons": reasons},
         "analysis_completed": True,
+        "gate_profile": profile,
     }
     if capability is not None:
         evidence["capability"] = {
@@ -2821,6 +2888,7 @@ def adapter_run_tests(ctx: PipelineContext) -> PhaseResult:
                 "no_secrets": False,
                 "commands": [],
                 "results": [],
+                "test_outcome": TEST_OUTCOME_NOT_EXECUTED,
             },
         )
     try:
@@ -2834,6 +2902,7 @@ def adapter_run_tests(ctx: PipelineContext) -> PhaseResult:
                 "no_secrets": False,
                 "commands": [],
                 "results": [],
+                "test_outcome": TEST_OUTCOME_NOT_EXECUTED,
             },
         )
     leaked = secret_env_keys(env)
@@ -2847,6 +2916,7 @@ def adapter_run_tests(ctx: PipelineContext) -> PhaseResult:
                 "no_secrets": False,
                 "commands": [],
                 "results": [],
+                "test_outcome": TEST_OUTCOME_NOT_EXECUTED,
             },
         )
     inventory = (ctx.evidence.get("inspect") or {}).get("inventory") or []
@@ -2895,28 +2965,63 @@ def adapter_run_tests(ctx: PipelineContext) -> PhaseResult:
             existing = aggregate_limit_outcomes.get(name)
             if existing is None or existing.get("applied") is True:
                 aggregate_limit_outcomes[name] = entry
-    if results:
-        passed_tests = all(
-            result["exit_code"] == 0
+    if not commands:
+        # S5: a repository without tests is explicitly NOT APPLICABLE. The
+        # audit accepts that some repositories have no tests, so the phase
+        # completes; but the evidence never claims test verification:
+        # passed_tests stays null, no error is recorded, and phase 9
+        # refuses to present this as a successful test execution.
+        test_outcome = TEST_OUTCOME_NOT_APPLICABLE
+        passed_tests: bool | None = None
+        phase_passed = True
+    else:
+
+        def _completed(result: dict) -> bool:
+            return (
+                result["exit_code"] == 0
+                and not result["timed_out"]
+                and not result.get("error")
+            )
+
+        if results and all(_completed(result) for result in results):
+            test_outcome = TEST_OUTCOME_PASSED
+            passed_tests = True
+            phase_passed = True
+        elif any(
+            result["exit_code"] is not None
             and not result["timed_out"]
             and not result.get("error")
             for result in results
-        )
-    else:
-        passed_tests = True
+        ):
+            # At least one command ran to completion; some did not pass.
+            test_outcome = TEST_OUTCOME_FAILED
+            passed_tests = False
+            phase_passed = False
+        else:
+            # No command completed: every attempt errored, timed out or was
+            # refused by the sandbox — tests were not executed.
+            test_outcome = TEST_OUTCOME_NOT_EXECUTED
+            passed_tests = False
+            phase_passed = False
     evidence = {
         "commands": commands,
         "results": results,
         "limit_outcomes": aggregate_limit_outcomes,
         "env_keys": sorted(env),
         "no_secrets": True,
+        "test_outcome": test_outcome,
         "passed_tests": passed_tests,
         "trusted_runner": [sys.executable, "-m", "unittest", "discover"],
         "timeout_seconds": TEST_TIMEOUT_SECONDS,
     }
-    if not passed_tests:
+    if test_outcome == TEST_OUTCOME_NOT_EXECUTED:
+        evidence["error"] = (
+            "tests were not executed: no allowlisted test command completed "
+            "(errors, timeouts or sandbox failures)"
+        )
+    elif test_outcome == TEST_OUTCOME_FAILED:
         evidence["error"] = "one or more allowlisted test commands failed"
-    return _result(8, passed_tests, evidence)
+    return _result(8, phase_passed, evidence)
 
 
 # ---------------------------------------------------------------------------
@@ -3038,15 +3143,36 @@ def adapter_verify_outputs(ctx: PipelineContext) -> PhaseResult:
     )
 
     test_results = run_tests.get("results") or []
-    tests_ok = run_tests.get("no_secrets") is True and all(
-        result.get("exit_code") == 0 and not result.get("timed_out")
-        for result in test_results
+    # S5 (parent decision): the tests check only passes on positive proof
+    # that tests were executed and passed. An explicit NOT APPLICABLE
+    # outcome (repository without tests) completes phase 8 but is never
+    # presented here as a successful test execution, and evidence without
+    # an explicit outcome fails closed.
+    test_outcome = run_tests.get("test_outcome")
+    tests_passed = (
+        run_tests.get("no_secrets") is True
+        and test_outcome == TEST_OUTCOME_PASSED
+        and bool(test_results)
+        and all(
+            result.get("exit_code") == 0 and not result.get("timed_out")
+            for result in test_results
+        )
     )
+    if test_outcome == TEST_OUTCOME_NOT_APPLICABLE:
+        tests_detail = (
+            "NOT APPLICABLE: repository has no allowlisted tests; "
+            "test execution not verified"
+        )
+    else:
+        tests_detail = (
+            f"{len(test_results)} allowlisted test commands, "
+            f"outcome={test_outcome or '(none)'}, all passed={tests_passed}"
+        )
     checks.append(
         {
             "name": "tests",
-            "ok": tests_ok,
-            "detail": f"{len(test_results)} allowlisted test commands, all passed={tests_ok}",
+            "ok": bool(tests_passed),
+            "detail": tests_detail,
         }
     )
 
@@ -3091,13 +3217,23 @@ def adapter_verify_outputs(ctx: PipelineContext) -> PhaseResult:
 # ---------------------------------------------------------------------------
 
 
-def default_adapters() -> PhaseAdapters:
+def default_adapters(gate_profile: str = DEFAULT_GATE_PROFILE) -> PhaseAdapters:
+    """Builds the real adapter bundle with the selected gate profile (S4).
+
+    ``gate_profile`` binds the phase-5 security gate profile; security-result
+    evaluations use ``strict`` by default so an incomplete scan set can never
+    be presented as a successful security validation. The gate library
+    default (``evaluate_gate`` -> ``normal``) is unchanged.
+    """
+    profile = validate_gate_profile(gate_profile)
     return PhaseAdapters(
         search=adapter_search,
         verify=adapter_verify,
         download=adapter_download,
         inspect=adapter_inspect,
-        static_scan=adapter_static_scan,
+        static_scan=functools.partial(
+            adapter_static_scan, gate_profile=profile
+        ),
         dependency_review=adapter_dependency_review,
         build_sandbox=adapter_build_sandbox,
         run_tests=adapter_run_tests,

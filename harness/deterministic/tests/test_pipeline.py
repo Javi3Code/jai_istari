@@ -350,6 +350,75 @@ class TestCli(unittest.TestCase):
             self.assertEqual(printed["candidate"]["query"], "small repo")
             self.assertEqual(written["phases"][-1]["condition"], "Evidence verified")
 
+    # -- S4: operator-selectable gate profile at the CLI ---------------------
+
+    def _run_cli_capturing_profile(self, argv):
+        calls = {}
+
+        class FakePipeline:
+            def __init__(self, adapters):
+                calls["adapters"] = adapters
+
+            def run(self, candidate, workdir=None):
+                return PipelineResult(
+                    candidate=candidate,
+                    phases=[],
+                    passed=True,
+                    evidence={},
+                )
+
+        def fake_default_adapters(gate_profile="strict"):
+            calls["gate_profile"] = gate_profile
+            return None
+
+        with mock.patch.object(
+            self.cli, "default_adapters", side_effect=fake_default_adapters
+        ), mock.patch.object(self.cli, "Pipeline", FakePipeline), contextlib.redirect_stdout(
+            io.StringIO()
+        ):
+            code = self.cli.main(argv)
+        self.assertEqual(code, 0)
+        return calls
+
+    def test_gate_profile_defaults_to_strict(self):
+        calls = self._run_cli_capturing_profile(
+            ["--owner", "octocat", "--repo", "Hello-World", "--commit", "A" * 40]
+        )
+        self.assertEqual(calls["gate_profile"], "strict")
+
+    def test_gate_profile_option_is_threaded_to_default_adapters(self):
+        calls = self._run_cli_capturing_profile(
+            [
+                "--owner",
+                "octocat",
+                "--repo",
+                "Hello-World",
+                "--commit",
+                "A" * 40,
+                "--gate-profile",
+                "normal",
+            ]
+        )
+        self.assertEqual(calls["gate_profile"], "normal")
+
+    def test_rejects_invalid_gate_profile(self):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as ctx:
+            self.cli.main(
+                [
+                    "--owner",
+                    "octocat",
+                    "--repo",
+                    "Hello-World",
+                    "--commit",
+                    "A" * 40,
+                    "--gate-profile",
+                    "permissive",
+                ]
+            )
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("gate-profile", stderr.getvalue())
+
 
 class TestFullPipelineWithFakeAdapters(unittest.TestCase):
     def test_nine_phase_flow_reaches_verified_verdict(self):

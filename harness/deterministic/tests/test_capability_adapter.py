@@ -115,7 +115,17 @@ class TestCapabilityAdapter(unittest.TestCase):
             calls["evidence"] = evidence
             return decision
 
+        class DeterministicSecurityGate:
+            def __init__(self, profile="normal"):
+                calls["profile"] = profile
+                self.profile = profile
+
+            def evaluate(self, evidence):
+                calls["evidence"] = evidence
+                return decision
+
         gate.evaluate_gate = evaluate_gate
+        gate.DeterministicSecurityGate = DeterministicSecurityGate
         capability_check = types.ModuleType("harness.gate.capability_check")
         capability_check.check_capability = real_check_capability
         interfaces = types.ModuleType("harness.probabilistic.interfaces")
@@ -152,6 +162,8 @@ class TestCapabilityAdapter(unittest.TestCase):
             ],
             "gate": {"allow": allow, "reasons": reasons},
             "analysis_completed": True,
+            # S4: the selected gate profile is durable evidence.
+            "gate_profile": "strict",
         }
         if error:
             evidence["error"] = error

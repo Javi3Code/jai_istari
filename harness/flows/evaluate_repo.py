@@ -11,8 +11,8 @@ disposable sandbox and never writes secrets.
 
 CLI:
     python3 -m harness.flows.evaluate_repo --owner OWNER --repo REPO \
-        --commit SHA [--query QUERY] [--report PATH] [--evidence PATH] \
-        [--title TITLE]
+        --commit SHA [--query QUERY] [--gate-profile PROFILE] \
+        [--report PATH] [--evidence PATH] [--title TITLE]
 
 Exit code 0 only when all nine phases pass. The evidence title defaults to a
 neutral title derived from the candidate (owner/repo + pinned commit).
@@ -35,7 +35,12 @@ from datetime import timezone
 from pathlib import Path
 from typing import Any
 
-from harness.deterministic.adapters import default_adapters, normalize_commit
+from harness.deterministic.adapters import (
+    DEFAULT_GATE_PROFILE,
+    GATE_PROFILES,
+    default_adapters,
+    normalize_commit,
+)
 from harness.deterministic.models import Candidate, PhaseResult, PipelineResult
 from harness.deterministic.phases import PHASES
 from harness.deterministic.pipeline import PhaseAdapters, Pipeline
@@ -104,8 +109,14 @@ def run_evaluation(
     adapters: PhaseAdapters | None = None,
     workdir: Path | str | None = None,
     cleanup_failures: list[str] | None = None,
+    gate_profile: str = DEFAULT_GATE_PROFILE,
 ) -> PipelineResult:
     """Runs the pipeline for one candidate and destroys the disposable sandbox.
+
+    ``gate_profile`` selects the phase-5 security gate profile (S4) for the
+    adapter bundle this driver builds; it applies only when ``adapters`` is
+    not supplied (an explicitly injected bundle carries its own profile
+    binding). Security-result evaluations use ``strict`` by default.
 
     When ``workdir`` is not supplied the driver owns a fresh system-temp workdir
     and removes it after the run. Cleanup is failure-safe: the sandbox built in
@@ -135,7 +146,11 @@ def run_evaluation(
                 workdir_path = Path(tempfile.mkdtemp(prefix="gandalf-flow-"))
             else:
                 workdir_path = Path(workdir)
-            base_adapters = adapters if adapters is not None else default_adapters()
+            base_adapters = (
+                adapters
+                if adapters is not None
+                else default_adapters(gate_profile=gate_profile)
+            )
             original_build_sandbox = base_adapters.build_sandbox
 
             def build_sandbox_with_capture(ctx: Any) -> Any:
@@ -474,6 +489,7 @@ def _phase_evidence_text(number: int, evidence: dict) -> str:
         )
         reasons = gate.get("reasons") or []
         text = (
+            f"gate_profile={ev.get('gate_profile') or '(none)'}; "
             f"analysis_completed={ev.get('analysis_completed')}; "
             f"gate allow={gate.get('allow')}; "
             f"reasons={_short(reasons if reasons else '(none)')}; "
@@ -500,6 +516,7 @@ def _phase_evidence_text(number: int, evidence: dict) -> str:
             f"commands={len(ev.get('commands') or [])}; "
             f"tests_ran={total}; "
             f"outcome={_aggregate_outcome(outcomes)}; "
+            f"test_outcome={ev.get('test_outcome') or '(none)'}; "
             f"no_secrets={ev.get('no_secrets')}; "
             f"passed_tests={ev.get('passed_tests')}"
         )
@@ -733,6 +750,12 @@ def render_evidence(
     )
     lines.append("## Security gate")
     lines.append("")
+    gate_profile = (
+        scan_evidence.get("gate_profile")
+        if isinstance(scan_evidence, dict)
+        else None
+    )
+    lines.append(f"- Gate profile: {_flag(gate_profile)}")
     if isinstance(gate, dict):
         lines.append(f"- Decision allow: `{gate.get('allow')}`")
         reasons = gate.get("reasons") or []
@@ -847,6 +870,7 @@ def render_evidence(
             lines.append("- No allowlisted test command matched `test_*.py`.")
         lines.append(f"- no_secrets: `{run_tests.get('no_secrets')}`")
         lines.append(f"- passed_tests: `{run_tests.get('passed_tests')}`")
+        lines.append(f"- test_outcome: {_flag(run_tests.get('test_outcome'))}")
         lines.append(
             "- sandbox environment keys: "
             + ", ".join(
@@ -985,6 +1009,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--query", default="", help="Original search query")
     parser.add_argument(
+        "--gate-profile",
+        default=DEFAULT_GATE_PROFILE,
+        choices=GATE_PROFILES,
+        help=(
+            "Security gate profile for the phase-5 static scan: strict "
+            "(default; an incomplete scan set blocks, so it can never be "
+            "presented as a successful security validation), normal "
+            "(historical behavior) or exploratory (incomplete results are "
+            "marked and never presented as a security validation)."
+        ),
+    )
+    parser.add_argument(
         "--report", default=None, help="Optional path to write the JSON report"
     )
     parser.add_argument(
@@ -1066,7 +1102,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     cleanup_failures: list[str] = []
     try:
-        result = run_evaluation(candidate, cleanup_failures=cleanup_failures)
+        result = run_evaluation(
+            candidate,
+            cleanup_failures=cleanup_failures,
+            gate_profile=args.gate_profile,
+        )
     finally:
         # The warning loop runs even when the pipeline raises, so cleanup
         # failures are never lost on a raised run: one stable WARNING line per

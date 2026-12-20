@@ -3,6 +3,8 @@
 Runs the nine-phase deterministic pipeline with the real adapters in a system-temp
 workdir, prints the JSON report (and writes it with --report), destroys the
 disposable sandbox scratch, and exits 0 only when all nine phases pass.
+The phase-5 security gate profile is operator-selectable with --gate-profile
+(S4): strict (default), normal or exploratory.
 """
 
 from __future__ import annotations
@@ -14,7 +16,12 @@ import sys
 import tempfile
 from pathlib import Path
 
-from .adapters import default_adapters, normalize_commit
+from .adapters import (
+    DEFAULT_GATE_PROFILE,
+    GATE_PROFILES,
+    default_adapters,
+    normalize_commit,
+)
 from .models import Candidate
 from .pipeline import Pipeline
 
@@ -35,6 +42,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--query", default="", help="Original search query")
     parser.add_argument(
+        "--gate-profile",
+        default=DEFAULT_GATE_PROFILE,
+        choices=GATE_PROFILES,
+        help=(
+            "Security gate profile for the phase-5 static scan: strict "
+            "(default; an incomplete scan set blocks, so it can never be "
+            "presented as a successful security validation), normal "
+            "(historical behavior) or exploratory (incomplete results are "
+            "marked and never presented as a security validation)."
+        ),
+    )
+    parser.add_argument(
         "--report", default=None, help="Optional path to write the JSON report"
     )
     return parser
@@ -54,7 +73,9 @@ def main(argv: list[str] | None = None) -> int:
     workdir = Path(tempfile.mkdtemp(prefix="gandalf-run-"))
     result = None
     try:
-        result = Pipeline(default_adapters()).run(candidate, workdir=workdir)
+        result = Pipeline(
+            default_adapters(gate_profile=args.gate_profile)
+        ).run(candidate, workdir=workdir)
         report = result.to_dict()
         text = json.dumps(report, indent=2, sort_keys=True)
         if args.report:
