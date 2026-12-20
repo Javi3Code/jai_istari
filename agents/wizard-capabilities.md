@@ -223,7 +223,7 @@ package (`istari/silmaril/`); this connector is its designed, inert piece.
 
 - trust_level: research (data only; no authority)
 - code anchor: `istari/silmaril/abliterated.py` (designed module, no runtime
-  consumer; `tests/test_istari_llm.py`)
+  consumer; `tests/test_istari_silmaril_llm.py`)
 - allowed_tools: none — operator-provided callable only; the connector never
   loads models and never makes network calls by itself
 - denied_by_default: tool authority; verdict influence; self-activation;

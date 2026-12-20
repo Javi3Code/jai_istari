@@ -66,6 +66,18 @@ class TestIstariPackage(unittest.TestCase):
         self.assertFalse((root / "istari" / "common").exists())
         self.assertFalse((root / "istari" / "llm").exists())
 
+    def test_old_package_paths_raise_module_not_found_on_import(self):
+        """The removed paths fail at import time, not just on the filesystem."""
+        for name in (
+            "istari.common",
+            "istari.llm",
+            "istari.common.magic",
+            "istari.llm.abliterated",
+        ):
+            with self.subTest(module=name):
+                with self.assertRaises(ModuleNotFoundError):
+                    importlib.import_module(name)
+
     def test_palantir_magic_reexports_harness_primitives(self):
         from harness.gate import heuristics
         from harness.probabilistic import interfaces, sanitizer

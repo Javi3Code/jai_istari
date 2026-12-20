@@ -7,6 +7,7 @@ any fresh clone that carries no local-only material.
 
 from __future__ import annotations
 
+import ast
 import re
 import unittest
 from pathlib import Path
@@ -103,11 +104,39 @@ class SemanticConsistencyTest(unittest.TestCase):
             self.assertIn(anchor, manifest, f"manifest lacks {anchor!r}")
 
     def test_capabilities_test_count_is_truthful(self):
+        """The manifest's documented test-method count matches the real count.
+
+        The documented number is parsed from the manifest (not hardcoded) and
+        compared with the AST-measured count of test methods in
+        ``tests/test_istari_capabilities.py``, so the claim cannot drift.
+        """
         manifest = (ROOT / "agents/wizard-capabilities.md").read_text(encoding="utf-8")
-        self.assertIn("39 test methods", manifest)
-        source = (ROOT / "tests/test_istari_capabilities.py").read_text(encoding="utf-8")
-        count = len(re.findall(r"^\s*def test_", source, re.MULTILINE))
-        self.assertEqual(count, 39)
+        documented = re.search(r"(\d+) test methods", manifest)
+        self.assertIsNotNone(
+            documented,
+            "manifest lacks a '<N> test methods' claim for "
+            "tests/test_istari_capabilities.py",
+        )
+        documented_count = int(documented.group(1))
+
+        source = (ROOT / "tests/test_istari_capabilities.py").read_text(
+            encoding="utf-8"
+        )
+        tree = ast.parse(source)
+        count = sum(
+            1
+            for node in ast.walk(tree)
+            if isinstance(node, ast.ClassDef)
+            for item in node.body
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and item.name.startswith("test_")
+        )
+        self.assertEqual(
+            count,
+            documented_count,
+            f"manifest documents {documented_count} test methods but "
+            f"tests/test_istari_capabilities.py defines {count}",
+        )
 
 
 if __name__ == "__main__":

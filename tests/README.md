@@ -22,7 +22,7 @@ python3 -m unittest discover -s harness -t . -v
   - Saruman: `test_istari_saruman_sbom.py`, `test_istari_saruman_provenance.py`
   - Blue Wizards: `test_istari_blue_runner.py`, `test_istari_blue_expedition.py`
   - Shared: `test_istari_package.py` (import and facade resolution),
-    `test_istari_capabilities.py` (capability policy), `test_istari_llm.py` (connector)
+    `test_istari_capabilities.py` (capability policy), `test_istari_silmaril_llm.py` (connector)
 - `test_semantic_consistency.py` — guard: pins the wizard status vocabulary so status
   claims cannot drift from the code.
 - `test_istari_subagent_definition.py` — guard: validates the installed subagent

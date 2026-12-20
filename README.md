@@ -21,6 +21,25 @@ nothing marked `designed` or `planned` is installed, active or wired.
 
 The canonical capability manifest is [agents/wizard-capabilities.md](agents/wizard-capabilities.md).
 
+## Migration note — Tolkien module rename (clean break)
+
+The two non-wizard packages were renamed to the Tolkien metaphor already used
+by the wizard roles. This is an intentional contract change with **no
+compatibility window and no compatibility shims**: the old names are removed,
+not aliased.
+
+| Removed public name | Replacement |
+| --- | --- |
+| `istari/common/` (package directory) | `istari/palantir/` — the seeing-stone: shared vision across agents |
+| `istari/llm/` (package directory) | `istari/silmaril/` — the jewel that holds light: reasoning support |
+| `istari.common` | `istari.palantir` |
+| `istari.llm` | `istari.silmaril` |
+| `istari.COMMON` (`"common"`) | `istari.PALANTIR` (`"palantir"`) |
+
+Module filenames inside the packages (`magic.py`, `capabilities.py`,
+`abliterated.py`) were kept. Importing any removed path raises
+`ModuleNotFoundError`; `tests/test_istari_package.py` pins this clean break.
+
 Honest boundaries (third external audit, hardening pass): the sandbox writes a
 unique per-launch profile (`sandbox-<uuid>.sb`, O_EXCL, mode 0444) in a
 parent-owned directory outside the child's write scope and re-verifies it by
