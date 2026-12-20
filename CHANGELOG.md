@@ -1,0 +1,78 @@
+# Istari
+
+One sovereign, four voices, one conductor.
+
+A zero-trust defensive-security agent system: a deterministic security gate, a
+nine-phase repository-acquisition pipeline, local monitoring, exploratory research,
+and evidence-backed verdicts.
+
+## Contents
+
+| Release | Date | One-liner |
+| --- | --- | --- |
+| [Unreleased](#unreleased) | 2026-12-15 to 2026-12-20 | The founding body of work: zero-trust architecture, trust gate, nine-phase pipeline, sandbox, wizard capabilities, and release tooling. |
+
+## [Unreleased]
+
+The entire history of the repository so far: from the first operating contract to a complete
+zero-trust agent system with a deterministic trust gate, a nine-phase repository-acquisition
+pipeline, an adversarially validated sandbox, four wizard capabilities, and a tag-triggered
+release workflow.
+
+> **Highlight** — the zero-trust trust-gate architecture: a deterministic, deny-only security
+> gate (strict/normal/exploratory profiles) sits at the heart of every repository evaluation,
+> and the nine-phase acquisition pipeline refuses to run anything it has not searched, verified,
+> pinned, inspected, scanned, and sandboxed (`b5553ec`, `a276997`).
+
+### Added
+
+- **Deterministic security gate (Gandalf)** — the trust boundary that decides allow/deny for repository evaluation: first-priority gate (`b5553ec`), deny-only capability check wired into phase 5 (`dab377c`, `4726dce`), strict/normal/exploratory profiles requiring complete scanner coverage (`94e6ac5`, `71a7398`), a signed hash-chained evidence manifest (`59ee9a4`), and reap-expiry and root-degradation coverage (`db61538`).
+- **Nine-phase acquisition pipeline** — the deterministic search, verify, pin, inspect, scan, dependency-review, sandbox, test, verify protocol (`a276997`), an agentic flow driver that records nine-phase evidence (`e7cb3fd`), and capability governance activated at the production entry point (`4085484`).
+- **Adversarially validated sandbox** — per-launch Seatbelt profiles SHA-256-verified before, during, and after launch, failing closed on poison (`c3db365`, `3a57df2`, `21b84df`); a spawn-safe launcher replacing `preexec_fn` (`06e8759`, `6be8e69`); concrete runtime read roots (`b16f20d`); and a detection-only isolation tier registry (`8b5a1d7`).
+- **Scanner integrations** — a vetted local gitleaks ruleset with enforced redaction (`63562f4`, `a2133d9`), an offline govulncheck advisory bridge (`3007397`, `089a5be`), transitive dependency review in lockfiles (`7f125f7`), and advisory injection heuristics (`9f6886a`).
+- **Hardened analyzer processes** — limits, provenance, and failure classes for scanner processes (`c46a924`), mandatory resource limits with recorded degradation (`1706165`), and bounded reaping on scanner timeouts (`a283c7b`).
+- **Level 1 and Level 2 workflows** — vendor-neutral workflow definitions with the agent roster, encoding the research and execution levels (`1a4954c`).
+- **Level-1 sanitizer flow** — the sanitizer wired into the Level-1 evidence flow (`cadaf1a`), advisory heuristics recorded there (`52acfcc`), and scanner reports normalized with jq and yq (`fbe118b`).
+- **Radagast monitoring** — a one-pass local watch with kill switch and single-instance lock (`654bdaa`) over the inert monitoring plan (`1b2d834`), plus an interval scheduler and launchd plist emission (`984db90`).
+- **Saruman offline SBOM** — SHA-256 manifest generation and verification (`ea1100c`) and an offline CycloneDX 1.5 component SBOM (`ee0af55`); the provenance gate contract stays designed and inert (`d5ed3d3`).
+- **Blue Wizards expeditions** — an inert zero-egress expedition policy (`f805b1c`) and an evidence-only expedition runner that stays inert without an operator-injected fetcher (`f14a415`).
+- **Bombadil domain root** — the sovereign root with a deny-only grant check, designed inert, never an allow/deny verdict (`922c6b3`).
+- **Wizard facades and capability grants** — module facades over the harness (`f10742b`), fail-closed capability grants that also fail closed on unbound approval and resource scope (`4b1cd26`, `8b3db49`), and a designed disabled abliterated LLM connector with tamper-resistant activation (`2e742e5`, `b2719f8`).
+- **Read-only explorer subagent** — a bounded subagent definition pinned to the Istari trust boundary (`924137a`).
+- **Tag-triggered release workflow** — pushing a `v*` tag publishes a source archive with a SHA-256SUMS checksum file as a GitHub release (`a1a9064`).
+
+### Changed
+
+- **Tolkien module rename (clean break)** — `istari/common` becomes `istari/palantir` and `istari/llm` becomes `istari/silmaril`; the old names are removed, not aliased, with no compatibility shims (`ae8e4f8`, `d706538`).
+- **Repository identity renamed to jai_istari** — the master skill is renamed from `gandalf-master` to `istari`, with the legacy trigger words kept (`1b12d33`, `922c6b3`).
+- **Strict gate profile is the default** — security verdicts default to the strict profile, where an incomplete scan set blocks the verdict (`9d5bdef`, `bed0b2b`).
+- **Honest test outcomes** — a repository without tests is reported as NOT APPLICABLE and is never presented as verified test execution (`9d5bdef`).
+- **Shared evidence contract** — the gate evidence contract and scanner test doubles are shared across modules (`9c3fa1e`); report merging is derived from one scanner list (`4ce685c`); a stale report allowlist snapshot and an unreachable argv guard are removed (`03485c7`, `c0cc084`).
+- **License** — MITNC-1.0 is added from sibling repositories (`11acddd`), then Apache 2.0-NC is adopted with third-party notices (`b31dc59`, `bebc678`).
+- **Repository hygiene and public release preparation** — an initial .gitignore for local material (`06de4aa`) and READMEs prepared for a public release with no local material (`32037d7`).
+
+### Fixed
+
+- **Evidence and cleanup integrity** — evidence claims are derived from allowlist results (`745ba36`), allowlist validation is hardened (`60eb3b3`), cleanup failures are surfaced on every run path (`badff8d`, `bf7ffa1`), blank-title evidence rendering is guarded (`2c9e05d`), and unavailable scans are marked not scanned (`6be2e54`).
+- **Governance evidence scrubbing** — exception strings are withheld and tokens are scrubbed from capability governance and capability check evidence (`2219013`, `6434100`, `f2db46c`).
+- **Sandbox hardening follow-ups** — the profile race is closed (`3a57df2`), per-launch profiles are cleaned and integrity polling backs off (`3173d65`), the watcher bound is declared and the profile path restored (`85c0e62`), delegated isolation and the launcher protocol are hardened (`b5a5c1c`, `6be8e69`), the harness fails closed off darwin (`5a7e276`), limit evidence stays outside sandboxed scratch (`d4daf4b`), and trusted tests run from the sandbox repo root (`7dcaccc`).
+- **SBOM and fetch safety** — redirects are refused, a findings budget is enforced, and SBOM traversal fails closed (`9829cb0`); CycloneDX advisory fixes are completed (`07d0a3c`).
+- **Scanner report safety** — report normalization stays Python 3.11 compatible (`22a4381`), normalization redaction and output safety are hardened (`c31adaa`), the govulncheck binary is resolved explicitly with bounded parsing (`a2e5b6e`), remaining advisory findings are closed (`1c45a8f`), and fake secret fixtures are built from adjacent literals (`b849148`).
+- **Subagent and scheduler contracts** — only supported subagent frontmatter keys are used (`7177838`), and scheduler state decode, plan write, and exit-code reporting are hardened (`ef8fa11`).
+
+### Docs
+
+- **Operating contract and repository maps** — the agent operating contract, the main-default branch policy, and the product directory contracts (`92e3d42`, `0ed9869`, `34537a9`).
+- **Wizard canon and status truth** — per-wizard capability manifests (`221541e`), status vocabulary aligned across English and Spanish docs (`fb80fe3`, `6b8328a`, `613f0b2`, `e98499f`), the wizard canon and single-home status declared (`5cde856`, `c31068c`), and the deny-only capability wiring point described (`db3165d`).
+- **Test baselines and unittest commands** — the observed unittest baselines are recorded as evidence (`b9a4dd4`, `0864f34`) and the unittest commands are documented (`cce7512`).
+- **Honest boundaries** — the audit backlog A1–A4 is reflected in the canon manifest and README (`3bf24e5`), sandbox residual, capability activation, and SBOM scope are stated (`43a2f55`), the saruman sandbox clause is synced with the shipped per-launch profile integrity (`f81b49a`), and operator profile and install guidance are synced with the audit fixes (`bed0b2b`).
+- **Security guidance and plans** — primary-source security guidance is recorded (`6340835`), current Gandalf functionality is defined (`7e5dede`), the zero-trust security extension and defense/authorized-attack tooling are planned (`a5c01e7`, `418f433`), and the canonical Istari trust boundary is recorded for installed subagents (`a71e18b`).
+
+### Tests
+
+- **Adversarial batteries** — a local injection regression suite (`0646aa2`), a prompt-injection corpus over an untrusted wrapper (`0ffc12a`), an amplified Gandalf battery with hostile fixtures and forged-result invariants (`a5df0ec`), and an adversarial sandbox escape battery (`1b5b544`).
+- **Invariant pins** — skipped scanners are pinned as never clean (`ff85342`), the integrity chain and designed connector inertness are pinned (`4af1854`), wizard status consistency is guarded (`ee31f8a`), and the Tolkien rename contracts are pinned (`a352c4d`).
+
+---
+
+*Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html). This repository has no version tags yet; all merged work is listed under [Unreleased](#unreleased).*
