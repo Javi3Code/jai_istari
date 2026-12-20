@@ -62,7 +62,7 @@ class SemanticConsistencyTest(unittest.TestCase):
             "radagast",
             "saruman",
             "blue",
-            "common",
+            "palantir",
             "designed connector",
         )
         positions = []

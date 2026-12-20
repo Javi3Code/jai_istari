@@ -16,8 +16,8 @@ nothing marked `designed` or `planned` is installed, active or wired.
 | Radagast | Monitoring: Level-1 sanitize-and-record flow; one-pass local watch with kill switch and lock | implemented; scheduler/daemon planned |
 | Saruman | Acquisition and supply chain: nine-phase pipeline, adversarially validated sandbox, offline SHA-256 SBOM | implemented; provenance tooling designed/planned |
 | Blue Wizards | Exploratory research: evidence-only expedition runner, zero egress by default | implemented; live expeditions planned |
-| common | Shared magic: sanitizer, provenance labels, capability-grant policy | implemented; policy activation planned |
-| abliterated LLM connector | Gandalf reasoning support only | designed, disabled |
+| palantir | Shared magic: sanitizer, provenance labels, capability-grant policy | implemented; policy activation planned |
+| silmaril (abliterated LLM connector) | Gandalf reasoning support only | designed, disabled |
 
 The canonical capability manifest is [agents/wizard-capabilities.md](agents/wizard-capabilities.md).
 

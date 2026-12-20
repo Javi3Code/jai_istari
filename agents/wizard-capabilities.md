@@ -29,9 +29,9 @@ content, holding only the standing grants declared in configuration an
 agent cannot write; he never issues an allow/deny verdict and never
 widens his own grants), Gandalf conducts (the only allow/deny authority),
 Radagast keeps the watch, Saruman fetches and isolates, the Blue Wizards
-scout; `common` is shared magic, not a voice, and the designed connector
+scout; `palantir` is shared magic, not a voice, and the designed connector
 is a Gandalf component, not a role. Sections run in canon order: bombadil
-→ gandalf → radagast → saruman → blue → common → designed connector.
+→ gandalf → radagast → saruman → blue → palantir → designed connector.
 Role names, order and statuses are canonical here; every other surface
 cites this file.
 
@@ -186,11 +186,11 @@ is a scope change requiring explicit human authorization.
   - planned: live network expeditions beyond operator-granted domains,
     preloaded local OSV database, HITL policy enforcement
 
-## common — shared magic
+## palantir — shared magic
 
 - trust_level: research (labels only; no authority)
 - allowed_tools: none of its own — re-exports harness primitives
-  (`istari/common/magic.py`: `TrustLevel`, `UntrustedDataSanitizer`,
+  (`istari/palantir/magic.py`: `TrustLevel`, `UntrustedDataSanitizer`,
   `sanitize_untrusted`, `clean_untrusted_text`, `untrusted_markdown_quote`,
   advisory `analyze_text`, `provenance`)
 - denied_by_default: injection detection claims; safety claims about content;
@@ -199,13 +199,13 @@ is a scope change requiring explicit human authorization.
   agent-writable config)
 - evidence_path: provenance labels and sanitized-content markers only
 - status:
-  - implemented: primitives re-exported by `istari/common/`
-  - designed: `istari/common/capabilities.py` — existing and tested
+  - implemented: primitives re-exported by `istari/palantir/`
+  - designed: `istari/palantir/capabilities.py` — existing and tested
     (`tests/test_istari_capabilities.py`, 39 test methods); deny-only wiring
     point, no policy loaded by default
   - planned: activation by an operator-configured policy. Exact activation
     path (documented, not activated): the operator loads the policy with
-    `load_policy` in `istari/common/capabilities.py` from a JSON file that
+    `load_policy` in `istari/palantir/capabilities.py` from a JSON file that
     must live outside the repository working tree (fail-closed inside it
     unless `allow_in_repo=True` is set explicitly), optionally binding an
     `approval_validator` at load time; the harness consumes the policy
@@ -218,8 +218,11 @@ is a scope change requiring explicit human authorization.
 
 ## designed connector — abliterated LLM (Gandalf reasoning support only)
 
+The Silmaril — the jewel that holds light supporting reasoning — is the
+package (`istari/silmaril/`); this connector is its designed, inert piece.
+
 - trust_level: research (data only; no authority)
-- code anchor: `istari/llm/abliterated.py` (designed module, no runtime
+- code anchor: `istari/silmaril/abliterated.py` (designed module, no runtime
   consumer; `tests/test_istari_llm.py`)
 - allowed_tools: none — operator-provided callable only; the connector never
   loads models and never makes network calls by itself
