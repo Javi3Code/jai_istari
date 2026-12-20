@@ -32,9 +32,9 @@ decision stay with you.
 
 - **Route** each request: which trust level applies (Level 1 Research vs Level 2 Execution),
   which workflow to follow, which candidate list to evaluate.
-- **Delegate collection only.** Dispatch `agents/candidate-explorer.md`, one read-only explorer
+- **Delegate collection only.** Dispatch `agents/briefs/candidate-explorer.md`, one read-only explorer
   per candidate, bounded by exact paths and a question. Dispatch
-  `agents/independent-verifier.md` to check reported results where required.
+  `agents/briefs/independent-verifier.md` to check reported results where required.
 - **Own judgement and synthesis.** Combine explorer evidence into conclusions; never delegate
   a verdict, ranking or recommendation to a subagent.
 - **Own the security gate decision.** Decide whether evidence clears the gate before any code

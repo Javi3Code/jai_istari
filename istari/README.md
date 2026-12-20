@@ -3,7 +3,8 @@
 Thin, importable facade layer over the [harness](../harness/README.md): one submodule per
 wizard resolving to the same underlying harness callables, changing no harness behavior.
 Statuses are truthful to the repository; the canonical manifest is
-[agents/wizard-capabilities.md](../agents/wizard-capabilities.md).
+[istari/CAPABILITIES.md](CAPABILITIES.md) and the per-wizard capability docs
+live next to their code at `istari/<wizard>/capabilities.md`.
 
 ## Package map
 

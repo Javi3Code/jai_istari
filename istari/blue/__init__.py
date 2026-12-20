@@ -8,7 +8,7 @@ can never authorize an action.
 Documented gap (closed for the Level-1 path): before the expedition runner
 and the operator CLI existed there was no importable Python entry point for
 candidate exploration — the workflow lived only as bounded markdown briefs
-(``agents/candidate-explorer.md`` and ``workflows/level-1-research.md``).
+(``agents/briefs/candidate-explorer.md`` and ``workflows/level-1-research.md``).
 ``istari/blue/runner.py`` and ``python3 -m istari.blue plan`` now provide
 the entry point; the runner is evidence-only (``executed=False``, never a
 verdict) and fetched content is sanitized as untrusted data.
@@ -31,7 +31,7 @@ TRUST_LEVEL: str = "research"
 # Runnable operator entry point: python3 -m istari.blue plan --scope <scope.json>.
 PYTHON_ENTRY_POINT = "python3 -m istari.blue"
 
-CANDIDATE_EXPLORER_BRIEF = "agents/candidate-explorer.md"
+CANDIDATE_EXPLORER_BRIEF = "agents/briefs/candidate-explorer.md"
 LEVEL_1_RESEARCH_WORKFLOW = "workflows/level-1-research.md"
 
 # Designed, inert expedition policy module: the plan/evaluation authority.

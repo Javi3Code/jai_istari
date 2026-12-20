@@ -19,7 +19,7 @@ nothing marked `designed` or `planned` is installed, active or wired.
 | palantir | Shared magic: sanitizer, provenance labels, capability-grant policy | implemented; policy activation planned |
 | silmaril (abliterated LLM connector) | Gandalf reasoning support only | designed, disabled |
 
-The canonical capability manifest is [agents/wizard-capabilities.md](agents/wizard-capabilities.md).
+The canonical capability manifest is [istari/CAPABILITIES.md](istari/CAPABILITIES.md); the per-wizard capability docs live next to their code at `istari/<wizard>/capabilities.md`.
 
 ## Migration note — Tolkien module rename (clean break)
 
@@ -107,7 +107,7 @@ from-source `PYTHONPATH=. python3 -m ...` command above.
 | [istari/](istari/README.md) | Wizard facade package: one module per wizard over the harness |
 | [harness/](harness/README.md) | Deterministic and probabilistic harness: pipeline, gate, flows, evidence |
 | [workflows/](workflows/README.md) | Loadable workflow definitions (Level 1 Research, Level 2 Execution) |
-| [agents/](agents/README.md) | Bounded agent/subagent task briefs and the capability manifest |
+| [agents/](agents/README.md) | Bounded agent/subagent task briefs under `briefs/` and their index |
 | [tests/](tests/README.md) | Package test suite |
 
 ## Tests

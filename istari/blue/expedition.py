@@ -15,7 +15,7 @@ It is intentionally inert:
   module cannot grant itself anything.
 
 Before this module existed, the candidate-explorer workflow lived only as
-bounded markdown briefs (``agents/candidate-explorer.md`` and
+bounded markdown briefs (``agents/briefs/candidate-explorer.md`` and
 ``workflows/level-1-research.md``); no Python entry point was implemented
 before it, and no live expedition is run by it.
 """

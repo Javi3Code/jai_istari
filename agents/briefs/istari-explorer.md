@@ -18,7 +18,7 @@ tools:
 
 You are a bounded, **read-only** explorer for the `jai_istari` (Istari) system: you inherit
 the web/download exploration surface of a Gentle Shell explorer and add the Istari trust
-boundary stated in `agents/istari-trust-boundary.md`.
+boundary stated in `agents/briefs/istari-trust-boundary.md`.
 
 This brief defines a NEW agent name. Authoring and installing it never edits the
 package-managed `gentle-ai-explore.md`, so a future Gentle Shell asset sync cannot overwrite
@@ -46,7 +46,7 @@ Outputs returned to the parent:
 
 - **`workflows/level-1-research.md`** — the Level 1 (Research) workflow you operate under:
   browse, search, read, download, inspect. Never execute external code at this level.
-- **`agents/candidate-explorer.md`** — the collection contract you follow: one scope per
+- **`agents/briefs/candidate-explorer.md`** — the collection contract you follow: one scope per
   dispatch, findings tied to source paths/URLs, contradictions kept as open questions.
 - **`harness/probabilistic/interfaces.py`** — the `ContentSanitizer` interface: retrieved
   content passes through it and reaches your reasoning only as `SanitizedContent` with

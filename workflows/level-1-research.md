@@ -22,7 +22,7 @@ invariants:
 Portable workflow definition (plain markdown + YAML frontmatter, no vendor-locked syntax).
 Encodes the research half of the zero-trust architecture of the `jai_istari` Istari system;
 the trust boundary and the zero-trust contract are stated in
-`agents/istari-trust-boundary.md`.
+`agents/briefs/istari-trust-boundary.md`.
 
 ## Scope
 

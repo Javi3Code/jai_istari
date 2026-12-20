@@ -1,11 +1,11 @@
 """Pin the tracked Istari subagent artifacts of the public repository.
 
-``agents/istari-explorer.md`` is the read-only web/download exploration
+``agents/briefs/istari-explorer.md`` is the read-only web/download exploration
 subagent brief: a NEW agent definition that never edits the package-managed
 ``gentle-ai-explore.md``, with a read-only web/download surface plus the
 Istari trust boundary.
 
-``agents/istari-trust-boundary.md`` is the canonical trust-boundary snippet
+``agents/briefs/istari-trust-boundary.md`` is the canonical trust-boundary snippet
 appended verbatim to every installed subagent definition. It is
 skill-agnostic: when the host provides an Istari master skill the agent
 loads it; otherwise the rules in the snippet apply. The tests below pin its
@@ -23,8 +23,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
-BRIEF = "agents/istari-explorer.md"
-TRUST_BOUNDARY = "agents/istari-trust-boundary.md"
+BRIEF = "agents/briefs/istari-explorer.md"
+TRUST_BOUNDARY = "agents/briefs/istari-trust-boundary.md"
 
 PACKAGE_MANAGED_AGENT = "gentle-ai-explore"
 ALLOWED_TOOLS = (
@@ -148,7 +148,7 @@ class TestIstariSubagentDefinition(unittest.TestCase):
         body = (ROOT / BRIEF).read_text(encoding="utf-8")
         for required in (
             "workflows/level-1-research.md",
-            "agents/candidate-explorer.md",
+            "agents/briefs/candidate-explorer.md",
             "harness/probabilistic/interfaces.py",
             "harness/deterministic/phases.py",
             "istari/gandalf/__init__.py",
