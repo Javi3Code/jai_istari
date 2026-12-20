@@ -112,14 +112,30 @@ class TestSandboxLayout(SandboxFixture):
 
 
 class TestSandboxProfile(SandboxFixture):
-    def test_profile_denies_by_default_and_writes_only_to_scratch(self):
+    def test_profile_replaces_blanket_read_with_an_explicit_allowlist(self):
+        # S1: the blanket (allow file-read*) is gone; every read rule is
+        # path-filtered and covers the working tree and the Python runtime.
         sandbox = self.make_sandbox()
         text = sandbox.profile_text
         self.assertEqual(text, build_profile_text(sandbox.scratch))
         lines = [line.strip() for line in text.splitlines() if line.strip()]
         self.assertEqual(lines[0], "(version 1)")
         self.assertIn("(deny default)", lines)
-        self.assertIn("(allow file-read*)", lines)
+        self.assertNotIn("(allow file-read*)", lines)
+        read_rules = [l for l in lines if l.startswith("(allow file-read")]
+        self.assertTrue(read_rules)
+        for rule in read_rules:
+            self.assertTrue(
+                '(literal "' in rule or '(subpath "' in rule,
+                msg=f"unfiltered read rule: {rule}",
+            )
+        self.assertIn('(allow file-read* (literal "/"))', lines)
+        self.assertIn(f'(allow file-read* (subpath "{sandbox.scratch}"))', lines)
+        base_prefix = str(Path(sys.base_prefix).resolve())
+        self.assertTrue(
+            any(base_prefix in rule for rule in read_rules),
+            msg="python runtime base not in the read allowlist",
+        )
         self.assertIn("(deny file-write*)", lines)
         self.assertIn(f'(allow file-write* (subpath "{sandbox.scratch}"))', lines)
         self.assertNotIn("(allow network", text)
@@ -128,6 +144,36 @@ class TestSandboxProfile(SandboxFixture):
             lines.index(f'(allow file-write* (subpath "{sandbox.scratch}"))'),
         )
         self.assertEqual(sandbox.profile_path.read_text(encoding="utf-8"), text)
+
+    def test_profile_restricts_execution_to_concrete_executables(self):
+        # S2: no blanket process-exec; every exec rule names a concrete file.
+        sandbox = self.make_sandbox()
+        lines = [
+            line.strip()
+            for line in sandbox.profile_text.splitlines()
+            if line.strip()
+        ]
+        self.assertNotIn("(allow process-exec)", lines)
+        exec_rules = [l for l in lines if l.startswith("(allow process-exec")]
+        self.assertTrue(exec_rules)
+        for rule in exec_rules:
+            self.assertIn('(literal "', rule, msg=f"unfiltered exec rule: {rule}")
+        interpreter = str(Path(sys.executable).resolve())
+        self.assertIn(f'(allow process-exec (literal "{interpreter}"))', lines)
+        # Documented residual: fork alone cannot execute a binary that is not
+        # already in the image; the exec allowlist is the enforcement boundary.
+        self.assertIn("(allow process-fork)", lines)
+
+    def test_profile_file_lives_outside_the_child_writable_scratch(self):
+        # S3: the profile resources live in a parent-owned directory outside
+        # the scratch the child's own profile lets it write.
+        sandbox = self.make_sandbox()
+        self.assertFalse(
+            sandbox.profile_path == sandbox.scratch
+            or sandbox.scratch in sandbox.profile_path.parents
+        )
+        self.assertEqual(sandbox.profile_path.parent, sandbox.profile_dir)
+        self.assertEqual(stat.S_IMODE(sandbox.profile_path.stat().st_mode), 0o444)
 
     def test_profile_quotes_are_escaped(self):
         text = build_profile_text(Path('/tmp/we"ird\\path'))

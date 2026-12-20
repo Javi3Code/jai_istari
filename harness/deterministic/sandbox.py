@@ -1,25 +1,30 @@
 """Disposable macOS Seatbelt sandbox for untrusted test execution.
 
 Scratch lives in the system temp directory, outside the worktree and outside the
-inspected root. The inspected tree is copied read-only; the Seatbelt profile denies
-everything by default, denies network entirely, denies writes except under the
-disposable scratch, and the child gets CPU/RAM/file-size/process limits and a
+inspected root. The inspected tree is copied read-only; the Seatbelt profile
+denies everything by default, denies network entirely, grants reads only through
+an explicit allowlist computed from the active Python runtime (the interpreter,
+its standard library and site-packages, the disposable scratch working tree and
+the strictly necessary system resources), denies writes except under the
+disposable scratch, restricts execution to the concrete Python executables the
+pipeline runs, and the child gets CPU/RAM/file-size/process limits and a
 scrubbed environment with no credentials.
 
-Profile-poison invariant (F1): every launch uses a fresh, unique profile file
-created exclusively (O_EXCL) at mode 0444, so a poisoned stale file can never
-affect this or any later launch. The profile file the launch actually used is
-hash-verified before launch and re-verified during and after execution; any
-mismatch fails closed with SandboxError and is never a silent allow.
+Profile-integrity invariant (F1 + S3): every launch uses a fresh, unique profile
+file created exclusively (O_EXCL) at mode 0444 in a parent-owned directory
+outside the child-writable scratch. The sandboxed child's own profile denies it
+write access to that directory, so the creation-window race the earlier design
+documented is closed, not merely detected. The per-launch profile is still
+hash-verified before launch and re-verified during and after execution as
+defense in depth; any mismatch fails closed with SandboxError and is never a
+silent allow.
 
-Residual same-user boundary: the sandboxed child runs as the same user and
-Seatbelt grants it write access to the scratch directory, so it can
-unlink/replace the per-launch profile file during the creation window (between
-file creation and sandbox-exec reading it). That race cannot be prevented
-inside the same-user model; the integrity verification detects the
-modification and fails the launch closed, so a raced launch is never silently
-allowed, but in the narrowest window a poisoned profile could take effect
-before detection.
+Residual capability (documented): ``(allow process-fork)`` is retained. Fork
+alone cannot execute a binary that is not already in the process image, and the
+process-exec allowlist above is the enforcement boundary for untrusted code;
+removing the fork grant would break legitimate tests that spawn helper
+processes through ``subprocess`` (observed: subprocess execution fails with
+EPERM without it).
 """
 
 from __future__ import annotations
@@ -33,6 +38,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import threading
 import uuid
@@ -158,21 +164,155 @@ def apply_limits(
     return outcomes
 
 
-def build_profile_text(scratch: Path) -> str:
-    """Seatbelt profile: deny default, no network rule, writes only to scratch."""
-    escaped = str(scratch).replace("\\", "\\\\").replace('"', '\\"')
-    lines = [
-        "(version 1)",
-        "(deny default)",
-        "(allow file-read*)",
-        "(deny file-write*)",
-        f'(allow file-write* (subpath "{escaped}"))',
-        '(allow file-write* (literal "/dev/null"))',
-        "(allow process-exec)",
-        "(allow process-fork)",
-        "(allow sysctl-read)",
-        "(allow signal (target self))",
-    ]
+def _escape_profile_path(path: str) -> str:
+    return path.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _path_ancestors(path: Path) -> list[Path]:
+    """All ancestor directories of ``path``, root first, excluding ``path``."""
+    parts: list[Path] = []
+    current = path.parent
+    while True:
+        parts.append(current)
+        if current.parent == current:
+            break
+        current = current.parent
+    parts.reverse()
+    return parts
+
+
+def python_runtime_read_paths() -> list[Path]:
+    """Filesystem paths the Python runtime needs to read.
+
+    Computed from the active interpreter: the executable as launched, its
+    resolved real path, the framework base prefix (standard library), the
+    platform site-packages directory and the framework binary the macOS
+    interpreter stub re-execs.
+    """
+    paths: list[Path] = []
+    executable = Path(sys.executable)
+    paths.append(executable)
+    resolved = executable.resolve()
+    if resolved not in paths:
+        paths.append(resolved)
+    base = Path(sys.base_prefix).resolve()
+    if base not in paths:
+        paths.append(base)
+    platlib = Path(sysconfig.get_paths()["platlib"]).resolve()
+    if platlib not in paths:
+        paths.append(platlib)
+    framework_binary = base / "Resources/Python.app/Contents/MacOS/Python"
+    if framework_binary.exists() and framework_binary not in paths:
+        paths.append(framework_binary)
+    return paths
+
+
+def python_executable_literals() -> list[str]:
+    """Concrete executables allowed to run, as resolved paths.
+
+    The macOS framework interpreter is a stub that re-execs the framework
+    binary, so both the resolved interpreter and the framework binary are
+    listed; the symlink path the pipeline launches needs no rule because the
+    kernel resolves it before the process-exec check.
+    """
+    literals: list[str] = []
+    resolved = str(Path(sys.executable).resolve())
+    if resolved not in literals:
+        literals.append(resolved)
+    framework_binary = str(
+        Path(sys.base_prefix).resolve()
+        / "Resources/Python.app/Contents/MacOS/Python"
+    )
+    if Path(framework_binary).exists() and framework_binary not in literals:
+        literals.append(framework_binary)
+    return literals
+
+
+def _package_prefix_roots(base: Path) -> list[Path]:
+    """Homebrew Cellar layout: the formula root whose whole tree the runtime
+    needs (symlink resolution reaches paths outside the versioned base)."""
+    parts = base.parts
+    for index in range(len(parts) - 2):
+        if parts[index] == "Cellar":
+            return [Path(*parts[: index + 2])]
+    return []
+
+
+def _read_allow_rules(scratch: Path, python_paths: list[Path]) -> list[str]:
+    """Explicit read allowlist: deny default stays, reads are path-filtered.
+
+    Each tree is granted as a subpath plus a literal rule for every ancestor
+    directory (the kernel needs search permission on each path component); a
+    symlink ancestor is granted as a subpath because Seatbelt matches the
+    resolved target, not the symlink path. The root directory itself is
+    granted because the dynamic loader reads it while locating the dyld
+    shared cache; no subpath rule can cover "/" itself.
+    """
+    rules: list[str] = []
+    seen: set[tuple[str, bool]] = set()
+
+    def add(path_str: str, subpath: bool) -> None:
+        key = (path_str, subpath)
+        if key in seen:
+            return
+        seen.add(key)
+        kind = "subpath" if subpath else "literal"
+        rules.append(
+            f'(allow file-read* ({kind} "{_escape_profile_path(path_str)}"))'
+        )
+
+    # The dynamic loader reads the root directory while locating the dyld
+    # shared cache; no subpath rule can cover "/" itself.
+    add("/", False)
+
+    def add_tree(root: Path) -> None:
+        add(str(root), True)
+        for ancestor in _path_ancestors(root):
+            if ancestor.is_symlink():
+                add(str(ancestor), True)
+            else:
+                add(str(ancestor), False)
+
+    add_tree(scratch)
+    for path in python_paths:
+        add_tree(path)
+    base = Path(sys.base_prefix).resolve()
+    for root in _package_prefix_roots(base):
+        add(str(root), True)
+    rules.append('(allow file-read* (subpath "/usr/lib"))')
+    rules.append('(allow file-read* (subpath "/System/Library"))')
+    rules.append('(allow file-read* (literal "/dev/null"))')
+    rules.append('(allow file-read* (literal "/dev/urandom"))')
+    rules.append('(allow file-read* (literal "/dev/zero"))')
+    return rules
+
+
+def build_profile_text(
+    scratch: Path,
+    *,
+    python_paths: list[Path] | None = None,
+    exec_literals: list[str] | None = None,
+) -> str:
+    """Seatbelt profile: deny default, explicit read allowlist, no network
+    rule, writes only to scratch, execution only of the concrete Python
+    executables the pipeline runs."""
+    if python_paths is None:
+        python_paths = python_runtime_read_paths()
+    if exec_literals is None:
+        exec_literals = python_executable_literals()
+    escaped = _escape_profile_path(str(scratch))
+    lines = ["(version 1)", "(deny default)"]
+    lines.extend(_read_allow_rules(scratch, python_paths))
+    lines.append("(deny file-write*)")
+    lines.append(f'(allow file-write* (subpath "{escaped}"))')
+    lines.append('(allow file-write* (literal "/dev/null"))')
+    for executable in exec_literals:
+        lines.append(
+            f'(allow process-exec (literal "{_escape_profile_path(executable)}"))'
+        )
+    lines.append("(allow process-fork)")
+    lines.append("(allow sysctl-read)")
+    lines.append("(allow signal (target self))")
     return "\n".join(lines) + "\n"
 
 
@@ -267,6 +407,12 @@ class Sandbox:
         self._destroyed = False
         scratch = Path(tempfile.mkdtemp(prefix="gandalf-sandbox-")).resolve()
         self.scratch = scratch
+        # S3: profile resources live in a parent-owned directory outside the
+        # child-writable scratch, so the child's own profile denies it write
+        # access to the files that configure its own isolation.
+        self.profile_dir = Path(
+            tempfile.mkdtemp(prefix="gandalf-sandbox-profiles-")
+        ).resolve()
         try:
             if _is_within(scratch, self.source_root):
                 raise SandboxError("sandbox scratch must live outside the inspected root")
@@ -280,10 +426,11 @@ class Sandbox:
             _make_read_only(self.root)
             self.profile_text = build_profile_text(scratch)
             self._profile_digest = _profile_digest(self.profile_text)
-            self.profile_path = scratch / "sandbox.sb"
+            self.profile_path = self.profile_dir / "sandbox.sb"
             self._write_profile_file(self.profile_path)
         except BaseException:
             _force_remove(scratch)
+            _force_remove(self.profile_dir)
             raise
 
     def _write_profile_file(self, path: Path) -> None:
@@ -303,7 +450,7 @@ class Sandbox:
     def _create_launch_profile(self) -> Path:
         """A unique per-launch profile file: O_EXCL creation, canonical text."""
         for _ in range(64):
-            candidate = self.scratch / f"sandbox-{uuid.uuid4().hex}.sb"
+            candidate = self.profile_dir / f"sandbox-{uuid.uuid4().hex}.sb"
             try:
                 self._write_profile_file(candidate)
             except FileExistsError:
@@ -461,6 +608,7 @@ class Sandbox:
             "scratch": str(self.scratch),
             "root": str(self.root),
             "work": str(self.work),
+            "profile_dir": str(self.profile_dir),
             "profile_path": str(self.profile_path),
             "sandbox_exec": self.sandbox_exec,
             "limits": self.limits.to_dict(),
@@ -470,4 +618,5 @@ class Sandbox:
         if self._destroyed:
             return
         _force_remove(self.scratch)
+        _force_remove(self.profile_dir)
         self._destroyed = True

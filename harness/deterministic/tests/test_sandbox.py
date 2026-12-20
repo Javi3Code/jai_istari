@@ -3,6 +3,8 @@
 import json
 import os
 import resource
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -127,26 +129,71 @@ class TestSandboxLayout(SandboxFixture):
 
 
 class TestSandboxProfile(SandboxFixture):
-    def test_profile_denies_network_and_writes_except_scratch(self):
+    def test_profile_replaces_blanket_read_with_an_explicit_allowlist(self):
+        # S1: the blanket (allow file-read*) is gone; every read rule is
+        # path-filtered and covers the working tree and the Python runtime.
         sandbox = self.make_sandbox()
         text = sandbox.profile_text
         self.assertEqual(text, build_profile_text(sandbox.scratch))
         lines = [line.strip() for line in text.splitlines() if line.strip()]
         self.assertEqual(lines[0], "(version 1)")
         self.assertIn("(deny default)", lines)
-        self.assertIn("(allow file-read*)", lines)
+        self.assertNotIn("(allow file-read*)", lines)
+        read_rules = [l for l in lines if l.startswith("(allow file-read")]
+        self.assertTrue(read_rules)
+        for rule in read_rules:
+            self.assertTrue(
+                '(literal "' in rule or '(subpath "' in rule,
+                msg=f"unfiltered read rule: {rule}",
+            )
+        self.assertIn('(allow file-read* (literal "/"))', lines)
+        self.assertIn(f'(allow file-read* (subpath "{sandbox.scratch}"))', lines)
+        base_prefix = str(Path(sys.base_prefix).resolve())
+        self.assertTrue(
+            any(base_prefix in rule for rule in read_rules),
+            msg="python runtime base not in the read allowlist",
+        )
         self.assertIn("(deny file-write*)", lines)
         self.assertIn(f'(allow file-write* (subpath "{sandbox.scratch}"))', lines)
-        self.assertIn("(allow process-exec)", lines)
         self.assertIn("(allow process-fork)", lines)
         self.assertIn("(allow sysctl-read)", lines)
         self.assertNotIn("network", text.lower())
         self.assertNotIn("(allow network", text)
-        self.assertEqual(sandbox.profile_path.read_text(encoding="utf-8"), text)
         self.assertLess(
             lines.index("(deny file-write*)"),
             lines.index(f'(allow file-write* (subpath "{sandbox.scratch}"))'),
         )
+        self.assertEqual(sandbox.profile_path.read_text(encoding="utf-8"), text)
+
+    def test_profile_restricts_execution_to_concrete_executables(self):
+        # S2: no blanket process-exec; every exec rule names a concrete file.
+        sandbox = self.make_sandbox()
+        lines = [
+            line.strip()
+            for line in sandbox.profile_text.splitlines()
+            if line.strip()
+        ]
+        self.assertNotIn("(allow process-exec)", lines)
+        exec_rules = [l for l in lines if l.startswith("(allow process-exec")]
+        self.assertTrue(exec_rules)
+        for rule in exec_rules:
+            self.assertIn('(literal "', rule, msg=f"unfiltered exec rule: {rule}")
+        interpreter = str(Path(sys.executable).resolve())
+        self.assertIn(f'(allow process-exec (literal "{interpreter}"))', lines)
+        # Documented residual: fork alone cannot execute a binary that is not
+        # already in the image; the exec allowlist is the enforcement boundary.
+        self.assertIn("(allow process-fork)", lines)
+
+    def test_profile_file_lives_outside_the_child_writable_scratch(self):
+        # S3: the profile resources live in a parent-owned directory outside
+        # the scratch the child's own profile lets it write.
+        sandbox = self.make_sandbox()
+        self.assertFalse(
+            sandbox.profile_path == sandbox.scratch
+            or sandbox.scratch in sandbox.profile_path.parents
+        )
+        self.assertEqual(sandbox.profile_path.parent, sandbox.profile_dir)
+        self.assertEqual(stat.S_IMODE(sandbox.profile_path.stat().st_mode), 0o444)
 
     def test_profile_quotes_are_escaped(self):
         text = build_profile_text(Path('/tmp/we"ird\\path'))
@@ -391,6 +438,122 @@ class TestSandboxCommand(SandboxFixture):
             self.assertEqual(
                 data["limits"]["address_space"][0], 9223372036854775807
             )
+
+
+@unittest.skipUnless(sys.platform == "darwin", "Seatbelt sandbox is macOS-only")
+class TestSandboxIsolationBehavior(SandboxFixture):
+    """Observable effects of the S1-S3 hardening through the public interface."""
+
+    def test_child_cannot_read_files_outside_the_read_allowlist(self):
+        sandbox = self.make_sandbox()
+        secret_dir = Path(tempfile.mkdtemp(prefix="gandalf-secret-"))
+        self.addCleanup(shutil.rmtree, secret_dir, ignore_errors=True)
+        secret = secret_dir / "secret.txt"
+        secret.write_text("TOP-SECRET\n", encoding="utf-8")
+        result = sandbox.run(
+            [sys.executable, "-c", f"print(open({str(secret)!r}).read())"],
+            timeout=30,
+        )
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertIn("Operation not permitted", result.stderr)
+        self.assertNotIn("TOP-SECRET", result.stdout)
+        # The rejected read left the stored data unchanged.
+        self.assertEqual(secret.read_text(encoding="utf-8"), "TOP-SECRET\n")
+
+    def test_child_cannot_read_system_files_outside_the_allowlist(self):
+        sandbox = self.make_sandbox()
+        result = sandbox.run(
+            [sys.executable, "-c", "print(open('/etc/passwd').read())"],
+            timeout=30,
+        )
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertIn("Operation not permitted", result.stderr)
+
+    def test_child_cannot_execute_binaries_outside_the_allowlist(self):
+        sandbox = self.make_sandbox()
+        # os.execv (no fork) isolates the Seatbelt process-exec denial from
+        # the child's RLIMIT_NPROC, which this host's process count can
+        # exhaust independently of the sandbox policy.
+        for binary in ("/bin/ls", "/bin/sh", "/usr/bin/true"):
+            with self.subTest(binary=binary):
+                script = (
+                    "import os, sys\n"
+                    f"os.execv({binary!r}, [{binary!r}])\n"
+                    "print('EXEC-RETURNED')\n"
+                )
+                result = sandbox.run([sys.executable, "-c", script], timeout=30)
+                # Denied: the child raises PermissionError (EPERM) instead of
+                # becoming the binary; exit code 1 with the denial in stderr.
+                self.assertNotEqual(result.exit_code, 0)
+                self.assertIn("Operation not permitted", result.stderr)
+                self.assertNotIn("EXEC-RETURNED", result.stdout)
+
+    def test_child_cannot_modify_the_profile_file(self):
+        sandbox = self.make_sandbox()
+        canonical = sandbox.profile_path
+        before = canonical.read_bytes()
+        script = (
+            "import os\n"
+            f"os.chmod({str(canonical)!r}, 0o644)\n"
+            f"open({str(canonical)!r}, 'w').write('(version 1)\\n(allow default)\\n')\n"
+            "print('POISONED')\n"
+        )
+        result = sandbox.run([sys.executable, "-c", script], timeout=30)
+        # S3: the profile lives outside the writable scratch; the child's own
+        # profile denies the modification.
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertIn("Operation not permitted", result.stderr)
+        self.assertNotIn("POISONED", result.stdout)
+        self.assertEqual(canonical.read_bytes(), before)
+        self.assertEqual(stat.S_IMODE(canonical.stat().st_mode), 0o444)
+        # A later launch is unaffected and still denies the escape.
+        escape_target = Path(tempfile.gettempdir()) / "gandalf-post-poison-escape.txt"
+        self.addCleanup(
+            lambda: escape_target.unlink(missing_ok=True)
+        )
+        second = sandbox.run(
+            [
+                sys.executable,
+                "-c",
+                f"open({str(escape_target)!r}, 'w').write('escaped')",
+            ],
+            timeout=30,
+        )
+        self.assertNotEqual(second.exit_code, 0)
+        self.assertIn("Operation not permitted", second.stderr)
+        self.assertFalse(escape_target.exists())
+
+    def test_unittest_discover_runs_inside_the_sandbox(self):
+        # S2 must not break legitimate test execution: the pipeline's own
+        # command form still runs unittest discover inside the sandbox.
+        sandbox = self.make_sandbox()
+        tests_dir = sandbox.work / "tests"
+        tests_dir.mkdir()
+        (tests_dir / "test_sample.py").write_text(
+            "import unittest\n"
+            "class SampleTest(unittest.TestCase):\n"
+            "    def test_ok(self):\n"
+            "        self.assertEqual(1, 1)\n",
+            encoding="utf-8",
+        )
+        result = sandbox.run(
+            [
+                sys.executable,
+                "-m",
+                "unittest",
+                "discover",
+                "-s",
+                str(tests_dir),
+                "-p",
+                "test_*.py",
+            ],
+            timeout=30,
+            cwd=sandbox.work,
+        )
+        self.assertEqual(result.exit_code, 0, msg=result.stderr)
+        # unittest reports results on stderr.
+        self.assertIn("Ran 1 test", result.stderr)
+        self.assertIn("OK", result.stderr)
 
 
 if __name__ == "__main__":

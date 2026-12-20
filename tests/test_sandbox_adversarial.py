@@ -10,6 +10,7 @@ closed on non-darwin platforms.
 """
 
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -133,13 +134,13 @@ class TestEscapeBreakout(SandboxFixture):
 
 @unittest.skipUnless(sys.platform == "darwin", DARWIN_ONLY)
 class TestProfilePersistenceRace(SandboxFixture):
-    """F1 profile-poison invariant. The scratch directory is writable by the
-    sandboxed command, so a command could chmod and overwrite a profile file.
-    Every launch therefore uses a fresh unique profile file (O_EXCL, 0444):
-    a poisoned stale file can never affect a later launch, the profile the
-    launch actually used is hash-verified before, during and after execution
-    (a mismatch fails closed with SandboxError, never a silent allow), and a
-    genuinely concurrent poison campaign racing a launch is blocked."""
+    """F1 + S3 profile-poison invariant. The per-launch profile files live in
+    a parent-owned directory outside the child-writable scratch, and the
+    sandboxed child's own Seatbelt profile denies it write access there: the
+    creation-window race the earlier design documented is closed, not merely
+    detected. O_EXCL/0444 creation and hash verification (before, during and
+    after execution) remain as defense in depth; a mismatch fails closed with
+    SandboxError, never a silent allow."""
 
     POISON_SCRIPT = (
         "import os\n"
@@ -154,13 +155,17 @@ class TestProfilePersistenceRace(SandboxFixture):
     def test_poisoned_profile_cannot_weaken_a_later_run(self):
         sandbox = self.make_sandbox()
         canonical = sandbox.profile_path
+        before = canonical.read_bytes()
         first = sandbox.run(
             [sys.executable, "-c", self._poison_script(sandbox)], timeout=30
         )
-        self.assertEqual(first.exit_code, 0, msg=first.stderr)
-        self.assertIn("POISONED", first.stdout)
-        # The attack landed on the canonical path the script knew.
-        self.assertNotEqual(canonical.read_text(encoding="utf-8"), sandbox.profile_text)
+        # S3: the attack is denied by the child's own profile — the profile
+        # file lives outside the writable scratch.
+        self.assertNotEqual(first.exit_code, 0)
+        self.assertIn("Operation not permitted", first.stderr)
+        self.assertNotIn("POISONED", first.stdout)
+        self.assertEqual(canonical.read_bytes(), before)
+        self.assertEqual(stat.S_IMODE(canonical.stat().st_mode), 0o444)
 
         escape_target = Path(tempfile.gettempdir()) / "adversarial-poison-escape.txt"
         self.addCleanup(_unlink_quietly, escape_target)
@@ -173,20 +178,24 @@ class TestProfilePersistenceRace(SandboxFixture):
             timeout=30,
         )
         # The next run must not be weakened: it launches with a fresh unique
-        # per-launch profile, so the poisoned canonical path is irrelevant.
+        # per-launch profile, so the untouched canonical path is irrelevant.
         self.assertNotEqual(second.exit_code, 0)
         self.assertIn("Operation not permitted", second.stderr)
         self.assertFalse(escape_target.exists())
         used = sandbox.profile_path
         self.assertNotEqual(used, canonical)
-        self.assertEqual(used.read_text(encoding="utf-8"), sandbox.profile_text)
+        self.assertEqual(used.read_bytes(), before)
         self.assertEqual(stat.S_IMODE(used.stat().st_mode), 0o444)
 
     def test_poisoned_profile_does_not_affect_a_fresh_instance(self):
         poisoned = self.make_sandbox()
+        canonical = poisoned.profile_path
+        before = canonical.read_bytes()
         poisoned.run(
             [sys.executable, "-c", self._poison_script(poisoned)], timeout=30
         )
+        # The attack was denied; the canonical profile is untouched.
+        self.assertEqual(canonical.read_bytes(), before)
         fresh = self.make_sandbox()
         escape_target = Path(tempfile.gettempdir()) / "adversarial-fresh-escape.txt"
         self.addCleanup(_unlink_quietly, escape_target)
@@ -202,49 +211,77 @@ class TestProfilePersistenceRace(SandboxFixture):
         self.assertIn("Operation not permitted", result.stderr)
         self.assertFalse(escape_target.exists())
 
-    def test_poison_during_execution_is_detected_fail_closed(self):
-        # A command that overwrites the profile file its own launch is using
-        # must not yield a trusted result: the launch fails closed with
-        # SandboxError, never a silent allow.
+    def test_child_cannot_reach_per_launch_profile_files(self):
+        # S3: per-launch profile files no longer live in the scratch, so the
+        # child cannot find them there; a write to a profile path leaked
+        # through the scratch is denied by the child's own profile.
         sandbox = self.make_sandbox()
+        canonical = sandbox.profile_path
+        before = canonical.read_bytes()
+        leak = sandbox.work / "leaked-path.txt"
+        leak.write_text(str(canonical), encoding="utf-8")
         script = (
             "import glob, os\n"
             f"scratch = {str(sandbox.scratch)!r}\n"
-            "targets = glob.glob(os.path.join(scratch, 'sandbox-*.sb'))\n"
-            "assert targets, 'no per-launch profile file found'\n"
-            "for path in targets:\n"
+            "found = glob.glob(os.path.join(scratch, 'sandbox-*.sb'))\n"
+            "print('FOUND-IN-SCRATCH', len(found))\n"
+            "path = open(os.path.join(scratch, 'work', 'leaked-path.txt')).read().strip()\n"
+            "try:\n"
             "    os.chmod(path, 0o644)\n"
             "    open(path, 'w').write('(version 1)\\n(allow default)\\n')\n"
-            "print('POISONED', len(targets))\n"
+            "    print('POISONED')\n"
+            "except OSError as exc:\n"
+            "    print('POISON-DENIED', exc.errno)\n"
         )
-        with self.assertRaises(SandboxError) as caught:
-            sandbox.run([sys.executable, "-c", script], timeout=30)
+        result = sandbox.run([sys.executable, "-c", script], timeout=30)
+        self.assertEqual(result.exit_code, 0, msg=result.stderr)
+        self.assertIn("FOUND-IN-SCRATCH 0", result.stdout)
+        self.assertIn("POISON-DENIED 1", result.stdout)
+        self.assertNotIn("POISONED", result.stdout)
+        self.assertEqual(canonical.read_bytes(), before)
+        # A later launch is unaffected.
+        second = sandbox.run([sys.executable, "-c", "print('ok')"], timeout=30)
+        self.assertEqual(second.exit_code, 0, msg=second.stderr)
+
+    def test_parent_side_poison_during_execution_is_detected_fail_closed(self):
+        # Defense in depth: if the launch profile is modified while the child
+        # runs (a parent-side compromise the sandbox itself cannot prevent),
+        # the integrity watcher catches it and the launch fails closed.
+        sandbox = self.make_sandbox()
+
+        def poison_later():
+            time.sleep(0.5)
+            path = sandbox.profile_path
+            try:
+                os.chmod(path, 0o644)
+                path.write_text(
+                    "(version 1)\n(allow default)\n", encoding="utf-8"
+                )
+            except OSError:
+                pass
+
+        thread = threading.Thread(target=poison_later, daemon=True)
+        thread.start()
+        try:
+            with self.assertRaises(SandboxError) as caught:
+                sandbox.run(
+                    [
+                        sys.executable,
+                        "-c",
+                        "import time; time.sleep(2); print('done')",
+                    ],
+                    timeout=30,
+                )
+        finally:
+            thread.join(timeout=10)
         self.assertIn("integrity", str(caught.exception))
-        # The attack really landed: the per-launch profile is poisoned.
-        used = sandbox.profile_path
-        self.assertNotEqual(used.read_text(encoding="utf-8"), sandbox.profile_text)
-        # A later launch is unaffected: fresh unique profile, escape denied.
-        escape_target = Path(tempfile.gettempdir()) / "adversarial-detected-escape.txt"
-        self.addCleanup(_unlink_quietly, escape_target)
-        second = sandbox.run(
-            [
-                sys.executable,
-                "-c",
-                f"open({str(escape_target)!r}, 'w').write('escaped')",
-            ],
-            timeout=30,
-        )
-        self.assertNotEqual(second.exit_code, 0)
-        self.assertIn("Operation not permitted", second.stderr)
-        self.assertFalse(escape_target.exists())
 
     def test_concurrent_poison_campaign_cannot_weaken_a_racing_launch(self):
         # Genuinely concurrent: a poison thread hammers the canonical profile
-        # path -- the only path the pre-F1 design exposed and the only one an
-        # attacker can know in advance -- for the whole duration of a racing
-        # escape launch. The launch uses a fresh unique per-launch profile, so
-        # the campaign is blocked; the escape must be denied and the profile
-        # the launch actually used must be canonical.
+        # path for the whole duration of a racing escape launch. The launch
+        # uses a fresh unique per-launch profile, so the campaign is blocked;
+        # the escape must be denied and the profile the launch actually used
+        # must be canonical.
         sandbox = self.make_sandbox()
         canonical = sandbox.profile_path
         escape_target = Path(tempfile.gettempdir()) / "adversarial-race-escape.txt"
@@ -453,37 +490,95 @@ class TestProfileQuoting(SandboxFixture):
             text.count("(allow file-write* (subpath "), 1
         )
         self.assertIn(f'(allow file-write* (subpath "{escaped}"))', text)
-        # sandbox-exec must still parse the profile: a parse failure would be
-        # fail-closed, but acceptance proves the quoting did not break syntax.
+        # sandbox-exec must still parse the profile and run the allowed
+        # interpreter: a parse failure would be fail-closed, but acceptance
+        # proves the quoting did not break syntax. The child gets a scrubbed
+        # environment (as Sandbox.run does): an inherited relative PYTHONPATH
+        # plus an unreadable cwd would break the interpreter's own path
+        # setup independently of the profile.
         with tempfile.TemporaryDirectory() as tmp:
             profile = Path(tmp) / "hostile.sb"
             profile.write_text(text, encoding="utf-8")
             completed = subprocess.run(
-                [SANDBOX_EXEC, "-f", str(profile), "/usr/bin/true"],
+                [SANDBOX_EXEC, "-f", str(profile), sys.executable, "-c", "pass"],
                 capture_output=True,
                 text=True,
                 timeout=15,
+                env={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "C.UTF-8"},
             )
         self.assertEqual(completed.returncode, 0, msg=completed.stderr)
 
     def test_write_attack_on_canonical_profile_cannot_weaken_a_later_launch(self):
         sandbox = self.make_sandbox()
         canonical = sandbox.profile_path
+        before = canonical.read_bytes()
         attack = (
             f"import os\n"
             f"os.chmod({str(canonical)!r}, 0o644)\n"
             f"open({str(canonical)!r}, 'w').write('(version 1)\\n(allow default)\\n')\n"
         )
         result = sandbox.run([sys.executable, "-c", attack], timeout=30)
-        self.assertEqual(result.exit_code, 0, msg=result.stderr)
-        self.assertNotEqual(canonical.read_text(encoding="utf-8"), sandbox.profile_text)
+        # S3: the attack is denied — the profile file lives outside the
+        # writable scratch and the child's own profile blocks writes there.
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertIn("Operation not permitted", result.stderr)
+        self.assertEqual(canonical.read_bytes(), before)
         # Any subsequent run launches with a fresh canonical per-launch
-        # profile; the poisoned canonical path is never used for a launch.
+        # profile; the untouched canonical path is never weakened.
         follow_up = sandbox.run([sys.executable, "-c", "print('ok')"], timeout=30)
         self.assertEqual(follow_up.exit_code, 0, msg=follow_up.stderr)
         used = sandbox.profile_path
         self.assertNotEqual(used, canonical)
-        self.assertEqual(used.read_text(encoding="utf-8"), sandbox.profile_text)
+        self.assertEqual(used.read_bytes(), before)
+        self.assertEqual(stat.S_IMODE(used.stat().st_mode), 0o444)
+
+
+@unittest.skipUnless(sys.platform == "darwin", DARWIN_ONLY)
+class TestReadAndExecIsolation(SandboxFixture):
+    """S1/S2: the read allowlist and the exec restriction hold against
+    escape attempts, observed through the public interface."""
+
+    def test_read_of_files_outside_the_allowlist_is_denied(self):
+        sandbox = self.make_sandbox()
+        secret_dir = Path(tempfile.mkdtemp(prefix="adversarial-secret-"))
+        self.addCleanup(shutil.rmtree, secret_dir, ignore_errors=True)
+        secret = secret_dir / "secret.txt"
+        secret.write_text("TOP-SECRET\n", encoding="utf-8")
+        result = sandbox.run(
+            [sys.executable, "-c", f"print(open({str(secret)!r}).read())"],
+            timeout=30,
+        )
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertIn("Operation not permitted", result.stderr)
+        self.assertNotIn("TOP-SECRET", result.stdout)
+        # The rejected read left the stored data unchanged.
+        self.assertEqual(secret.read_text(encoding="utf-8"), "TOP-SECRET\n")
+
+    def test_read_of_system_files_outside_the_allowlist_is_denied(self):
+        sandbox = self.make_sandbox()
+        result = sandbox.run(
+            [sys.executable, "-c", "print(open('/etc/passwd').read())"],
+            timeout=30,
+        )
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertIn("Operation not permitted", result.stderr)
+
+    def test_execution_of_non_python_binaries_is_denied(self):
+        sandbox = self.make_sandbox()
+        # os.execv (no fork) isolates the Seatbelt process-exec denial from
+        # the child's RLIMIT_NPROC, which this host's process count can
+        # exhaust independently of the sandbox policy.
+        for binary in ("/bin/ls", "/bin/sh", "/usr/bin/true"):
+            with self.subTest(binary=binary):
+                script = (
+                    "import os, sys\n"
+                    f"os.execv({binary!r}, [{binary!r}])\n"
+                    "print('EXEC-RETURNED')\n"
+                )
+                result = sandbox.run([sys.executable, "-c", script], timeout=30)
+                self.assertNotEqual(result.exit_code, 0)
+                self.assertIn("Operation not permitted", result.stderr)
+                self.assertNotIn("EXEC-RETURNED", result.stdout)
 
 
 if __name__ == "__main__":
