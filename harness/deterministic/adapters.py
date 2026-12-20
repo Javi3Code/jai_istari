@@ -20,6 +20,8 @@ import hashlib
 import json
 import os
 import re
+import resource
+import signal
 import subprocess
 import sys
 import tarfile
@@ -636,13 +638,23 @@ def adapter_inspect(ctx: PipelineContext) -> PhaseResult:
 
 
 def _scan_summary(scan: Any) -> dict:
-    return {
+    summary = {
         "name": getattr(scan, "name", "unknown"),
         "available": bool(getattr(scan, "available", False)),
         "ok": bool(getattr(scan, "ok", False)),
         "findings": json_safe(getattr(scan, "findings", 0)),
         "summary": json_safe(getattr(scan, "summary", "")),
     }
+    # Analyzer-process hardening (A3/S3): carry the scanner's result
+    # provenance and failure classification into the phase-5 evidence when
+    # the scan result provides them (additive; absent for foreign shapes).
+    provenance = getattr(scan, "provenance", None)
+    if provenance:
+        summary["provenance"] = json_safe(provenance)
+    failure = getattr(scan, "failure", None)
+    if failure:
+        summary["failure"] = json_safe(failure)
+    return summary
 
 
 def _capability_outcome(ctx: PipelineContext) -> tuple[bool, list] | None:
@@ -1858,6 +1870,95 @@ GOVULNCHECK_DB_DIR_ENV = "GOVULNCHECK_DB_DIR"
 GOVULNCHECK_BIN_ENV = "GOVULNCHECK_BIN"
 _DB_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*:")
 
+# ---------------------------------------------------------------------------
+# Analyzer-process hardening (A3/S3): scanner processes are attack surface.
+#
+# Every scanner subprocess the bridge spawns gets, on top of the wall-clock
+# timeout: resource limits (CPU, address space, file size) via a preexec hook,
+# a dedicated process session so a timeout can kill the whole process group,
+# and result provenance (which exact binary produced which result). A hung,
+# killed, crashed or malformed scanner is always recorded as a failure or
+# absence, never as a clean result.
+# ---------------------------------------------------------------------------
+
+SCANNER_CPU_SECONDS = 120
+SCANNER_ADDRESS_SPACE_BYTES = 4 * 1024 * 1024 * 1024
+SCANNER_FILE_SIZE_BYTES = 64 * 1024 * 1024
+# Bounded capture of the scanner's own self-reported identity (the govulncheck
+# ``config`` stream message): at most this many keys, string values clipped.
+SCANNER_MAX_CONFIG_KEYS = 8
+SCANNER_MAX_CONFIG_KEY_CHARS = 64
+
+
+def _apply_scanner_limits() -> None:
+    """preexec hook: bound a scanner child's CPU, address space and file size.
+
+    Best effort: a limit the host kernel refuses to lower (macOS rejects a
+    finite RLIMIT_AS) is skipped rather than aborting the child; the
+    wall-clock timeout and the process-group kill still bound the run.
+    RLIMIT_NPROC is deliberately NOT lowered (unlike the sandbox's
+    ``apply_limits``): scanners legitimately fork worker processes, and a
+    per-user process cap below the host's current process count would make
+    every scanner crash instead of run. Runaway behavior stays bounded by the
+    CPU limit, the wall-clock timeout and the process-group SIGKILL.
+    """
+    targets = (
+        (resource.RLIMIT_CPU, SCANNER_CPU_SECONDS),
+        (resource.RLIMIT_AS, SCANNER_ADDRESS_SPACE_BYTES),
+        (resource.RLIMIT_FSIZE, SCANNER_FILE_SIZE_BYTES),
+    )
+    for limit, value in targets:
+        try:
+            _soft, hard = resource.getrlimit(limit)
+            target = value if hard == resource.RLIM_INFINITY else min(value, hard)
+            resource.setrlimit(limit, (target, target))
+        except (OSError, ValueError):
+            continue
+
+
+def _scanner_limits_preexec() -> Callable[[], None]:
+    """Resource-limits hook for a scanner child process (see above)."""
+    return _apply_scanner_limits
+
+
+def govulncheck_binary_identity(binary: Path | str) -> dict:
+    """Provenance identity of the scanner binary that produced a result.
+
+    Records the resolved absolute path and the SHA-256 of the executable
+    file itself, so evidence can state which exact binary produced which
+    result. Returns ``sha256: None`` with an error when the file cannot be
+    hashed; callers treat that as "no provenance, no execution".
+    """
+    path = Path(binary).resolve()
+    try:
+        digest = _sha256_file(path)
+    except OSError as exc:
+        return {
+            "path": str(path),
+            "sha256": None,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+    return {"path": str(path), "sha256": digest}
+
+
+def _bounded_scanner_config(message: Any) -> dict:
+    """Bounded copy of a scanner message's ``config`` self-reported identity."""
+    config = message.get("config")
+    if not isinstance(config, dict):
+        return {}
+    bounded: dict = {}
+    for key, value in config.items():
+        if len(bounded) >= SCANNER_MAX_CONFIG_KEYS:
+            break
+        name = str(key)[:SCANNER_MAX_CONFIG_KEY_CHARS]
+        if isinstance(value, str):
+            bounded[name] = _clip_govulncheck_text(value)
+        elif isinstance(value, bool):
+            bounded[name] = value
+        elif isinstance(value, (int, float)):
+            bounded[name] = value
+    return bounded
+
 
 def validate_govulncheck_db_dir(value: Any) -> Path:
     """Strictly validates an operator-provided offline DB directory.
@@ -2094,14 +2195,16 @@ def _utf8_prefix_within(text: str, limit: int) -> tuple[str, bool]:
     return text, False
 
 
-def _parse_govulncheck_stream(stdout: Any) -> list[dict] | None:
+def _parse_govulncheck_stream(stdout: Any) -> tuple[list[dict] | None, dict | None]:
     """Parses govulncheck's JSON message stream.
 
     govulncheck emits a sequence of JSON message objects (config, SBOM,
     progress, osv, finding), pretty-printed with indentation, so we decode a
-    stream of JSON values rather than lines. Returns bounded advisory finding
-    summaries, or None when the output is not a parseable stream (an empty or
-    garbage stream never claims clean).
+    stream of JSON values rather than lines. Returns ``(findings, config)``:
+    bounded advisory finding summaries plus the scanner's self-reported
+    ``config`` identity message (provenance), or ``(None, ...)`` when the
+    output is not a parseable stream (an empty or garbage stream never claims
+    clean).
 
     Post-subprocess work is bounded by GOVULNCHECK_MAX_PARSE_BYTES raw UTF-8
     bytes (never decoded characters): decoding stops as soon as the finding
@@ -2115,10 +2218,11 @@ def _parse_govulncheck_stream(stdout: Any) -> list[dict] | None:
     if exceeded:
         # The raw stream exceeds the documented byte budget: never claim
         # completeness, even if the finding cap was reached first.
-        return None
+        return None, None
     decoder = json.JSONDecoder()
     findings: list[dict] = []
     saw_message = False
+    config: dict | None = None
     index = 0
     scan_end = len(text)
     while index < scan_end:
@@ -2131,40 +2235,82 @@ def _parse_govulncheck_stream(stdout: Any) -> list[dict] | None:
         try:
             message, end = decoder.raw_decode(text, index)
         except (json.JSONDecodeError, ValueError):
-            return None
+            return None, None
         index = end
         if not isinstance(message, dict):
-            return None
+            return None, None
         saw_message = True
+        if config is None and isinstance(message.get("config"), dict):
+            config = _bounded_scanner_config(message)
         finding = message.get("finding")
         if finding is not None:
             summary = _govulncheck_finding_summary(finding)
             if summary is not None:
                 findings.append(summary)
     if not saw_message:
-        return None
-    return findings
+        return None, None
+    return findings, config
+
+
+def _kill_scanner_process_group(process: subprocess.Popen) -> None:
+    """Kill the scanner's whole process group; fall back to the direct child.
+
+    The scanner runs in its own session (``start_new_session=True``), so a
+    hung scanner that spawned children cannot outlive the timeout: the group
+    takes SIGKILL together with the direct child.
+    """
+    try:
+        os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+        return
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    try:
+        process.kill()
+    except OSError:
+        pass
 
 
 def _run_govulncheck_subprocess(
     argv: list[str], *, env: dict[str, str], cwd: str, timeout: float
 ) -> CommandResult:
-    """Default runner: shell=False, scrubbed env, bounded timeout, no network."""
-    completed = subprocess.run(
+    """Default runner: shell=False, scrubbed env, bounded timeout, no network.
+
+    Analyzer-process hardening (A3/S3): the child also gets resource limits
+    via a preexec hook and runs in its own process session, so a wall-clock
+    timeout kills the whole process group. A hung or runaway scanner is
+    reaped and reported as ``timed_out`` — a failure, never a clean result.
+    """
+    process = subprocess.Popen(
         argv,
         shell=False,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
         env=env,
         cwd=cwd,
-        timeout=timeout,
-        check=False,
+        preexec_fn=_scanner_limits_preexec(),
+        start_new_session=True,
     )
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_scanner_process_group(process)
+        try:
+            stdout, stderr = process.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            stdout, stderr = "", ""
+        return CommandResult(
+            argv=list(argv),
+            exit_code=None,
+            stdout=stdout or "",
+            stderr=stderr or "",
+            timed_out=True,
+        )
     return CommandResult(
         argv=list(argv),
-        exit_code=completed.returncode,
-        stdout=completed.stdout,
-        stderr=completed.stderr,
+        exit_code=process.returncode,
+        stdout=stdout or "",
+        stderr=stderr or "",
         timed_out=False,
     )
 
@@ -2247,6 +2393,24 @@ def govulncheck_advisory(
             "status": "skipped",
             "reason": "scrubbed environment still contains secret-like keys",
         }
+    # Result provenance (A3/S3): every result must record which exact scanner
+    # binary produced it. A binary whose identity cannot be established is
+    # never executed: no provenance, no result.
+    identity = govulncheck_binary_identity(binary)
+    if identity.get("sha256") is None:
+        return {
+            **base,
+            "status": "skipped",
+            "reason": (
+                "scanner binary identity could not be established: "
+                f"{identity.get('error')}"
+            ),
+        }
+    provenance = {
+        "tool": "govulncheck",
+        "binary": identity["path"],
+        "binary_sha256": identity["sha256"],
+    }
     runner = runner or _run_govulncheck_subprocess
     try:
         outcome = runner(argv, env=env, cwd=str(root_path), timeout=timeout)
@@ -2255,6 +2419,11 @@ def govulncheck_advisory(
             **base,
             "status": "skipped",
             "reason": f"govulncheck could not run: {type(exc).__name__}: {exc}",
+            "provenance": provenance,
+            "failure": {
+                "kind": "runner_error",
+                "detail": f"{type(exc).__name__}: {exc}",
+            },
         }
     exit_code = getattr(outcome, "exit_code", None)
     timed_out = bool(getattr(outcome, "timed_out", False))
@@ -2262,6 +2431,14 @@ def govulncheck_advisory(
     stderr = getattr(outcome, "stderr", "") or ""
     if timed_out or exit_code not in GOVULNCHECK_OK_EXIT_CODES:
         detail = _tail(stderr) or _tail(stdout)
+        # Failure-mode behavior (A3/S3): a hung, killed or crashed scanner is
+        # a recorded failure, never a clean result.
+        if timed_out:
+            failure = {"kind": "timeout", "timeout_seconds": timeout}
+        elif isinstance(exit_code, int) and exit_code < 0:
+            failure = {"kind": "killed", "signal": -exit_code}
+        else:
+            failure = {"kind": "crash", "exit_code": exit_code}
         return {
             **base,
             "status": "skipped",
@@ -2269,14 +2446,19 @@ def govulncheck_advisory(
                 f"govulncheck unavailable or failed (exit={exit_code}, "
                 f"timed_out={timed_out}): {detail}"
             ),
+            "provenance": provenance,
+            "failure": failure,
         }
-    findings = _parse_govulncheck_stream(stdout)
+    findings, scanner_config = _parse_govulncheck_stream(stdout)
     if findings is None:
         return {
             **base,
             "status": "skipped",
             "reason": "govulncheck output was not a parseable JSON stream",
+            "provenance": provenance,
+            "failure": {"kind": "malformed_output"},
         }
+    provenance["scanner_reported"] = scanner_config
     return {
         **base,
         "status": "advisory",
@@ -2287,6 +2469,7 @@ def govulncheck_advisory(
         "findings": findings,
         "argv": argv,
         "db": str(db_path),
+        "provenance": provenance,
     }
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import shutil
 import stat
@@ -600,6 +601,227 @@ class ScannerProcessTests(unittest.TestCase):
             self.assertTrue(result.available)
             self.assertFalse(result.ok)
             self.assertIn("1", result.summary)
+
+
+class ScannerProcessHardeningTests(unittest.TestCase):
+    """A3/S3: scanner processes are attack surface — resource limits, result
+    provenance and classified failure modes. Every assertion goes through the
+    public runner interface; available/ok/summary semantics (and therefore the
+    gate's not-scanned/failed contract) stay unchanged."""
+
+    def _env(self, tmp_path: Path) -> dict[str, str]:
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        return {"PATH": str(bin_dir), "HOME": str(tmp_path / "home")}
+
+    def test_scanner_child_gets_cpu_resource_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            root = tmp_path / "repo"
+            root.mkdir()
+            env = self._env(tmp_path)
+            # The fake scanner refuses to succeed unless the CPU rlimit was
+            # actually applied to its process, so the limit is observed
+            # through the public result, not through internals.
+            write_script(
+                tmp_path / "bin",
+                "semgrep",
+                "cpu=$(ulimit -t)\n"
+                "if [ \"$cpu\" != \"120\" ]; then\n"
+                "  echo \"cpu limit not applied: $cpu\" >&2\n"
+                "  exit 2\n"
+                "fi\n"
+                "printf '%s' '{\"version\": \"1.9.0\", \"results\": []}'\n"
+                "exit 0\n",
+            )
+            result = run_semgrep(root, timeout=30, env=env)
+            self.assertTrue(result.ok, result.summary)
+            self.assertEqual(result.provenance["scanner_reported"], "1.9.0")
+
+    def test_hung_scanner_timeout_is_classified_failure_never_clean(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            root = tmp_path / "repo"
+            root.mkdir()
+            env = self._env(tmp_path)
+            write_script(tmp_path / "bin", "semgrep", "/bin/sleep 60\n")
+            result = run_semgrep(root, timeout=1, env=env)
+            self.assertTrue(result.available)
+            self.assertFalse(result.ok)
+            self.assertEqual(result.findings, [])
+            self.assertEqual(result.failure["kind"], "timeout")
+            self.assertEqual(result.failure["timeout_seconds"], 1)
+            self.assertIn("timed out", result.summary)
+
+    def test_killed_scanner_is_classified_failure_never_clean(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            root = tmp_path / "repo"
+            root.mkdir()
+            env = self._env(tmp_path)
+            write_script(tmp_path / "bin", "semgrep", "kill -9 $$\n")
+            result = run_semgrep(root, timeout=30, env=env)
+            self.assertTrue(result.available)
+            self.assertFalse(result.ok)
+            self.assertEqual(result.findings, [])
+            self.assertEqual(result.failure["kind"], "killed")
+            self.assertEqual(result.failure["signal"], 9)
+
+    def test_crashing_scanner_is_classified_failure_never_clean(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            root = tmp_path / "repo"
+            root.mkdir()
+            env = self._env(tmp_path)
+            write_script(tmp_path / "bin", "semgrep", "echo 'config failed' >&2\nexit 2\n")
+            result = run_semgrep(root, timeout=30, env=env)
+            self.assertTrue(result.available)
+            self.assertFalse(result.ok)
+            self.assertEqual(result.findings, [])
+            self.assertEqual(result.failure["kind"], "crash")
+            self.assertEqual(result.failure["exit_code"], 2)
+
+    def test_malformed_output_is_classified_failure_never_clean(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            root = tmp_path / "repo"
+            root.mkdir()
+            env = self._env(tmp_path)
+            write_script(tmp_path / "bin", "semgrep", "echo 'not json'\nexit 0\n")
+            result = run_semgrep(root, timeout=30, env=env)
+            self.assertTrue(result.available)
+            self.assertFalse(result.ok)
+            self.assertEqual(result.findings, [])
+            self.assertEqual(result.failure["kind"], "malformed_output")
+
+    def test_launch_failure_is_classified_runner_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            root = tmp_path / "repo"
+            root.mkdir()
+            env = self._env(tmp_path)
+            # Executable but its interpreter does not exist: exec fails.
+            binary = tmp_path / "bin" / "semgrep"
+            binary.write_text("#!/nonexistent/interpreter\nexit 0\n", encoding="utf-8")
+            binary.chmod(0o755)
+            result = run_semgrep(root, timeout=30, env=env)
+            self.assertTrue(result.available)
+            self.assertFalse(result.ok)
+            self.assertEqual(result.findings, [])
+            self.assertEqual(result.failure["kind"], "runner_error")
+
+    def test_provenance_records_identity_and_reported_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            root = tmp_path / "repo"
+            root.mkdir()
+            env = self._env(tmp_path)
+            bin_dir = tmp_path / "bin"
+            semgrep = bin_dir / "semgrep"
+            write_script(
+                bin_dir,
+                "semgrep",
+                "printf '%s' '{\"version\": \"1.9.0\", \"results\": []}'\nexit 0\n",
+            )
+            result = run_semgrep(root, timeout=30, env=env)
+            self.assertTrue(result.ok, result.summary)
+            provenance = result.provenance
+            self.assertEqual(provenance["tool"], "semgrep")
+            self.assertEqual(provenance["binary"], str(semgrep.resolve()))
+            self.assertEqual(
+                provenance["binary_sha256"],
+                hashlib.sha256(semgrep.read_bytes()).hexdigest(),
+            )
+            self.assertEqual(provenance["scanner_reported"], "1.9.0")
+            trivy = bin_dir / "trivy"
+            write_script(
+                bin_dir,
+                "trivy",
+                "printf '%s' '{\"Version\": \"0.50.0\", \"Results\": []}'\nexit 0\n",
+            )
+            result = run_trivy(root, timeout=30, env=env)
+            self.assertTrue(result.ok, result.summary)
+            self.assertEqual(result.provenance["tool"], "trivy")
+            self.assertEqual(result.provenance["binary"], str(trivy.resolve()))
+            self.assertEqual(
+                result.provenance["binary_sha256"],
+                hashlib.sha256(trivy.read_bytes()).hexdigest(),
+            )
+            self.assertEqual(result.provenance["scanner_reported"], "0.50.0")
+
+    def test_gitleaks_provenance_records_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            root = tmp_path / "repo"
+            root.mkdir()
+            env = self._env(tmp_path)
+            bin_dir = tmp_path / "bin"
+            gitleaks = bin_dir / "gitleaks"
+            write_script(
+                bin_dir,
+                "gitleaks",
+                "out=''\n"
+                'while [ $# -gt 0 ]; do\n'
+                '  if [ "$1" = "--report-path" ]; then shift; out="$1"; fi\n'
+                "  shift\n"
+                "done\n"
+                "printf '%s' '[]' > \"$out\"\n"
+                "exit 0\n",
+            )
+            result = run_gitleaks(root, timeout=30, env=env)
+            self.assertTrue(result.ok, result.summary)
+            self.assertEqual(result.provenance["tool"], "gitleaks")
+            self.assertEqual(result.provenance["binary"], str(gitleaks.resolve()))
+            self.assertEqual(
+                result.provenance["binary_sha256"],
+                hashlib.sha256(gitleaks.read_bytes()).hexdigest(),
+            )
+            # Gitleaks reports carry no version field: no self-reported identity.
+            self.assertIsNone(result.provenance.get("scanner_reported"))
+
+    def test_unhashable_binary_is_never_executed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            root = tmp_path / "repo"
+            root.mkdir()
+            env = self._env(tmp_path)
+            marker = tmp_path / "executed-marker"
+            binary = tmp_path / "bin" / "semgrep"
+            # Executable but not readable: the identity (SHA-256 of the file)
+            # cannot be established, so the binary must never be executed.
+            binary.write_text(
+                f"touch '{marker}'\nprintf '%s' '{{\"results\": []}}'\n", encoding="utf-8"
+            )
+            binary.chmod(0o111)
+            result = run_semgrep(root, timeout=30, env=env)
+            self.assertFalse(result.available)
+            self.assertTrue(result.ok)
+            self.assertIn("skipped", result.summary)
+            self.assertIn("identity", result.summary)
+            self.assertEqual(result.findings, [])
+            self.assertFalse(marker.exists())
+
+    def test_failed_scanner_keeps_gate_semantics_unchanged(self):
+        # A scanner that ran and failed stays a blocking failure
+        # (available=True, ok=False); the gate contract is untouched.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            root = tmp_path / "repo"
+            root.mkdir()
+            env = self._env(tmp_path)
+            write_script(tmp_path / "bin", "semgrep", "exit 2\n")
+            failed = run_semgrep(root, timeout=30, env=env)
+            self.assertTrue(failed.available)
+            self.assertFalse(failed.ok)
+            decision = evaluate_gate(
+                GateEvidence(
+                    inspection=inspection_evidence("repo"),
+                    scans=(failed,),
+                    dependencies={},
+                )
+            )
+            self.assertFalse(decision.allow)
+            self.assertTrue(any("failed" in reason for reason in decision.reasons))
 
 
 class MissingBinaryAndDatabaseSkipContractTests(unittest.TestCase):

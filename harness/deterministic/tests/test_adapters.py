@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import signal
 import subprocess
 import sys
 import tarfile
@@ -1796,6 +1797,161 @@ class TestGovulncheckDbDirConfiguration(unittest.TestCase):
                 self.assertEqual(result["status"], "skipped")
                 self.assertIn("offline", result["reason"])
                 self.assertEqual(self.runner.calls, [])
+
+
+class TestAnalyzerProcessHardening(unittest.TestCase):
+    """A3/S3: scanner subprocesses are attack surface — resource limits,
+    result provenance and fail-closed failure modes. Every assertion goes
+    through the public adapter interface (evidence fields, exit handling)."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+        self.root = write_tree(
+            self.base / "repo",
+            {
+                "go.mod": "module example.com/x\n\ngo 1.22\n",
+                "main.go": "package main\n\nfunc main() {}\n",
+            },
+        )
+        self.db = self.base / "vulndb"
+        (self.db / "index").mkdir(parents=True)
+        (self.db / "index" / "modules.json").write_text("[]\n", encoding="utf-8")
+
+    def _script_binary(self, name, body):
+        """Executable fake scanner; shebang is the current interpreter so the
+        script can report its own resource limits back through the stream."""
+        binary = self.base / "bin" / name
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        binary.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
+        binary.chmod(0o755)
+        return str(binary)
+
+    def test_default_runner_applies_resource_limits_to_scanner_child(self):
+        binary = self._script_binary(
+            "govulncheck",
+            "import json, resource\n"
+            "print(json.dumps({'config': {'protocol_version': '1.11.0',"
+            " 'scanner_name': 'govulncheck',"
+            " 'cpu_rlimit': resource.getrlimit(resource.RLIMIT_CPU)[0]}}))\n",
+        )
+        result = adapters.govulncheck_advisory(
+            self.root, binary=binary, db_dir=str(self.db)
+        )
+        self.assertEqual(result["status"], "advisory", msg=result)
+        reported = result["provenance"]["scanner_reported"]
+        self.assertEqual(reported["cpu_rlimit"], adapters.SCANNER_CPU_SECONDS)
+
+    def test_provenance_records_binary_identity_and_reported_version(self):
+        binary = self._script_binary(
+            "govulncheck",
+            "import json\n"
+            "print(json.dumps({'config': {'protocol_version': '1.11.0',"
+            " 'scanner_name': 'govulncheck'}}))\n",
+        )
+        result = adapters.govulncheck_advisory(
+            self.root, binary=binary, db_dir=str(self.db)
+        )
+        self.assertEqual(result["status"], "advisory", msg=result)
+        provenance = result["provenance"]
+        self.assertEqual(provenance["tool"], "govulncheck")
+        self.assertEqual(provenance["binary"], str(Path(binary).resolve()))
+        self.assertEqual(
+            provenance["binary_sha256"],
+            hashlib.sha256(Path(binary).read_bytes()).hexdigest(),
+        )
+        self.assertEqual(provenance["scanner_reported"]["protocol_version"], "1.11.0")
+        self.assertEqual(provenance["scanner_reported"]["scanner_name"], "govulncheck")
+
+    def test_hung_scanner_timeout_is_failure_never_clean(self):
+        binary = self.base / "bin" / "govulncheck"
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        binary.write_text("#!/bin/sh\nsleep 60\n", encoding="utf-8")
+        binary.chmod(0o755)
+        result = adapters.govulncheck_advisory(
+            self.root, binary=str(binary), db_dir=str(self.db), timeout=1
+        )
+        self.assertEqual(result["status"], "skipped")
+        self.assertIs(result["executed"], False)
+        self.assertNotIn("findings", result)
+        self.assertEqual(result["failure"]["kind"], "timeout")
+
+    def test_killed_scanner_is_failure_never_clean(self):
+        binary = self._script_binary(
+            "govulncheck",
+            "import os, signal\nos.kill(os.getpid(), signal.SIGKILL)\n",
+        )
+        result = adapters.govulncheck_advisory(
+            self.root, binary=binary, db_dir=str(self.db)
+        )
+        self.assertEqual(result["status"], "skipped")
+        self.assertIs(result["executed"], False)
+        self.assertNotIn("findings", result)
+        self.assertEqual(result["failure"]["kind"], "killed")
+        self.assertEqual(result["failure"]["signal"], signal.SIGKILL)
+
+    def test_crashing_scanner_is_failure_never_clean(self):
+        binary = self._script_binary(
+            "govulncheck", "import sys\nsys.exit(2)\n"
+        )
+        result = adapters.govulncheck_advisory(
+            self.root, binary=binary, db_dir=str(self.db)
+        )
+        self.assertEqual(result["status"], "skipped")
+        self.assertIs(result["executed"], False)
+        self.assertNotIn("findings", result)
+        self.assertEqual(result["failure"]["kind"], "crash")
+        self.assertEqual(result["failure"]["exit_code"], 2)
+
+    def test_malformed_output_is_failure_never_clean(self):
+        binary = self._script_binary(
+            "govulncheck", "print('not json at all')\n"
+        )
+        result = adapters.govulncheck_advisory(
+            self.root, binary=binary, db_dir=str(self.db)
+        )
+        self.assertEqual(result["status"], "skipped")
+        self.assertIs(result["executed"], False)
+        self.assertNotIn("findings", result)
+        self.assertEqual(result["failure"]["kind"], "malformed_output")
+
+    def test_phase6_evidence_carries_provenance_and_failure_modes(self):
+        # End to end: env-configured binary, default runner, phase 6 evidence.
+        binary = self._script_binary(
+            "govulncheck",
+            "import json\n"
+            "print(json.dumps({'config': {'protocol_version': '1.11.0'}}))\n",
+        )
+        workdir = self.base / "workdir"
+        workdir.mkdir(exist_ok=True)
+        ctx = make_ctx(workdir, evidence={"download": {"root": str(self.root)}})
+        env = {"GOVULNCHECK_BIN": binary, "GOVULNCHECK_DB_DIR": str(self.db)}
+        with mock.patch.dict(os.environ, env, clear=True):
+            result = adapters.adapter_dependency_review(ctx)
+        self.assertTrue(result.passed, msg=result.evidence)
+        bridge = result.evidence["govulncheck"]
+        self.assertEqual(bridge["status"], "advisory")
+        self.assertEqual(bridge["provenance"]["scanner_reported"]["protocol_version"], "1.11.0")
+        self.assertEqual(
+            bridge["provenance"]["binary_sha256"],
+            hashlib.sha256(Path(binary).read_bytes()).hexdigest(),
+        )
+        # A crashed scanner is a recorded failure in the evidence, never clean.
+        crash_binary = self._script_binary(
+            "govulncheck", "import sys\nsys.exit(2)\n"
+        )
+        crash_env = {"GOVULNCHECK_BIN": crash_binary, "GOVULNCHECK_DB_DIR": str(self.db)}
+        with mock.patch.dict(os.environ, crash_env, clear=True):
+            failed = adapters.adapter_dependency_review(ctx)
+        bridge = failed.evidence["govulncheck"]
+        self.assertEqual(bridge["status"], "skipped")
+        self.assertEqual(bridge["failure"]["kind"], "crash")
+        self.assertNotIn("findings", bridge)
+        # The advisory bridge never flips the verdict: clean repo stays clean,
+        # and the failure is evidence only.
+        self.assertTrue(failed.passed)
+        self.assertEqual(failed.evidence["blocking"], [])
 
 
 class TestDependencyReviewGovulncheck(unittest.TestCase):

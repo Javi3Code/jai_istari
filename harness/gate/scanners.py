@@ -16,19 +16,43 @@ and ``--offline-scan``.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import resource
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping
 
 MAX_FINDINGS_PER_SCANNER = 200
 MAX_MESSAGE_CHARS = 200
 MAX_PREVIEW_ITEMS = 5
+
+# ---------------------------------------------------------------------------
+# Analyzer-process hardening (A3/S3): scanner processes are attack surface.
+#
+# Every scanner subprocess gets, on top of the wall-clock timeout: resource
+# limits (CPU, address space, file size) via a preexec hook, a dedicated
+# process session so a timeout can kill the whole process group, and result
+# provenance (which exact binary produced which result). A hung, killed,
+# crashed or malformed scanner is always recorded as a failure or absence,
+# never as a clean result. The available/ok/summary contract (and therefore
+# the gate's not-scanned/failed semantics) is unchanged: these are additive
+# provenance/failure fields on ScanResult.
+#
+# Values mirror harness/deterministic/adapters.py SCANNER_* constants (the
+# govulncheck bridge); the two modules cannot import each other without a
+# layering cycle, so the bounds are duplicated deliberately.
+# ---------------------------------------------------------------------------
+
+SCANNER_CPU_SECONDS = 120
+SCANNER_ADDRESS_SPACE_BYTES = 4 * 1024 * 1024 * 1024
+SCANNER_FILE_SIZE_BYTES = 64 * 1024 * 1024
 
 # The only keys a finding may ever carry into serialized gate evidence.
 FINDING_KEYS = ("severity", "category", "where", "message")
@@ -50,13 +74,105 @@ _TRIVY_MISSING_DB_MARKERS = (
 
 @dataclass(frozen=True)
 class ScanResult:
-    """Outcome of one scanner invocation."""
+    """Outcome of one scanner invocation.
+
+    ``provenance`` records which exact scanner binary produced the result
+    (resolved path + harness-computed SHA-256, plus the scanner's own
+    self-reported version where its output carries one); ``failure``
+    classifies a non-clean outcome (timeout / killed / crash /
+    malformed_output / runner_error). Both are additive evidence: the
+    available/ok/summary fields keep the gate's skip/failure semantics.
+    """
 
     name: str
     available: bool
     ok: bool
     findings: list[dict]
     summary: str
+    provenance: dict = field(default_factory=dict)
+    failure: dict | None = None
+
+
+def _apply_scanner_limits() -> None:
+    """preexec hook: bound a scanner child's CPU, address space and file size.
+
+    Best effort: a limit the host kernel refuses to lower (macOS rejects a
+    finite RLIMIT_AS) is skipped rather than aborting the child; the
+    wall-clock timeout and the process-group kill still bound the run.
+    RLIMIT_NPROC is deliberately NOT lowered: scanners legitimately fork
+    worker processes, and a per-user process cap below the host's current
+    process count would make every scanner crash instead of run. Runaway
+    behavior stays bounded by the CPU limit, the wall-clock timeout and the
+    process-group SIGKILL.
+    """
+    targets = (
+        (resource.RLIMIT_CPU, SCANNER_CPU_SECONDS),
+        (resource.RLIMIT_AS, SCANNER_ADDRESS_SPACE_BYTES),
+        (resource.RLIMIT_FSIZE, SCANNER_FILE_SIZE_BYTES),
+    )
+    for limit, value in targets:
+        try:
+            _soft, hard = resource.getrlimit(limit)
+            target = value if hard == resource.RLIM_INFINITY else min(value, hard)
+            resource.setrlimit(limit, (target, target))
+        except (OSError, ValueError):
+            continue
+
+
+def _kill_process_group(process: subprocess.Popen) -> None:
+    """Kill the scanner's whole process group; fall back to the direct child.
+
+    The scanner runs in its own session (``start_new_session=True``), so a
+    hung scanner that spawned children cannot outlive the timeout: the group
+    takes SIGKILL together with the direct child.
+    """
+    try:
+        os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+        return
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    try:
+        process.kill()
+    except OSError:
+        pass
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _binary_provenance(name: str, executable: str) -> dict | None:
+    """Provenance identity of a scanner binary; ``None`` when unestablishable.
+
+    A binary whose identity (resolved path + SHA-256 of the executable file)
+    cannot be established is never executed: callers turn ``None`` into a
+    recorded skip, never a clean result.
+    """
+    try:
+        path = Path(executable).resolve()
+        digest = _sha256_file(path)
+    except OSError:
+        return None
+    return {"tool": name, "binary": str(path), "binary_sha256": digest}
+
+
+def _scanner_reported_version(payload: Mapping, key: str) -> str | None:
+    """Bounded self-reported version from a scanner's own output, if present."""
+    value = payload.get(key)
+    if isinstance(value, str) and value.strip():
+        return _clip(value.strip())
+    return None
+
+
+def _failure_for_exit(returncode: int | None) -> dict:
+    """Classify a non-OK scanner exit as killed (signal) or crash (exit code)."""
+    if isinstance(returncode, int) and returncode < 0:
+        return {"kind": "killed", "signal": -returncode}
+    return {"kind": "crash", "exit_code": returncode}
 
 
 def _build_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -149,16 +265,34 @@ def _scrub_raw_secret_values(finding: dict, raw: Mapping) -> dict:
 def _run(
     argv: list[str], env: Mapping[str, str], timeout: int
 ) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(  # noqa: S603 - list args, shell=False, no untrusted shell
+    """Run one scanner subprocess under the analyzer-process hardening policy.
+
+    shell=False, scrubbed env and the wall-clock timeout are preserved; on top
+    of them the child gets resource limits via a preexec hook and runs in its
+    own process session, so a timeout kills the whole process group. The
+    ``subprocess.TimeoutExpired`` contract for callers is unchanged.
+    """
+    process = subprocess.Popen(  # noqa: S603 - list args, shell=False, no untrusted shell
         argv,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
         errors="replace",
-        timeout=timeout,
         env=dict(env),
         shell=False,
-        check=False,
+        preexec_fn=_apply_scanner_limits,
+        start_new_session=True,
     )
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_process_group(process)
+        try:
+            process.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        raise subprocess.TimeoutExpired(cmd=argv, timeout=timeout)
+    return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
 
 
 def _summary_for(findings: list[dict]) -> str:
@@ -304,6 +438,17 @@ def run_semgrep(
         return ScanResult(
             "semgrep", False, True, [], "skipped: semgrep binary not found on PATH"
         )
+    provenance = _binary_provenance("semgrep", executable)
+    if provenance is None:
+        # No provenance, no execution: an unidentifiable binary is a recorded
+        # absence, never a clean result.
+        return ScanResult(
+            "semgrep",
+            False,
+            True,
+            [],
+            "skipped: semgrep binary identity could not be established",
+        )
     with tempfile.TemporaryDirectory() as scratch:
         harness_env = dict(base_env)
         harness_env["HOME"] = scratch
@@ -323,11 +468,23 @@ def run_semgrep(
             completed = _run(argv, harness_env, timeout)
         except subprocess.TimeoutExpired:
             return ScanResult(
-                "semgrep", True, False, [], f"timed out after {timeout}s"
+                "semgrep",
+                True,
+                False,
+                [],
+                f"timed out after {timeout}s",
+                provenance=provenance,
+                failure={"kind": "timeout", "timeout_seconds": timeout},
             )
         except OSError as error:
             return ScanResult(
-                "semgrep", True, False, [], f"failed to launch: {_tail(str(error))}"
+                "semgrep",
+                True,
+                False,
+                [],
+                f"failed to launch: {_tail(str(error))}",
+                provenance=provenance,
+                failure={"kind": "runner_error", "detail": _tail(str(error))},
             )
     if completed.returncode not in (0, 1):
         return ScanResult(
@@ -336,6 +493,8 @@ def run_semgrep(
             False,
             [],
             f"semgrep exited {completed.returncode}: {_tail(completed.stderr)}",
+            provenance=provenance,
+            failure=_failure_for_exit(completed.returncode),
         )
     try:
         payload = json.loads(completed.stdout)
@@ -346,11 +505,24 @@ def run_semgrep(
             False,
             [],
             f"unparseable semgrep JSON output (exit {completed.returncode})",
+            provenance=provenance,
+            failure={"kind": "malformed_output"},
         )
     if not isinstance(payload, Mapping):
-        return ScanResult("semgrep", True, False, [], "unexpected semgrep JSON shape")
+        return ScanResult(
+            "semgrep",
+            True,
+            False,
+            [],
+            "unexpected semgrep JSON shape",
+            provenance=provenance,
+            failure={"kind": "malformed_output"},
+        )
     findings = parse_semgrep_output(payload, root)
-    return ScanResult("semgrep", True, True, findings, _summary_for(findings))
+    provenance["scanner_reported"] = _scanner_reported_version(payload, "version")
+    return ScanResult(
+        "semgrep", True, True, findings, _summary_for(findings), provenance=provenance
+    )
 
 
 def run_gitleaks(
@@ -364,6 +536,17 @@ def run_gitleaks(
     if executable is None:
         return ScanResult(
             "gitleaks", False, True, [], "skipped: gitleaks binary not found on PATH"
+        )
+    provenance = _binary_provenance("gitleaks", executable)
+    if provenance is None:
+        # No provenance, no execution: an unidentifiable binary is a recorded
+        # absence, never a clean result.
+        return ScanResult(
+            "gitleaks",
+            False,
+            True,
+            [],
+            "skipped: gitleaks binary identity could not be established",
         )
     with tempfile.TemporaryDirectory() as scratch:
         harness_env = dict(base_env)
@@ -390,11 +573,23 @@ def run_gitleaks(
             completed = _run(argv, harness_env, timeout)
         except subprocess.TimeoutExpired:
             return ScanResult(
-                "gitleaks", True, False, [], f"timed out after {timeout}s"
+                "gitleaks",
+                True,
+                False,
+                [],
+                f"timed out after {timeout}s",
+                provenance=provenance,
+                failure={"kind": "timeout", "timeout_seconds": timeout},
             )
         except OSError as error:
             return ScanResult(
-                "gitleaks", True, False, [], f"failed to launch: {_tail(str(error))}"
+                "gitleaks",
+                True,
+                False,
+                [],
+                f"failed to launch: {_tail(str(error))}",
+                provenance=provenance,
+                failure={"kind": "runner_error", "detail": _tail(str(error))},
             )
         if completed.returncode != 0:
             return ScanResult(
@@ -403,20 +598,38 @@ def run_gitleaks(
                 False,
                 [],
                 f"gitleaks exited {completed.returncode}: {_tail(completed.stderr)}",
+                provenance=provenance,
+                failure=_failure_for_exit(completed.returncode),
             )
         if not report_path.is_file():
             return ScanResult(
-                "gitleaks", True, False, [], "gitleaks produced no report file"
+                "gitleaks",
+                True,
+                False,
+                [],
+                "gitleaks produced no report file",
+                provenance=provenance,
+                failure={"kind": "malformed_output"},
             )
         try:
             raw_report = report_path.read_text(encoding="utf-8", errors="replace")
             payload = json.loads(raw_report) if raw_report.strip() else []
         except (OSError, json.JSONDecodeError):
             return ScanResult(
-                "gitleaks", True, False, [], "unparseable gitleaks JSON report"
+                "gitleaks",
+                True,
+                False,
+                [],
+                "unparseable gitleaks JSON report",
+                provenance=provenance,
+                failure={"kind": "malformed_output"},
             )
     findings = parse_gitleaks_report(payload, root)
-    return ScanResult("gitleaks", True, True, findings, _summary_for(findings))
+    # Gitleaks reports carry no version field: no self-reported identity.
+    provenance["scanner_reported"] = None
+    return ScanResult(
+        "gitleaks", True, True, findings, _summary_for(findings), provenance=provenance
+    )
 
 
 def _looks_like_missing_database(text: str) -> bool:
@@ -436,6 +649,17 @@ def run_trivy(
         return ScanResult(
             "trivy", False, True, [], "skipped: trivy binary not found on PATH"
         )
+    provenance = _binary_provenance("trivy", executable)
+    if provenance is None:
+        # No provenance, no execution: an unidentifiable binary is a recorded
+        # absence, never a clean result.
+        return ScanResult(
+            "trivy",
+            False,
+            True,
+            [],
+            "skipped: trivy binary identity could not be established",
+        )
     argv = [
         executable,
         "fs",
@@ -451,14 +675,30 @@ def run_trivy(
     try:
         completed = _run(argv, base_env, timeout)
     except subprocess.TimeoutExpired:
-        return ScanResult("trivy", True, False, [], f"timed out after {timeout}s")
+        return ScanResult(
+            "trivy",
+            True,
+            False,
+            [],
+            f"timed out after {timeout}s",
+            provenance=provenance,
+            failure={"kind": "timeout", "timeout_seconds": timeout},
+        )
     except OSError as error:
         return ScanResult(
-            "trivy", True, False, [], f"failed to launch: {_tail(str(error))}"
+            "trivy",
+            True,
+            False,
+            [],
+            f"failed to launch: {_tail(str(error))}",
+            provenance=provenance,
+            failure={"kind": "runner_error", "detail": _tail(str(error))},
         )
     if completed.returncode != 0:
         combined = f"{completed.stdout}\n{completed.stderr}"
         if _looks_like_missing_database(combined):
+            # A missing offline database is a recorded absence (graceful skip),
+            # not a failure and never a clean result.
             return ScanResult(
                 "trivy",
                 False,
@@ -472,17 +712,36 @@ def run_trivy(
             False,
             [],
             f"trivy exited {completed.returncode}: {_tail(completed.stderr)}",
+            provenance=provenance,
+            failure=_failure_for_exit(completed.returncode),
         )
     try:
         payload = json.loads(completed.stdout)
     except json.JSONDecodeError:
         return ScanResult(
-            "trivy", True, False, [], "unparseable trivy JSON output"
+            "trivy",
+            True,
+            False,
+            [],
+            "unparseable trivy JSON output",
+            provenance=provenance,
+            failure={"kind": "malformed_output"},
         )
     if not isinstance(payload, Mapping):
-        return ScanResult("trivy", True, False, [], "unexpected trivy JSON shape")
+        return ScanResult(
+            "trivy",
+            True,
+            False,
+            [],
+            "unexpected trivy JSON shape",
+            provenance=provenance,
+            failure={"kind": "malformed_output"},
+        )
     findings = parse_trivy_output(payload, root)
-    return ScanResult("trivy", True, True, findings, _summary_for(findings))
+    provenance["scanner_reported"] = _scanner_reported_version(payload, "Version")
+    return ScanResult(
+        "trivy", True, True, findings, _summary_for(findings), provenance=provenance
+    )
 
 
 def run_all_scanners(
