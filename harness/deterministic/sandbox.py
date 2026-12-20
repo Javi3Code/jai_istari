@@ -283,6 +283,16 @@ class Sandbox:
             raise SandboxError(
                 f"cwd must live inside the disposable scratch: {cwd_path}"
             )
+        # The profile file lives inside the writable scratch, so a previous
+        # command could have chmod'd or overwritten it. Restore the canonical
+        # text before every launch: a poisoned profile must never weaken a
+        # later run. Fail closed if the restore itself is impossible.
+        try:
+            _unlink_quietly(self.profile_path)
+            self.profile_path.write_text(self.profile_text, encoding="utf-8")
+            os.chmod(self.profile_path, 0o444)
+        except OSError as exc:
+            raise SandboxError(f"cannot restore sandbox profile: {exc}") from exc
         # The old scratch location is writable by the untrusted command; never
         # read it, and remove any file found there.
         legacy_outcomes = self.scratch / "limit-outcomes.json"
