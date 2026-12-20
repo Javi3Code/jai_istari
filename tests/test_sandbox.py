@@ -553,5 +553,40 @@ class TestLimitPolicy(SandboxFixture):
         self.assertFalse(marker.exists())
 
 
+class TestSandboxIsolationEvidence(SandboxFixture):
+    """S4 (audit A5): the isolation evidence surface.
+
+    ``Sandbox.to_dict()`` and ``CommandResult`` record the requested tier,
+    the probe outcome and the effective tier used. The default (no tier
+    requested) keeps the Seatbelt path and records it as the effective tier.
+    """
+
+    @unittest.skipUnless(sys.platform == "darwin", "Seatbelt sandbox is macOS-only")
+    def test_to_dict_records_isolation_evidence(self):
+        sandbox = self.make_sandbox()
+        evidence = sandbox.to_dict()["isolation"]
+        self.assertEqual(
+            set(evidence), {"requested", "probe", "effective", "status", "reason"}
+        )
+        self.assertIsNone(evidence["requested"])
+        self.assertEqual(evidence["effective"], "seatbelt")
+        self.assertEqual(evidence["status"], "ok")
+
+    @unittest.skipUnless(sys.platform == "darwin", "Seatbelt sandbox is macOS-only")
+    def test_command_result_records_isolation_evidence(self):
+        sandbox = self.make_sandbox()
+        completed = subprocess.CompletedProcess(
+            args=["x"], returncode=0, stdout="", stderr=""
+        )
+        with mock.patch(
+            "harness.deterministic.sandbox.subprocess.run", return_value=completed
+        ):
+            result = sandbox.run([sys.executable, "-c", "pass"], timeout=7)
+        self.assertIn("isolation", result.to_dict())
+        self.assertEqual(result.to_dict()["isolation"], result.isolation)
+        self.assertEqual(result.isolation["effective"], "seatbelt")
+        self.assertIsNone(result.isolation["requested"])
+
+
 if __name__ == "__main__":
     unittest.main()

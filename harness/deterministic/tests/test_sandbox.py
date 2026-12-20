@@ -15,6 +15,13 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from harness.deterministic import isolation as isolation_module
+from harness.deterministic.isolation import (
+    IsolationTier,
+    LaunchRequest,
+    LaunchResult,
+    ProbeResult,
+)
 from harness.deterministic.sandbox import (
     DEFAULT_PATH,
     NPROC_LIMIT,
@@ -1221,6 +1228,281 @@ class TestSandboxIntegrityWindow(SandboxFixture):
             with self.assertRaises(SandboxError) as caught:
                 sandbox.run([sys.executable, "-c", "pass"], timeout=30)
         self.assertIn("integrity", str(caught.exception))
+        self.assertEqual(self._profile_files(sandbox), [])
+
+
+@unittest.skipUnless(sys.platform == "darwin", "Seatbelt sandbox is macOS-only")
+class TestSandboxIsolationTiers(SandboxFixture):
+    """S4 (audit A5): the higher-level isolation tier.
+
+    The Sandbox launch path accepts an optional isolation tier. The default
+    (no tier requested) stays exactly the current Seatbelt path. A requested
+    tier is used only when its probe succeeds AND its launch adapter is
+    wired; otherwise the run fails closed BEFORE any child starts, with the
+    probe evidence recorded. The requested tier, the probe outcome and the
+    effective tier are recorded in ``Sandbox.to_dict()`` and in the
+    ``CommandResult``.
+    """
+
+    def _profile_files(self, sandbox):
+        return sorted(sandbox.profile_dir.glob("sandbox-*.sb"))
+
+    def _register_fake_tier(self, name, adapter, available=True):
+        def probe():
+            return ProbeResult(
+                available=available,
+                reason=None if available else "fake tier not available",
+                details={"fake": True},
+            )
+
+        isolation_module.register_tier(
+            IsolationTier(
+                name=name,
+                strength=15,
+                description="test fake tier",
+                probe=probe,
+                adapter=adapter,
+            )
+        )
+        self.addCleanup(isolation_module.unregister_tier, name)
+
+    def test_default_run_records_seatbelt_isolation_evidence(self):
+        # PRESERVE: with no tier requested the launch is the current Seatbelt
+        # path, and the evidence records requested=None, effective=seatbelt.
+        sandbox = self.make_sandbox()
+        completed = subprocess.CompletedProcess(
+            args=["x"], returncode=0, stdout="out", stderr=""
+        )
+        with mock.patch(
+            "harness.deterministic.sandbox.subprocess.run", return_value=completed
+        ) as runner:
+            result = sandbox.run([sys.executable, "-c", "print('ok')"], timeout=7)
+        argv = runner.call_args.args[0]
+        self.assertEqual(argv[0], SANDBOX_EXEC)
+        self.assertEqual(argv[1], "-f")
+        self.assertEqual(result.exit_code, 0)
+        self.assertEqual(result.stdout, "out")
+        evidence = result.isolation
+        self.assertEqual(
+            set(evidence), {"requested", "probe", "effective", "status", "reason"}
+        )
+        self.assertIsNone(evidence["requested"])
+        self.assertEqual(evidence["effective"], "seatbelt")
+        self.assertEqual(evidence["status"], "ok")
+        self.assertTrue(evidence["probe"]["available"])
+        # The instance evidence matches the launch evidence.
+        self.assertEqual(sandbox.to_dict()["isolation"], evidence)
+
+    def test_explicit_seatbelt_tier_is_differentially_identical_to_default(self):
+        # PRESERVE differential: requesting the default tier explicitly
+        # produces the same child execution and the same evidence as no tier.
+        sandbox = self.make_sandbox()
+        completed = subprocess.CompletedProcess(
+            args=["x"], returncode=0, stdout="out", stderr=""
+        )
+        with mock.patch(
+            "harness.deterministic.sandbox.subprocess.run", return_value=completed
+        ) as runner:
+            default = sandbox.run([sys.executable, "-c", "print('ok')"], timeout=7)
+            default_argv = runner.call_args.args[0]
+            explicit = sandbox.run(
+                [sys.executable, "-c", "print('ok')"],
+                timeout=7,
+                isolation_tier="seatbelt",
+            )
+            explicit_argv = runner.call_args.args[0]
+        self.assertEqual(default_argv[:1], [SANDBOX_EXEC])
+        self.assertEqual(explicit_argv[:1], [SANDBOX_EXEC])
+        self.assertEqual(default.exit_code, explicit.exit_code)
+        self.assertEqual(default.stdout, explicit.stdout)
+        self.assertEqual(default.stderr, explicit.stderr)
+        self.assertEqual(default.timed_out, explicit.timed_out)
+        # The evidence is identical except the requested field, which
+        # honestly records what the caller asked for (None vs "seatbelt").
+        self.assertEqual(
+            {k: v for k, v in default.isolation.items() if k != "requested"},
+            {k: v for k, v in explicit.isolation.items() if k != "requested"},
+        )
+        self.assertEqual(explicit.isolation["requested"], "seatbelt")
+        self.assertEqual(explicit.isolation["effective"], "seatbelt")
+
+    def test_real_seatbelt_run_still_enforces_denials_with_no_tier(self):
+        # PRESERVE differential through the public interface: the default
+        # path still executes the child and still denies out-of-policy reads.
+        sandbox = self.make_sandbox()
+        ok = sandbox.run([sys.executable, "-c", "print('ok')"], timeout=30)
+        self.assertEqual(ok.exit_code, 0, msg=ok.stderr)
+        self.assertIn("ok", ok.stdout)
+        denied = sandbox.run(
+            [sys.executable, "-c", "print(open('/etc/passwd').read())"], timeout=30
+        )
+        self.assertNotEqual(denied.exit_code, 0)
+        self.assertIn("Operation not permitted", denied.stderr)
+
+    def test_requested_unknown_tier_fails_closed_before_launch(self):
+        sandbox = self.make_sandbox()
+        with mock.patch(
+            "harness.deterministic.sandbox.subprocess.run",
+            side_effect=AssertionError("must not launch"),
+        ):
+            with self.assertRaises(SandboxError) as caught:
+                sandbox.run(
+                    [sys.executable, "-c", "pass"], isolation_tier="no-such-tier"
+                )
+        self.assertIn("no-such-tier", str(caught.exception))
+        evidence = sandbox.to_dict()["isolation"]
+        self.assertEqual(evidence["status"], "refused")
+        self.assertEqual(evidence["requested"], "no-such-tier")
+        self.assertIsNone(evidence["effective"])
+        # Fail closed BEFORE any child starts: no launch profile was created.
+        self.assertEqual(self._profile_files(sandbox), [])
+
+    def test_requested_unavailable_tier_fails_closed_with_probe_evidence(self):
+        # No silent downgrade: an unavailable requested tier refuses the run
+        # and records the probe evidence; the Seatbelt path is never used as
+        # a silent fallback.
+        sandbox = self.make_sandbox()
+        with mock.patch.object(
+            isolation_module.shutil, "which", return_value=None
+        ), mock.patch(
+            "harness.deterministic.sandbox.subprocess.run",
+            side_effect=AssertionError("must not launch"),
+        ):
+            with self.assertRaises(SandboxError) as caught:
+                sandbox.run(
+                    [sys.executable, "-c", "pass"], isolation_tier="container"
+                )
+        self.assertIn("container", str(caught.exception))
+        self.assertIn("unavailable", str(caught.exception))
+        evidence = sandbox.to_dict()["isolation"]
+        self.assertEqual(evidence["status"], "refused")
+        self.assertEqual(evidence["requested"], "container")
+        self.assertIsNone(evidence["effective"])
+        self.assertFalse(evidence["probe"]["available"])
+        self.assertIn("docker", evidence["probe"]["reason"])
+        self.assertEqual(self._profile_files(sandbox), [])
+
+    def test_requested_available_tier_delegates_to_adapter_with_same_contract(self):
+        # A requested tier whose probe succeeds AND whose adapter is wired
+        # delegates the child launch to the adapter, which receives the same
+        # profile/limits contract; the native subprocess path is not used.
+        sandbox = self.make_sandbox()
+        received: dict = {}
+
+        def adapter(request: LaunchRequest) -> LaunchResult:
+            received["request"] = request
+            # Capture the per-launch profile state at delegation time: the
+            # file is removed after the run (F5), so it cannot be inspected
+            # from the test afterwards.
+            profile = Path(request.profile_path)
+            received["profile_text_at_launch"] = profile.read_text(
+                encoding="utf-8"
+            )
+            received["profile_mode_at_launch"] = stat.S_IMODE(
+                profile.stat().st_mode
+            )
+            # The adapter honours the outcomes contract: it writes the limit
+            # outcomes file the parent reads after the launch.
+            if request.outcomes_path:
+                Path(request.outcomes_path).write_text(
+                    json.dumps(
+                        {
+                            "cpu": {"applied": True, "status": "applied", "value": 30},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            return LaunchResult(
+                exit_code=0, stdout="delegated", stderr="", evidence={"tier": "fake"}
+            )
+
+        self._register_fake_tier("fake-strong", adapter)
+        with mock.patch(
+            "harness.deterministic.sandbox.subprocess.run",
+            side_effect=AssertionError("native path must not be used"),
+        ):
+            result = sandbox.run(
+                [sys.executable, "-c", "print('x')"],
+                timeout=7,
+                isolation_tier="fake-strong",
+            )
+        request = received["request"]
+        # The same profile/limits contract the Seatbelt path enforces.
+        self.assertEqual(request.argv, [sys.executable, "-c", "print('x')"])
+        self.assertEqual(request.env, sandbox.env())
+        self.assertEqual(request.cwd, str(sandbox.work))
+        self.assertEqual(request.timeout, 7)
+        self.assertEqual(request.limits, sandbox.limits.to_dict())
+        self.assertEqual(request.profile_text, sandbox.profile_text)
+        # The per-launch profile file existed at delegation time, carried the
+        # canonical text at mode 0444, and is removed after the run (F5).
+        self.assertEqual(
+            received["profile_text_at_launch"], sandbox.profile_text
+        )
+        self.assertEqual(received["profile_mode_at_launch"], 0o444)
+        self.assertFalse(Path(request.profile_path).exists())
+        self.assertEqual(result.exit_code, 0)
+        self.assertEqual(result.stdout, "delegated")
+        self.assertFalse(result.timed_out)
+        self.assertEqual(result.isolation["requested"], "fake-strong")
+        self.assertEqual(result.isolation["effective"], "fake-strong")
+        self.assertEqual(result.isolation["status"], "ok")
+        self.assertTrue(result.isolation["probe"]["available"])
+        # Limit outcomes flow through the outcomes-file contract.
+        self.assertEqual(
+            result.limit_outcomes,
+            {"cpu": {"applied": True, "status": "applied", "value": 30}},
+        )
+        # F5 hygiene preserved on the delegated path too.
+        self.assertEqual(self._profile_files(sandbox), [])
+        self.assertEqual(
+            sandbox.profile_path, sandbox.profile_dir / "sandbox.sb"
+        )
+
+    def test_adapter_failure_fails_closed(self):
+        # An adapter that fails refuses the launch: no result is returned and
+        # the evidence records the failure instead of a silent downgrade.
+        sandbox = self.make_sandbox()
+
+        def adapter(request: LaunchRequest) -> LaunchResult:
+            raise RuntimeError("backend exploded")
+
+        self._register_fake_tier("fake-broken", adapter)
+        with mock.patch(
+            "harness.deterministic.sandbox.subprocess.run",
+            side_effect=AssertionError("native path must not be used"),
+        ):
+            with self.assertRaises(SandboxError) as caught:
+                sandbox.run(
+                    [sys.executable, "-c", "pass"],
+                    isolation_tier="fake-broken",
+                )
+        self.assertIn("backend exploded", str(caught.exception))
+        evidence = sandbox.to_dict()["isolation"]
+        self.assertEqual(evidence["status"], "refused")
+        self.assertEqual(evidence["requested"], "fake-broken")
+        self.assertIsNone(evidence["effective"])
+        self.assertIn("backend exploded", evidence["reason"])
+        self.assertEqual(self._profile_files(sandbox), [])
+
+    def test_available_tier_without_wired_adapter_fails_closed(self):
+        # Detection only: a tier whose probe succeeds but whose launch
+        # adapter is not wired refuses the run with recorded evidence.
+        sandbox = self.make_sandbox()
+        self._register_fake_tier("fake-unwired", None)
+        with mock.patch(
+            "harness.deterministic.sandbox.subprocess.run",
+            side_effect=AssertionError("must not launch"),
+        ):
+            with self.assertRaises(SandboxError) as caught:
+                sandbox.run(
+                    [sys.executable, "-c", "pass"], isolation_tier="fake-unwired"
+                )
+        self.assertIn("fake-unwired", str(caught.exception))
+        evidence = sandbox.to_dict()["isolation"]
+        self.assertEqual(evidence["status"], "refused")
+        self.assertTrue(evidence["probe"]["available"])
+        self.assertIsNone(evidence["effective"])
         self.assertEqual(self._profile_files(sandbox), [])
 
 

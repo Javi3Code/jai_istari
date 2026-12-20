@@ -75,6 +75,21 @@ process-exec allowlist above is the enforcement boundary for untrusted code;
 removing the fork grant would break legitimate tests that spawn helper
 processes through ``subprocess`` (observed: subprocess execution fails with
 EPERM without it).
+
+Isolation tiers (S4, audit A5): the launch path accepts an optional isolation
+tier (``run(..., isolation_tier=...)``). The default — no tier requested —
+stays exactly the current Seatbelt path. A requested stronger tier is used
+only when its detection probe succeeds AND its launch adapter is wired; the
+child launch is then delegated to the tier adapter, which receives the same
+profile/limits contract (argv, scrubbed env, cwd, timeout, resource limits,
+canonical profile text, per-launch profile path, outcomes path), so the
+Seatbelt guarantees remain the floor. A requested tier that is unknown,
+unavailable or unwired fails closed BEFORE any child starts, with the probe
+evidence recorded — never a silent downgrade. The requested tier, the probe
+outcome and the effective tier are recorded in ``Sandbox.to_dict()`` and in
+the ``CommandResult`` (``isolation``). The registry lives in
+``harness/deterministic/isolation.py`` (detection only; no new hard
+dependency, no auto-install).
 """
 
 from __future__ import annotations
@@ -95,6 +110,8 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from harness.deterministic import isolation
 
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 DEFAULT_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -187,6 +204,9 @@ class CommandResult:
     # of every hash taken around execution and the watcher cadence used, so
     # the residual undetected window is auditable.
     integrity: dict = field(default_factory=dict)
+    # S4 (audit A5): the launch's isolation evidence — the requested tier,
+    # the probe outcome and the effective tier used.
+    isolation: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return {
@@ -197,6 +217,7 @@ class CommandResult:
             "timed_out": self.timed_out,
             "limit_outcomes": self.limit_outcomes,
             "integrity": self.integrity,
+            "isolation": self.isolation,
         }
 
 
@@ -791,6 +812,16 @@ class Sandbox:
             # called directly, outside ``run``, still has a profile path.
             self.profile_path = self.profile_dir / "sandbox.sb"
             self._write_profile_file(self.profile_path)
+            # S4 (audit A5): the isolation evidence surface. The default is
+            # the current Seatbelt path; the probe is pure detection and is
+            # recorded, never gating the default behavior.
+            self._isolation_evidence = {
+                "requested": None,
+                "probe": isolation.probe_tier("seatbelt").to_dict(),
+                "effective": "seatbelt",
+                "status": "ok",
+                "reason": None,
+            }
         except BaseException:
             _force_remove(scratch)
             _force_remove(self.profile_dir)
@@ -924,11 +955,132 @@ file before building the argv).
             },
         }
 
+    def _resolve_isolation(self, requested):
+        """Resolve the requested isolation tier (S4, audit A5).
+
+        Returns ``(evidence, tier)``: ``tier`` is ``None`` for the default
+        Seatbelt path (no tier requested). Fails closed with SandboxError
+        when the requested tier is unknown, unavailable (probe failed) or
+        has no wired launch adapter; the refusal is recorded in
+        ``self._isolation_evidence`` (visible through ``to_dict``) and is
+        never a silent downgrade to a weaker tier.
+        """
+        if requested is None or requested == "seatbelt":
+            # The Seatbelt tier is implemented natively by this launch path;
+            # its registry adapter is None because the native path IS the
+            # adapter. Requesting it explicitly is the default path.
+            return (
+                {
+                    "requested": requested,
+                    "probe": isolation.probe_tier("seatbelt").to_dict(),
+                    "effective": "seatbelt",
+                    "status": "ok",
+                    "reason": None,
+                },
+                None,
+            )
+        tier = isolation.get_tier(requested)
+        if tier is None:
+            self._isolation_evidence = {
+                "requested": requested,
+                "probe": None,
+                "effective": None,
+                "status": "refused",
+                "reason": f"unknown isolation tier: {requested}",
+            }
+            raise SandboxError(f"unknown isolation tier: {requested}")
+        probe = tier.probe()
+        probe_dict = probe.to_dict()
+        if not probe.available:
+            self._isolation_evidence = {
+                "requested": requested,
+                "probe": probe_dict,
+                "effective": None,
+                "status": "refused",
+                "reason": (
+                    f"isolation tier '{requested}' is unavailable: "
+                    f"{probe.reason}"
+                ),
+            }
+            raise SandboxError(
+                f"isolation tier '{requested}' is unavailable: {probe.reason}; "
+                "refusing to launch (no silent downgrade)"
+            )
+        if tier.adapter is None:
+            self._isolation_evidence = {
+                "requested": requested,
+                "probe": probe_dict,
+                "effective": None,
+                "status": "refused",
+                "reason": (
+                    f"isolation tier '{requested}' has no wired launch "
+                    "adapter (detection only); refusing to launch"
+                ),
+            }
+            raise SandboxError(
+                f"isolation tier '{requested}' has no wired launch adapter "
+                "(detection only); refusing to launch"
+            )
+        return (
+            {
+                "requested": requested,
+                "probe": probe_dict,
+                "effective": requested,
+                "status": "ok",
+                "reason": None,
+            },
+            tier,
+        )
+
+    def _delegate_to_adapter(
+        self,
+        tier,
+        evidence: dict,
+        argv: list,
+        wall: float,
+        cwd_path: Path,
+        launch_profile: Path,
+        outcomes_path: Path,
+    ):
+        """Delegate the child launch to a stronger tier's adapter (S4).
+
+        The adapter receives the same profile/limits contract the Seatbelt
+        path enforces, so the stronger tier cannot weaken the guarantees.
+        Any adapter failure fails closed: the evidence records the failure
+        and SandboxError is raised — the child result is never trusted and
+        the launch is never silently downgraded.
+        """
+        request = isolation.LaunchRequest(
+            argv=argv,
+            env=self.env(),
+            cwd=str(cwd_path),
+            timeout=wall,
+            limits=self.limits.to_dict(),
+            profile_text=self.profile_text,
+            profile_path=str(launch_profile),
+            outcomes_path=str(outcomes_path),
+        )
+        try:
+            return tier.adapter(request)
+        except Exception as exc:
+            evidence["effective"] = None
+            evidence["status"] = "refused"
+            evidence["reason"] = (
+                f"isolation tier '{tier.name}' adapter failed: "
+                f"{type(exc).__name__}: {exc}"
+            )
+            self._isolation_evidence = evidence
+            raise SandboxError(
+                f"isolation tier '{tier.name}' adapter failed: "
+                f"{type(exc).__name__}: {exc}; refusing to launch"
+            ) from exc
+
     def run(
         self,
         command,
         timeout: float | None = 30,
         cwd: Path | str | None = None,
+        isolation_tier: str | None = None,
     ) -> CommandResult:
         wall = timeout if timeout is not None else self.limits.wall_seconds
         cwd_path = (self.work if cwd is None else Path(cwd)).resolve()
@@ -936,6 +1088,14 @@ file before building the argv).
             raise SandboxError(
                 f"cwd must live inside the disposable scratch: {cwd_path}"
             )
+        # S4 (audit A5): resolve the isolation tier BEFORE any child starts.
+        # An unknown, unavailable or unwired tier fails closed here, with
+        # the probe evidence recorded in self._isolation_evidence; the
+        # default (no tier requested) stays exactly the Seatbelt path.
+        isolation_evidence, isolation_backend = self._resolve_isolation(
+            isolation_tier
+        )
+        self._isolation_evidence = isolation_evidence
         # F1 profile-poison invariant: never reuse or mutate one canonical
         # profile path. Each launch gets a fresh unique file (O_EXCL, 0444),
         # so a poisoned stale file cannot affect this or any later launch.
@@ -963,6 +1123,10 @@ file before building the argv).
         # Build argv only after the per-launch profile is in place, so the
         # launch always points at the file that was just verified.
         argv = self.build_command(command)
+        # The raw child argv (validation already done by build_command): the
+        # argv a stronger isolation tier delegates to its adapter. The
+        # sandbox-exec wrapper belongs to the native Seatbelt path only.
+        child_argv = [str(part) for part in command]
         # The old scratch location is writable by the untrusted command; never
         # read it, and remove any file found there.
         legacy_outcomes = self.scratch / "limit-outcomes.json"
@@ -1012,54 +1176,94 @@ file before building the argv).
                     f"{launch_profile} does not match the canonical profile; "
                     "refusing to launch"
                 )
-            try:
-                completed = subprocess.run(
-                    argv,
-                    capture_output=True,
-                    text=True,
-                    timeout=wall,
-                    env=self.env(),
-                    cwd=str(cwd_path),
-                    preexec_fn=functools.partial(
-                        apply_limits,
-                        self.limits,
-                        outcomes_path=str(outcomes_path),
-                    ),
-                    shell=False,
-                    check=False,
-                )
-                # S3/A4: hash immediately after the child exits, before any
-                # other work (limit outcomes, cleanup): the post-execution
-                # anchor of the verification window.
-                post_run = self._hash_launch_profile(launch_profile)
-            except subprocess.TimeoutExpired as exc:
-                # The child is gone (killed on timeout): the post-execution
-                # anchor still applies before any cleanup.
-                post_run = self._hash_launch_profile(launch_profile)
-                result = CommandResult(
-                    argv=argv,
-                    exit_code=None,
-                    stdout=_decode(exc.stdout),
-                    stderr=_decode(exc.stderr),
-                    timed_out=True,
-                    limit_outcomes=self._read_limit_outcomes(outcomes_path),
-                    integrity=self._integrity_record(
-                        pre_launch_at, pre_exec, post_run
-                    ),
-                )
-            except OSError as exc:
-                raise SandboxError(f"failed to launch sandbox: {exc}") from exc
+            if isolation_backend is None:
+                # Default Seatbelt path: unchanged child launch.
+                try:
+                    completed = subprocess.run(
+                        argv,
+                        capture_output=True,
+                        text=True,
+                        timeout=wall,
+                        env=self.env(),
+                        cwd=str(cwd_path),
+                        preexec_fn=functools.partial(
+                            apply_limits,
+                            self.limits,
+                            outcomes_path=str(outcomes_path),
+                        ),
+                        shell=False,
+                        check=False,
+                    )
+                    # S3/A4: hash immediately after the child exits, before
+                    # any other work (limit outcomes, cleanup): the
+                    # post-execution anchor of the verification window.
+                    post_run = self._hash_launch_profile(launch_profile)
+                except subprocess.TimeoutExpired as exc:
+                    # The child is gone (killed on timeout): the
+                    # post-execution anchor still applies before cleanup.
+                    post_run = self._hash_launch_profile(launch_profile)
+                    result = CommandResult(
+                        argv=argv,
+                        exit_code=None,
+                        stdout=_decode(exc.stdout),
+                        stderr=_decode(exc.stderr),
+                        timed_out=True,
+                        limit_outcomes=self._read_limit_outcomes(outcomes_path),
+                        integrity=self._integrity_record(
+                            pre_launch_at, pre_exec, post_run
+                        ),
+                        isolation=isolation_evidence,
+                    )
+                except OSError as exc:
+                    raise SandboxError(f"failed to launch sandbox: {exc}") from exc
+                else:
+                    result = CommandResult(
+                        argv=argv,
+                        exit_code=completed.returncode,
+                        stdout=completed.stdout or "",
+                        stderr=completed.stderr or "",
+                        timed_out=False,
+                        limit_outcomes=self._read_limit_outcomes(outcomes_path),
+                        integrity=self._integrity_record(
+                            pre_launch_at, pre_exec, post_run
+                        ),
+                        isolation=isolation_evidence,
+                    )
             else:
+                # S4 (audit A5): the stronger tier delegates the child
+                # launch to its adapter, which receives the same
+                # profile/limits contract. The per-launch profile, the
+                # watcher and the integrity anchors still apply: the Seatbelt
+                # guarantees remain the floor.
+                launch = self._delegate_to_adapter(
+                    isolation_backend,
+                    isolation_evidence,
+                    child_argv,
+                    wall,
+                    cwd_path,
+                    launch_profile,
+                    outcomes_path,
+                )
+                # S3/A4: hash immediately after the delegated child exits,
+                # before any other work: the post-execution anchor.
+                post_run = self._hash_launch_profile(launch_profile)
+                limit_outcomes = self._read_limit_outcomes(outcomes_path)
+                if not limit_outcomes:
+                    # The adapter contract: limit outcomes are written to the
+                    # outcomes file (as the native preexec_fn does); an
+                    # adapter that reports them in its result is also accepted.
+                    limit_outcomes = launch.limit_outcomes
                 result = CommandResult(
-                    argv=argv,
-                    exit_code=completed.returncode,
-                    stdout=completed.stdout or "",
-                    stderr=completed.stderr or "",
-                    timed_out=False,
-                    limit_outcomes=self._read_limit_outcomes(outcomes_path),
+                    argv=child_argv,
+                    exit_code=launch.exit_code,
+                    stdout=launch.stdout or "",
+                    stderr=launch.stderr or "",
+                    timed_out=launch.timed_out,
+                    limit_outcomes=limit_outcomes,
                     integrity=self._integrity_record(
                         pre_launch_at, pre_exec, post_run
                     ),
+                    isolation=isolation_evidence,
                 )
             # Fail closed on any integrity violation: the result is not
             # trusted and is discarded rather than silently allowed.
@@ -1117,6 +1321,7 @@ file before building the argv).
             "sandbox_exec": self.sandbox_exec,
             "limits": self.limits.to_dict(),
             "read_root_resolution": dict(self._read_root_resolution),
+            "isolation": dict(self._isolation_evidence),
         }
 
     def destroy(self) -> None:
