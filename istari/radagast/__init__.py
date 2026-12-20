@@ -8,10 +8,17 @@ executes, downloads or fetches anything.
 
 A one-pass local watch is implemented (``istari.radagast.watch``, operator
 CLI ``python3 -m istari.radagast watch``): it reads operator-declared local
-signal files read-only and appends one sanitized Markdown record. It is not
-a daemon: nothing runs between passes. Continuous monitoring and scheduling
-remain planned, not implemented: see :data:`planned_monitoring`. No
-scheduler or daemon exists in this module, and none is started at import.
+signal files read-only and appends one sanitized Markdown record.
+
+Continuous monitoring is implemented as an interval scheduler
+(``istari.radagast.scheduler``, operator CLI ``python3 -m istari.radagast
+run-scheduled``): it repeatedly runs the one-pass watch over watched paths
+with a minimum interval floor, an atomically written state file and
+graceful SIGINT/SIGTERM stop. ``python3 -m istari.radagast emit-launchd``
+prints a launchd plist (LaunchAgents, ``StartInterval``) but never installs
+it and never runs launchctl — installation stays the operator's decision.
+See :data:`planned_monitoring` for the status marker. No scheduler or
+daemon is started at import.
 """
 
 from harness.flows.sanitize_evidence import (
@@ -31,6 +38,26 @@ from istari.radagast.monitor_plan import (
     build_monitoring_plan,
     describe,
 )
+from istari.radagast.scheduler import (
+    DEFAULT_LABEL,
+    DEFAULT_STATE_FILENAME,
+    EXIT_REFUSED_INTERVAL,
+    EXIT_REFUSED_STATE,
+    MIN_INTERVAL_SECONDS,
+    Clock,
+    IntervalBelowFloorError,
+    SchedulerError,
+    StateError,
+    SystemClock,
+    build_launchd_plist,
+    build_plan_from_paths,
+    derived_paths,
+    emit_launchd,
+    load_state,
+    make_watch_runner,
+    run_scheduled,
+    write_state_atomic,
+)
 from istari.radagast.watch import (
     RECORD_HEADING,
     WatchError,
@@ -43,18 +70,23 @@ from istari.radagast.watch import (
 )
 
 planned_monitoring: dict = {
-    "status": "planned",
-    "implemented": False,
+    "status": "implemented",
+    "implemented": True,
     "note": (
-        "Continuous monitoring (e.g. eBPF-based runtime detection such as "
-        "Tetragon/Falco/Sigma, Suricata, MITRE ATT&CK Navigator offline) "
-        "is a planned extension recorded in the research log: no scheduler "
-        "or daemon is implemented or started by this module. The one-pass "
-        "local watch (istari.radagast.watch, CLI "
-        "'python3 -m istari.radagast watch') is implemented: read-only "
-        "local signals, kill switch, single-instance lock and append-only "
-        "sanitized evidence; it runs once per operator invocation and "
-        "nothing watches between passes."
+        "Continuous monitoring is implemented as an interval scheduler "
+        "(istari.radagast.scheduler; CLI 'python3 -m istari.radagast "
+        "run-scheduled' and 'emit-launchd'): it repeatedly runs the "
+        "one-pass local watch over watched paths, with a 60-second "
+        "minimum interval floor, an atomically written state file and "
+        "graceful SIGINT/SIGTERM stop. emit-launchd only prints a "
+        "launchd plist (LaunchAgents, StartInterval); it never installs "
+        "the plist and never runs launchctl — installation stays the "
+        "operator's decision. eBPF-based runtime detection (e.g. "
+        "Tetragon/Falco/Sigma, Suricata, MITRE ATT&CK Navigator "
+        "offline) and a resident daemon remain planned: the scheduler "
+        "is an operator-run loop over the one-pass watch, not a "
+        "kernel-level watcher, and nothing runs between passes unless "
+        "the operator started the loop."
     ),
 }
 
@@ -81,4 +113,22 @@ __all__ = [
     "read_signal",
     "run_watch",
     "watch_main",
+    "DEFAULT_LABEL",
+    "DEFAULT_STATE_FILENAME",
+    "EXIT_REFUSED_INTERVAL",
+    "EXIT_REFUSED_STATE",
+    "MIN_INTERVAL_SECONDS",
+    "Clock",
+    "IntervalBelowFloorError",
+    "SchedulerError",
+    "StateError",
+    "SystemClock",
+    "build_launchd_plist",
+    "build_plan_from_paths",
+    "derived_paths",
+    "emit_launchd",
+    "load_state",
+    "make_watch_runner",
+    "run_scheduled",
+    "write_state_atomic",
 ]

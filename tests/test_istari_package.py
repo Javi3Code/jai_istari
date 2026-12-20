@@ -157,14 +157,24 @@ class TestIstariPackage(unittest.TestCase):
         )
         self.assertIs(radagast.main, sanitize_evidence.main)
 
-    def test_radagast_planned_monitoring_not_implemented(self):
+    def test_radagast_scheduler_implemented(self):
+        """T7/S7: the interval scheduler is implemented and exported.
+
+        The pre-implementation assertion (no ``scheduler`` attribute,
+        marker status "planned") is stale since audit A7 landed: the
+        package now exports the interval scheduler and its marker
+        reflects implemented monitoring with a continuous scheduler.
+        """
         from istari import radagast
 
         marker = radagast.planned_monitoring
-        self.assertEqual(marker["status"], "planned")
-        self.assertFalse(marker["implemented"])
-        self.assertFalse(hasattr(radagast, "scheduler"))
-        self.assertFalse(hasattr(radagast, "Scheduler"))
+        self.assertEqual(marker["status"], "implemented")
+        self.assertTrue(marker["implemented"])
+        self.assertTrue(hasattr(radagast, "scheduler"))
+        self.assertTrue(callable(radagast.run_scheduled))
+        self.assertTrue(callable(radagast.emit_launchd))
+        self.assertTrue(callable(radagast.build_launchd_plist))
+        self.assertGreaterEqual(radagast.MIN_INTERVAL_SECONDS, 60)
 
     def test_saruman_facade_resolves_to_harness_pipeline_integrity_normalization(self):
         from harness.deterministic import models, phases, pipeline
