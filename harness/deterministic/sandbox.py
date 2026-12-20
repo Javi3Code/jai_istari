@@ -79,6 +79,28 @@ class SandboxLimits:
         }
 
 
+@dataclass(frozen=True)
+class LimitPolicy:
+    """S3 (audit H3): classifies each sandbox resource limit.
+
+    A mandatory limit the host kernel refuses must prevent the child from
+    ever starting (fail closed). An optional limit that is refused (macOS
+    rejects a finite RLIMIT_AS) is recorded as NOT applied in the evidence
+    and never blocks execution. The default classification is conservative
+    for this platform: cpu, file size and the process cap apply on macOS,
+    while address space is the limit the audit names as rejectable.
+    """
+
+    mandatory: frozenset = frozenset({"cpu", "file_size", "nproc"})
+    optional: frozenset = frozenset({"address_space"})
+
+    def is_mandatory(self, name: str) -> bool:
+        return name in self.mandatory
+
+
+DEFAULT_LIMIT_POLICY = LimitPolicy()
+
+
 @dataclass
 class CommandResult:
     argv: list
@@ -116,15 +138,21 @@ def apply_limits(
     *,
     strict: bool = False,
     outcomes_path: str | os.PathLike | None = None,
+    policy: LimitPolicy | None = None,
 ) -> dict:
     """Apply resource limits; used as the child's preexec_fn.
 
-    Returns a per-limit outcome map. When ``strict`` is False, a limit the host
-    kernel refuses to lower (macOS rejects a finite RLIMIT_AS) is reported as not
-    applied instead of aborting the child. When ``outcomes_path`` is supplied,
-    the same map is written there (a parent-owned file outside the sandbox
-    scratch) so the parent can surface it after the preexec child is gone.
+    Returns a per-limit outcome map. S3 policy: a MANDATORY limit the host
+    kernel refuses raises SandboxError even when ``strict`` is False — the
+    child never starts (fail closed). An OPTIONAL refusal (macOS rejects a
+    finite RLIMIT_AS) is reported as not applied instead of aborting the
+    child. ``strict=True`` keeps its existing meaning: any refusal aborts.
+    When ``outcomes_path`` is supplied, the same map is written there (a
+    parent-owned file outside the sandbox scratch) so the parent can surface
+    it after the preexec child is gone.
     """
+    if policy is None:
+        policy = DEFAULT_LIMIT_POLICY
     targets = (
         ("cpu", resource.RLIMIT_CPU, int(limits.cpu_seconds)),
         ("address_space", resource.RLIMIT_AS, int(limits.address_space_bytes)),
@@ -133,12 +161,13 @@ def apply_limits(
     )
     outcomes: dict[str, dict] = {}
     for name, limit, value in targets:
+        mandatory = policy.is_mandatory(name)
         try:
             _soft, hard = resource.getrlimit(limit)
             target = value if hard == resource.RLIM_INFINITY else min(value, hard)
             resource.setrlimit(limit, (target, target))
         except (OSError, ValueError) as exc:
-            if strict:
+            if strict or mandatory:
                 raise SandboxError(
                     f"cannot set resource limit {name}: {exc}"
                 ) from exc
@@ -147,12 +176,14 @@ def apply_limits(
                 "status": "NOT applied",
                 "value": value,
                 "error": f"{type(exc).__name__}: {exc}",
+                "mandatory": False,
             }
             continue
         outcomes[name] = {
             "applied": True,
             "status": "applied",
             "value": target,
+            "mandatory": mandatory,
         }
     if outcomes_path is not None:
         try:

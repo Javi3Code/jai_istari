@@ -1139,5 +1139,81 @@ class GuardedResourceImportTests(unittest.TestCase):
             self.assertIn("resource module", outcome["error"])
 
 
+class ScannerLimitPolicyTests(unittest.TestCase):
+    """S3 (audit H3): scanner limit policy — a refused mandatory limit blocks
+    the launch and is recorded as a failure; a refused optional limit (macOS
+    rejects a finite RLIMIT_AS) is recorded in the scan evidence without
+    blocking."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        self.root = self.tmp / "repo"
+        self.root.mkdir()
+        (self.root / "hello.py").write_text("print('hello')\n", encoding="utf-8")
+        self.bin_dir = self.tmp / "bin"
+        self.bin_dir.mkdir()
+
+    def _env(self):
+        return {"PATH": str(self.bin_dir), "HOME": str(self.tmp / "home")}
+
+    def test_optional_limit_refusal_is_recorded_in_scan_evidence(self):
+        import resource
+
+        write_script(
+            self.bin_dir,
+            "semgrep",
+            "printf '%s' '{\"results\": [], \"version\": \"1.0\"}'\nexit 0\n",
+        )
+
+        def fake_setrlimit(limit, values):
+            if limit == resource.RLIMIT_AS:
+                raise ValueError("current limit exceeds maximum limit")
+            return None
+
+        with mock.patch.object(
+            scanners_module.resource, "setrlimit", side_effect=fake_setrlimit
+        ):
+            result = run_semgrep(self.root, timeout=60, env=self._env())
+        self.assertTrue(result.ok, result.summary)
+        outcomes = result.limit_outcomes
+        self.assertEqual(set(outcomes), {"cpu", "address_space", "file_size"})
+        self.assertIs(outcomes["address_space"]["applied"], False)
+        self.assertEqual(outcomes["address_space"]["status"], "NOT applied")
+        self.assertIn("error", outcomes["address_space"])
+        self.assertIs(outcomes["cpu"]["applied"], True)
+        self.assertIs(outcomes["file_size"]["applied"], True)
+
+    def test_mandatory_limit_refusal_blocks_launch_and_records_failure(self):
+        import resource
+
+        marker = self.tmp / "child-ran.txt"
+        write_script(
+            self.bin_dir,
+            "semgrep",
+            f"touch '{marker}'\nprintf '%s' '{{\"results\": []}}'\nexit 0\n",
+        )
+
+        def fake_setrlimit(limit, values):
+            if limit == resource.RLIMIT_CPU:
+                raise ValueError("refused")
+            return None
+
+        with mock.patch.object(
+            scanners_module.resource, "setrlimit", side_effect=fake_setrlimit
+        ):
+            result = run_semgrep(self.root, timeout=60, env=self._env())
+        # Fail closed: the scanner never ran and the refusal is evidence.
+        self.assertFalse(marker.exists())
+        self.assertTrue(result.available)
+        self.assertFalse(result.ok)
+        self.assertIsNotNone(result.failure)
+        self.assertEqual(result.failure["kind"], "runner_error")
+        outcomes = result.limit_outcomes
+        self.assertIs(outcomes["cpu"]["applied"], False)
+        self.assertEqual(outcomes["cpu"]["status"], "NOT applied")
+
+
 if __name__ == "__main__":
     unittest.main()

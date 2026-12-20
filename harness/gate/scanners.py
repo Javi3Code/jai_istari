@@ -23,6 +23,7 @@ before threading arrives.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
@@ -68,6 +69,17 @@ SCANNER_CPU_SECONDS = 120
 SCANNER_ADDRESS_SPACE_BYTES = 4 * 1024 * 1024 * 1024
 SCANNER_FILE_SIZE_BYTES = 64 * 1024 * 1024
 
+# S3 (audit H3) mandatory/optional limit policy, mirrored from
+# harness/deterministic/sandbox.py (LimitPolicy): a mandatory limit the host
+# kernel refuses must prevent the scanner child from starting (fail closed);
+# an optional refusal (macOS rejects a finite RLIMIT_AS) is recorded as NOT
+# applied in the scan evidence and never blocks. Scanners never lower
+# RLIMIT_NPROC, so only cpu and file size are mandatory here. The mirror is
+# deliberate: gate must not import deterministic (layering cycle, the same
+# reason the SCANNER_* bounds are duplicated).
+SCANNER_MANDATORY_LIMITS = frozenset({"cpu", "file_size"})
+SCANNER_OPTIONAL_LIMITS = frozenset({"address_space"})
+
 # The only keys a finding may ever carry into serialized gate evidence.
 FINDING_KEYS = ("severity", "category", "where", "message")
 # Raw scanner report fields that must never survive into findings.
@@ -94,8 +106,11 @@ class ScanResult:
     (resolved path + harness-computed SHA-256, plus the scanner's own
     self-reported version where its output carries one); ``failure``
     classifies a non-clean outcome (timeout / killed / crash /
-    malformed_output / runner_error). Both are additive evidence: the
-    available/ok/summary fields keep the gate's skip/failure semantics.
+    malformed_output / runner_error); ``limit_outcomes`` records the
+    per-limit application map of the analyzer child (S3: an optional limit
+    the host kernel refuses appears here as NOT applied, never silently).
+    All are additive evidence: the available/ok/summary fields keep the
+    gate's skip/failure semantics.
     """
 
     name: str
@@ -105,24 +120,80 @@ class ScanResult:
     summary: str
     provenance: dict = field(default_factory=dict)
     failure: dict | None = None
+    limit_outcomes: dict = field(default_factory=dict)
 
 
-def _apply_scanner_limits() -> dict:
+def _write_limit_outcomes(
+    outcomes_path: str | os.PathLike | None, outcomes: dict
+) -> None:
+    """Best-effort write of the preexec outcome map to a parent-owned file."""
+    if outcomes_path is None:
+        return
+    try:
+        Path(outcomes_path).write_text(json.dumps(outcomes), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _read_limit_outcomes(outcomes_path: Path) -> dict:
+    """Validated read of a preexec-written outcomes file; {} when absent."""
+    try:
+        data = json.loads(outcomes_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    validated: dict[str, dict] = {}
+    for name, outcome in data.items():
+        if not isinstance(name, str) or not isinstance(outcome, dict):
+            continue
+        applied = outcome.get("applied") is True
+        entry = dict(outcome)
+        entry["applied"] = applied
+        entry["status"] = "applied" if applied else "NOT applied"
+        validated[name] = entry
+    return validated
+
+
+def _refused_mandatory_limit(outcomes: dict) -> bool:
+    """True when a mandatory limit is recorded as not applied (S3)."""
+    return any(
+        name in SCANNER_MANDATORY_LIMITS
+        and outcome.get("applied") is not True
+        for name, outcome in outcomes.items()
+        if isinstance(outcome, dict)
+    )
+
+
+def _unlink_quietly(path: Path) -> None:
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+def _apply_scanner_limits(
+    outcomes_path: str | os.PathLike | None = None,
+) -> dict:
     """preexec hook: bound a scanner child's CPU, address space and file size.
 
-    Best effort: a limit the host kernel refuses to lower (macOS rejects a
-    finite RLIMIT_AS) is skipped rather than aborting the child; the
-    wall-clock timeout and the process-group kill still bound the run.
-    RLIMIT_NPROC is deliberately NOT lowered: scanners legitimately fork
-    worker processes, and a per-user process cap below the host's current
-    process count would make every scanner crash instead of run. Runaway
-    behavior stays bounded by the CPU limit, the wall-clock timeout and the
-    process-group SIGKILL.
+    S3 policy: ``cpu`` and ``file_size`` are mandatory — a refusal raises
+    (the child never execs; the parent recognises the refusal through the
+    outcomes file and records a launch failure, never a clean result).
+    ``address_space`` is optional — macOS rejects a finite RLIMIT_AS, so the
+    refusal is recorded as NOT applied and never blocks; the wall-clock
+    timeout and the process-group kill still bound the run. RLIMIT_NPROC is
+    deliberately NOT lowered: scanners legitimately fork worker processes,
+    and a per-user process cap below the host's current process count would
+    make every scanner crash instead of run. Runaway behavior stays bounded
+    by the CPU limit, the wall-clock timeout and the process-group SIGKILL.
 
-    Returns a per-limit outcome map (the preexec hook's return value is
-    ignored by subprocess; tests call it directly to observe the record).
-    When the platform has no ``resource`` module (F4), every limit is
-    recorded as NOT applied.
+    When ``outcomes_path`` is supplied, the outcome map is written there (a
+    parent-owned file outside the child's write scope) so the parent can
+    surface it after the preexec child is gone — subprocess discards the
+    hook's return value. When the platform has no ``resource`` module (F4),
+    every limit is recorded as NOT applied and the run degrades gracefully
+    (no refusal: the platform has no limit mechanism at all).
 
     Threading boundary (F3/R4-A3): ``preexec_fn`` is not safe in
     multithreaded contexts — the fork can deadlock in the child between
@@ -131,20 +202,25 @@ def _apply_scanner_limits() -> dict:
     mechanism must replace ``preexec_fn`` first.
     """
     if resource is None:
-        return {
+        outcomes = {
             name: {
                 "applied": False,
                 "status": "NOT applied",
                 "error": "resource module unavailable on this platform",
+                "mandatory": name in SCANNER_MANDATORY_LIMITS,
             }
             for name in ("cpu", "address_space", "file_size")
         }
+        _write_limit_outcomes(outcomes_path, outcomes)
+        return outcomes
     outcomes: dict = {}
+    refused_mandatory: list[str] = []
     for name, limit, value in (
         ("cpu", resource.RLIMIT_CPU, SCANNER_CPU_SECONDS),
         ("address_space", resource.RLIMIT_AS, SCANNER_ADDRESS_SPACE_BYTES),
         ("file_size", resource.RLIMIT_FSIZE, SCANNER_FILE_SIZE_BYTES),
     ):
+        mandatory = name in SCANNER_MANDATORY_LIMITS
         try:
             _soft, hard = resource.getrlimit(limit)
             target = value if hard == resource.RLIM_INFINITY else min(value, hard)
@@ -155,13 +231,26 @@ def _apply_scanner_limits() -> dict:
                 "status": "NOT applied",
                 "value": value,
                 "error": f"{type(exc).__name__}: {exc}",
+                "mandatory": mandatory,
             }
+            if mandatory:
+                refused_mandatory.append(name)
             continue
         outcomes[name] = {
             "applied": True,
             "status": "applied",
             "value": target,
+            "mandatory": mandatory,
         }
+    _write_limit_outcomes(outcomes_path, outcomes)
+    if refused_mandatory:
+        # Fail closed (S3): the child must not start without its mandatory
+        # limits. The exception type does not survive the subprocess error
+        # pipe; the parent recognises the refusal via the outcomes file.
+        raise OSError(
+            "mandatory scanner resource limit(s) refused: "
+            + ", ".join(refused_mandatory)
+        )
     return outcomes
 
 
@@ -334,35 +423,74 @@ def _run(
     of them the child gets resource limits via a preexec hook and runs in its
     own process session, so a timeout kills the whole process group. The
     ``subprocess.TimeoutExpired`` contract for callers is unchanged.
+
+    S3: the preexec hook writes its per-limit outcome map to a parent-owned
+    temp file (subprocess discards the hook's return value), and the map is
+    attached to the returned CompletedProcess — or to the raised error — as
+    ``limit_outcomes``. A refused MANDATORY limit means the child never
+    started: the refusal is re-raised as an OSError carrying the evidence,
+    which callers record as a failure, never a clean result.
     """
-    process = subprocess.Popen(  # noqa: S603 - list args, shell=False, no untrusted shell
-        argv,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        errors="replace",
-        env=dict(env),
-        shell=False,
-        preexec_fn=_apply_scanner_limits,
-        start_new_session=True,
+    outcomes_fd, outcomes_name = tempfile.mkstemp(
+        prefix="gandalf-scanner-limit-outcomes-", suffix=".json"
     )
+    os.close(outcomes_fd)
+    os.chmod(outcomes_name, 0o600)
+    outcomes_path = Path(outcomes_name)
     try:
-        stdout, stderr = process.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        _kill_process_group(process)
-        reaped = False
         try:
-            process.communicate(timeout=5)
-            reaped = True
+            process = subprocess.Popen(  # noqa: S603 - list args, shell=False, no untrusted shell
+                argv,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                errors="replace",
+                env=dict(env),
+                shell=False,
+                preexec_fn=functools.partial(
+                    _apply_scanner_limits, outcomes_path=str(outcomes_path)
+                ),
+                start_new_session=True,
+            )
+        except Exception as error:
+            # A preexec failure means the child never exec'd. When the
+            # outcomes file records a refused mandatory limit, surface the
+            # S3 fail-closed refusal as an OSError with the evidence attached
+            # (the exception type itself does not survive the subprocess
+            # error pipe).
+            outcomes = _read_limit_outcomes(outcomes_path)
+            if _refused_mandatory_limit(outcomes):
+                refusal = OSError(
+                    "mandatory scanner resource limit refused before launch"
+                )
+                refusal.limit_outcomes = outcomes
+                raise refusal from error
+            raise
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
-            # F2/R4-A1: the grace period expired — bounded reap instead of
-            # leaving a zombie silently behind.
-            reaped = _bounded_reap(process)
-        error = subprocess.TimeoutExpired(cmd=argv, timeout=timeout)
-        # Carry the reap outcome to the caller's failure dict.
-        error.reaped = reaped
-        raise error
-    return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+            _kill_process_group(process)
+            reaped = False
+            try:
+                process.communicate(timeout=5)
+                reaped = True
+            except subprocess.TimeoutExpired:
+                # F2/R4-A1: the grace period expired — bounded reap instead of
+                # leaving a zombie silently behind.
+                reaped = _bounded_reap(process)
+            error = subprocess.TimeoutExpired(cmd=argv, timeout=timeout)
+            # Carry the reap outcome and the limit evidence to the caller's
+            # failure dict.
+            error.reaped = reaped
+            error.limit_outcomes = _read_limit_outcomes(outcomes_path)
+            raise error
+        completed = subprocess.CompletedProcess(
+            argv, process.returncode, stdout, stderr
+        )
+        completed.limit_outcomes = _read_limit_outcomes(outcomes_path)
+        return completed
+    finally:
+        _unlink_quietly(outcomes_path)
 
 
 def _summary_for(findings: list[dict]) -> str:
@@ -549,6 +677,7 @@ def run_semgrep(
                     "timeout_seconds": timeout,
                     "reaped": bool(getattr(error, "reaped", False)),
                 },
+                limit_outcomes=getattr(error, "limit_outcomes", {}),
             )
         except OSError as error:
             return ScanResult(
@@ -559,6 +688,7 @@ def run_semgrep(
                 f"failed to launch: {_tail(str(error))}",
                 provenance=provenance,
                 failure={"kind": "runner_error", "detail": _tail(str(error))},
+                limit_outcomes=getattr(error, "limit_outcomes", {}),
             )
     if completed.returncode not in (0, 1):
         return ScanResult(
@@ -595,7 +725,13 @@ def run_semgrep(
     findings = parse_semgrep_output(payload, root)
     provenance["scanner_reported"] = _scanner_reported_version(payload, "version")
     return ScanResult(
-        "semgrep", True, True, findings, _summary_for(findings), provenance=provenance
+        "semgrep",
+        True,
+        True,
+        findings,
+        _summary_for(findings),
+        provenance=provenance,
+        limit_outcomes=getattr(completed, "limit_outcomes", {}),
     )
 
 
@@ -658,6 +794,7 @@ def run_gitleaks(
                     "timeout_seconds": timeout,
                     "reaped": bool(getattr(error, "reaped", False)),
                 },
+                limit_outcomes=getattr(error, "limit_outcomes", {}),
             )
         except OSError as error:
             return ScanResult(
@@ -668,6 +805,7 @@ def run_gitleaks(
                 f"failed to launch: {_tail(str(error))}",
                 provenance=provenance,
                 failure={"kind": "runner_error", "detail": _tail(str(error))},
+                limit_outcomes=getattr(error, "limit_outcomes", {}),
             )
         if completed.returncode != 0:
             return ScanResult(
@@ -706,7 +844,13 @@ def run_gitleaks(
     # Gitleaks reports carry no version field: no self-reported identity.
     provenance["scanner_reported"] = None
     return ScanResult(
-        "gitleaks", True, True, findings, _summary_for(findings), provenance=provenance
+        "gitleaks",
+        True,
+        True,
+        findings,
+        _summary_for(findings),
+        provenance=provenance,
+        limit_outcomes=getattr(completed, "limit_outcomes", {}),
     )
 
 
@@ -765,6 +909,7 @@ def run_trivy(
                 "timeout_seconds": timeout,
                 "reaped": bool(getattr(error, "reaped", False)),
             },
+            limit_outcomes=getattr(error, "limit_outcomes", {}),
         )
     except OSError as error:
         return ScanResult(
@@ -775,6 +920,7 @@ def run_trivy(
             f"failed to launch: {_tail(str(error))}",
             provenance=provenance,
             failure={"kind": "runner_error", "detail": _tail(str(error))},
+            limit_outcomes=getattr(error, "limit_outcomes", {}),
         )
     if completed.returncode != 0:
         combined = f"{completed.stdout}\n{completed.stderr}"
@@ -822,7 +968,13 @@ def run_trivy(
     findings = parse_trivy_output(payload, root)
     provenance["scanner_reported"] = _scanner_reported_version(payload, "Version")
     return ScanResult(
-        "trivy", True, True, findings, _summary_for(findings), provenance=provenance
+        "trivy",
+        True,
+        True,
+        findings,
+        _summary_for(findings),
+        provenance=provenance,
+        limit_outcomes=getattr(completed, "limit_outcomes", {}),
     )
 
 

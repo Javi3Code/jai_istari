@@ -3101,5 +3101,107 @@ class GuardedResourceImportTests(unittest.TestCase):
             self.assertIn("resource module", outcome["error"])
 
 
+class GovulncheckLimitPolicyTests(unittest.TestCase):
+    """S3 (audit H3): the govulncheck bridge persists scanner limit outcomes
+    into evidence; a refused mandatory limit blocks the launch."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+        self.root = write_tree(
+            self.base / "repo",
+            {
+                "go.mod": "module example.com/x\n\ngo 1.22\n",
+                "main.go": "package main\n\nfunc main() {}\n",
+            },
+        )
+        self.binary = self.base / "bin" / "govulncheck"
+        self.binary.parent.mkdir(parents=True, exist_ok=True)
+        self.binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        self.binary.chmod(0o755)
+        self.db = self.base / "vulndb"
+        (self.db / "index").mkdir(parents=True)
+        (self.db / "index" / "modules.json").write_text("[]\n", encoding="utf-8")
+
+    def _runner_env(self):
+        return {"PATH": os.environ.get("PATH", ""), "HOME": str(self.base)}
+
+    def test_runner_persists_optional_limit_refusal_in_result(self):
+        import resource
+
+        def fake_setrlimit(limit, values):
+            if limit == resource.RLIMIT_AS:
+                raise ValueError("current limit exceeds maximum limit")
+            return None
+
+        with mock.patch.object(
+            adapters.resource, "setrlimit", side_effect=fake_setrlimit
+        ):
+            outcome = adapters._run_govulncheck_subprocess(
+                [sys.executable, "-c", "print('x')"],
+                env=self._runner_env(),
+                cwd=str(self.root),
+                timeout=30,
+            )
+        self.assertEqual(outcome.exit_code, 0)
+        outcomes = outcome.limit_outcomes
+        self.assertEqual(set(outcomes), {"cpu", "address_space", "file_size"})
+        self.assertIs(outcomes["address_space"]["applied"], False)
+        self.assertEqual(outcomes["address_space"]["status"], "NOT applied")
+        self.assertIs(outcomes["cpu"]["applied"], True)
+        self.assertIs(outcomes["file_size"]["applied"], True)
+
+    def test_runner_mandatory_refusal_raises_with_evidence_attached(self):
+        import resource
+
+        def fake_setrlimit(limit, values):
+            if limit == resource.RLIMIT_CPU:
+                raise ValueError("refused")
+            return None
+
+        with mock.patch.object(
+            adapters.resource, "setrlimit", side_effect=fake_setrlimit
+        ):
+            with self.assertRaises(OSError) as ctx:
+                adapters._run_govulncheck_subprocess(
+                    [sys.executable, "-c", "print('x')"],
+                    env=self._runner_env(),
+                    cwd=str(self.root),
+                    timeout=30,
+                )
+        outcomes = getattr(ctx.exception, "limit_outcomes", {})
+        self.assertIs(outcomes["cpu"]["applied"], False)
+        self.assertEqual(outcomes["cpu"]["status"], "NOT applied")
+
+    def test_advisory_evidence_records_not_applied_optional_limit(self):
+        import resource
+
+        stream_file = self.base / "stream.json"
+        stream_file.write_text(GOVULNCHECK_STREAM, encoding="utf-8")
+        binary = self.base / "bin" / "govulncheck-stream"
+        binary.write_text(f"#!/bin/sh\ncat '{stream_file}'\n", encoding="utf-8")
+        binary.chmod(0o755)
+
+        def fake_setrlimit(limit, values):
+            if limit == resource.RLIMIT_AS:
+                raise ValueError("current limit exceeds maximum limit")
+            return None
+
+        with mock.patch.object(
+            adapters.resource, "setrlimit", side_effect=fake_setrlimit
+        ):
+            result = adapters.govulncheck_advisory(
+                self.root, binary=str(binary), db_dir=str(self.db)
+            )
+        self.assertEqual(result["status"], "advisory", result.get("reason"))
+        self.assertTrue(result["executed"])
+        outcomes = result["limit_outcomes"]
+        self.assertIs(outcomes["address_space"]["applied"], False)
+        self.assertEqual(outcomes["address_space"]["status"], "NOT applied")
+        self.assertIs(outcomes["cpu"]["applied"], True)
+        self.assertIs(outcomes["file_size"]["applied"], True)
+
+
 if __name__ == "__main__":
     unittest.main()

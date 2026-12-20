@@ -407,5 +407,79 @@ class TestSandboxCommand(SandboxFixture):
         self.assertEqual(NPROC_LIMIT, 256)
 
 
+class TestLimitPolicy(SandboxFixture):
+    """S3 (audit H3): mandatory vs optional resource limits.
+
+    A mandatory limit the host kernel refuses must prevent the child from
+    ever starting (fail closed); an optional refusal (macOS rejects a finite
+    RLIMIT_AS) is recorded as NOT applied and never blocks.
+    """
+
+    def test_default_policy_classifies_address_space_as_optional(self):
+        from harness.deterministic.sandbox import (
+            DEFAULT_LIMIT_POLICY,
+            LimitPolicy,
+        )
+
+        policy = DEFAULT_LIMIT_POLICY
+        self.assertIsInstance(policy, LimitPolicy)
+        self.assertIn("address_space", policy.optional)
+        for name in ("cpu", "file_size", "nproc"):
+            self.assertIn(name, policy.mandatory)
+        self.assertFalse(policy.mandatory & policy.optional)
+        self.assertFalse(policy.is_mandatory("address_space"))
+        self.assertTrue(policy.is_mandatory("cpu"))
+
+    def test_apply_limits_mandatory_refusal_fails_closed_without_strict(self):
+        def fake_setrlimit(limit, values):
+            if limit == resource.RLIMIT_CPU:
+                raise ValueError("refused")
+            return None
+
+        with mock.patch(
+            "harness.deterministic.sandbox.resource.setrlimit",
+            side_effect=fake_setrlimit,
+        ):
+            with self.assertRaises(SandboxError):
+                apply_limits(SandboxLimits())
+
+    def test_apply_limits_optional_refusal_is_recorded_and_continues(self):
+        def fake_setrlimit(limit, values):
+            if limit == resource.RLIMIT_AS:
+                raise ValueError("current limit exceeds maximum limit")
+            return None
+
+        with mock.patch(
+            "harness.deterministic.sandbox.resource.setrlimit",
+            side_effect=fake_setrlimit,
+        ):
+            outcomes = apply_limits(SandboxLimits())
+        self.assertIs(outcomes["address_space"]["applied"], False)
+        self.assertEqual(outcomes["address_space"]["status"], "NOT applied")
+        self.assertIn("error", outcomes["address_space"])
+        for name in ("cpu", "file_size", "nproc"):
+            self.assertIs(outcomes[name]["applied"], True)
+
+    @unittest.skipUnless(sys.platform == "darwin", "Seatbelt sandbox is macOS-only")
+    def test_sandbox_run_refuses_launch_when_mandatory_limit_refused(self):
+        sandbox = self.make_sandbox()
+        marker = sandbox.work / "child-ran.txt"
+        script = f"open({str(marker)!r}, 'w').write('x')"
+
+        def fake_setrlimit(limit, values):
+            if limit == resource.RLIMIT_CPU:
+                raise ValueError("refused")
+            return None
+
+        with mock.patch(
+            "harness.deterministic.sandbox.resource.setrlimit",
+            side_effect=fake_setrlimit,
+        ):
+            with self.assertRaises((SandboxError, subprocess.SubprocessError)):
+                sandbox.run([sys.executable, "-c", script], timeout=30)
+        # The child never started: no mandatory limit, no execution.
+        self.assertFalse(marker.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
