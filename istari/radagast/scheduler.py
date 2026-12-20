@@ -155,7 +155,10 @@ def load_state(state_path: Path, interval_seconds: int) -> dict:
         ) from exc
     try:
         state = json.loads(raw)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, ValueError) as exc:
+        # R3-STATE-DECODE: malformed JSON is an explicit json.JSONDecodeError
+        # (ValueError family) conversion to the documented StateError
+        # refusal, never an escaping traceback.
         raise StateError(
             f"malformed state JSON: {state_path}: {exc}"
         ) from exc
@@ -306,7 +309,9 @@ def run_scheduled(
 
     Validation (interval floor, non-empty paths) happens before any state
     is read or written. With ``once`` the single pass's exit code is
-    returned; in continuous mode a failed pass is recorded in the state
+    returned; a bounded run (``max_passes``) returns the last pass's exit
+    code, so a failing final pass surfaces its failure code instead of
+    EXIT_OK; in continuous mode a failed pass is recorded in the state
     and the loop continues, and a graceful stop returns the most recent
     pass's exit code (0 when that pass succeeded or no pass ran).
     """

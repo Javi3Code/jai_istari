@@ -65,7 +65,7 @@ from harness.evidence_contract import (
 
 from .models import Candidate, PhaseResult, PipelineContext, json_safe
 from .phases import PHASES
-from .pipeline import PhaseAdapters
+from .pipeline import PhaseAdapters, scrub_approval_token
 from .sandbox import (
     DEFAULT_LIMIT_POLICY,
     CommandResult,
@@ -768,24 +768,26 @@ def _capability_outcome(ctx: PipelineContext) -> tuple[bool, list] | None:
         ]
     except Exception as exc:  # noqa: BLE001 - fail closed on any check failure
         capability_allow = False
-        # Never record str(exc) here: the exception text may embed the
-        # rejected approval token, and evidence is serialized into the
-        # durable report. Record only the exception type name plus a
-        # fixed generic message (parity with the pipeline governance fix).
+        # R4-002 (parity with the pipeline governance fix): record the
+        # exception message with the token-scrubbing pass applied (token
+        # occurrences replaced by [REDACTED]) so failures whose message
+        # carries no secret stay diagnosable, while any embedded approval
+        # token value is still redacted. The type name is always recorded
+        # and the check stays fail closed.
         capability_reasons = [
-            f"capability: check failed: {type(exc).__name__} (message withheld)"
+            f"capability: check failed: {type(exc).__name__}: "
+            f"{scrub_approval_token(str(exc), token)}"
         ]
     if not capability_allow and not capability_reasons:
         capability_reasons = ["capability: denied without reason"]
     # Defense in depth: scrub any occurrence of the approval token value
     # from the recorded reasons before they reach durable evidence.
-    if isinstance(token, str) and token:
-        capability_reasons = [
-            reason.replace(token, "[REDACTED]")
-            if isinstance(reason, str)
-            else reason
-            for reason in capability_reasons
-        ]
+    capability_reasons = [
+        scrub_approval_token(reason, token)
+        if isinstance(reason, str)
+        else reason
+        for reason in capability_reasons
+    ]
     return (capability_allow, capability_reasons)
 
 

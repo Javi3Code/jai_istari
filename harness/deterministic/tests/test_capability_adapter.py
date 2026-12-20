@@ -420,6 +420,72 @@ class TestCapabilityAdapter(unittest.TestCase):
             self.assertNotIn(token, reason)
         self.assertNotIn(token, json.dumps(result.evidence))
 
+    # -- R4-002: the exception message stays diagnosable when secret-free ---
+
+    def test_capability_exception_message_is_recorded_when_it_carries_no_secret(self):
+        """R4-002 (parity with the pipeline governance path): a capability
+        check failure whose message carries no secret must stay
+        diagnosable: the message is recorded with the token-scrubbing pass
+        applied, not replaced by a fixed ``(message withheld)`` string."""
+        token = "super-secret-token-abc123"
+        calls = {}
+        decision = SimpleNamespace(allow=True, reasons=("all clear",))
+        modules = self._fake_modules(decision, calls)
+        message = "policy load failed: malformed grant file at /etc/istari/policy.json"
+
+        def exploding_check(evaluator, wizard, tool, *, resource=None,
+                            approval_token=None):
+            raise RuntimeError(message)
+
+        modules["harness.gate.capability_check"].check_capability = exploding_check
+        policy = _RecordingPolicy(SimpleNamespace(allowed=True, reason="granted"))
+        request = CapabilityRequest(
+            wizard="gandalf", tool="static_scan", approval_token=token
+        )
+        with mock.patch.dict(sys.modules, modules):
+            result = adapters.adapter_static_scan(
+                self._ctx(policy=policy, request=request)
+            )
+        self.assertFalse(result.passed)
+        capability = result.evidence["capability"]
+        self.assertFalse(capability["allow"])
+        joined = " ".join(capability["reasons"])
+        # Fail-closed behavior and type-name recording are unchanged...
+        self.assertIn("RuntimeError", joined)
+        # ...but the secret-free message is now recorded verbatim.
+        self.assertIn(message, joined)
+        self.assertNotIn("(message withheld)", joined)
+        self.assertNotIn(token, json.dumps(result.evidence))
+
+    # -- R4-003: short tokens are only redacted as whole words --------------
+
+    def test_short_token_substring_in_reason_is_not_mangled(self):
+        """R4-003 (parity with the pipeline governance path): tokens shorter
+        than the minimum scrub length are only redacted as whole words;
+        substring occurrences inside innocent text survive untouched."""
+        token = "abc"
+        calls = {}
+        decision = SimpleNamespace(allow=True, reasons=("all clear",))
+        policy = _RecordingPolicy(
+            SimpleNamespace(
+                allowed=False, reason="value xabcy is not abc and abc alone"
+            )
+        )
+        request = CapabilityRequest(
+            wizard="gandalf", tool="static_scan", approval_token=token
+        )
+        with mock.patch.dict(sys.modules, self._fake_modules(decision, calls)):
+            result = adapters.adapter_static_scan(
+                self._ctx(policy=policy, request=request)
+            )
+        self.assertFalse(result.passed)
+        capability = result.evidence["capability"]
+        self.assertFalse(capability["allow"])
+        self.assertEqual(
+            capability["reasons"],
+            ["value xabcy is not [REDACTED] and [REDACTED] alone"],
+        )
+
     def test_token_value_in_evaluator_reason_is_redacted(self):
         """Defense in depth: any occurrence of the approval token value in a
         recorded reason is replaced with ``[REDACTED]`` before it reaches

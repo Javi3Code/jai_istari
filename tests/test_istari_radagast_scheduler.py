@@ -279,6 +279,34 @@ class FakeClockRepeatedRunTests(unittest.TestCase):
         self.assertIsNone(state["next_due"])
         self.assertEqual(state["last_status"], "ok")
 
+    def test_bounded_run_returns_last_pass_exit_code(self):
+        """R3-MAXPASSES-RETURN-CODE / R4-001: the max_passes termination
+        path returns the last pass's exit code, so a bounded run whose
+        final pass fails surfaces the failure code instead of EXIT_OK.
+        (The successful bounded run returning 0 is pinned by
+        ``test_repeated_runs_with_fake_clock``.)"""
+        from istari.radagast.scheduler import run_scheduled
+
+        codes = iter([0, 0, 3])
+
+        def runner(pass_index: int) -> int:
+            return next(codes)
+
+        code = run_scheduled(
+            paths=[self.signal],
+            interval_seconds=60,
+            state_path=self.state_path,
+            clock=FakeClock(),
+            runner=runner,
+            max_passes=3,
+        )
+        self.assertEqual(code, 3)
+        state = json.loads(self.state_path.read_text(encoding="utf-8"))
+        self.assertEqual(state["runs"], 3)
+        self.assertEqual(state["last_exit_code"], 3)
+        self.assertEqual(state["last_status"], "exit 3")
+        self.assertIsNone(state["next_due"])
+
     def test_interval_is_respected_in_wait(self):
         from istari.radagast.scheduler import run_scheduled
 

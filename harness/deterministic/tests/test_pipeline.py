@@ -611,6 +611,73 @@ class TestCapabilityGovernance(unittest.TestCase):
             self.assertNotIn(token, reason)
         self.assertNotIn(token, json.dumps(result.to_dict()))
 
+    # -- R4-002: the exception message stays diagnosable when secret-free ---
+
+    def test_governance_exception_message_is_recorded_when_it_carries_no_secret(self):
+        """R4-002: withholding the ENTIRE exception message is an
+        over-broad observability loss. A governance failure whose message
+        carries no secret (policy load error, missing module, malformed
+        grant) must stay diagnosable: the message is recorded with the
+        token-scrubbing pass applied, not replaced by a fixed
+        ``(message withheld)`` string."""
+        records = []
+        request = CapabilityRequest(
+            wizard="gandalf", tool="static_scan", approval_token="token-1"
+        )
+        message = "policy load failed: malformed grant file at /etc/istari/policy.json"
+        with mock.patch(
+            "harness.gate.capability_check.check_capability",
+            side_effect=RuntimeError(message),
+        ):
+            result = Pipeline(make_adapters(records)).run(
+                make_candidate(),
+                workdir=self.workdir,
+                capability_policy=_RecordingPolicy(_allow_decision()),
+                capability_request=request,
+            )
+        self.assertFalse(result.passed)
+        self.assertEqual(records, [])
+        governance = result.evidence["capability_governance"]
+        self.assertTrue(governance["active"])
+        self.assertFalse(governance["allow"])
+        joined = " ".join(governance["reasons"])
+        # Fail-closed behavior and type-name recording are unchanged...
+        self.assertIn("RuntimeError", joined)
+        # ...but the secret-free message is now recorded verbatim.
+        self.assertIn(message, joined)
+        self.assertNotIn("(message withheld)", joined)
+        json.dumps(result.to_dict())
+
+    # -- R4-003: short tokens are only redacted as whole words --------------
+
+    def test_short_token_substring_in_reason_is_not_mangled(self):
+        """R4-003: replacing every occurrence of a short or low-entropy
+        approval token mangles innocent text. Tokens shorter than the
+        minimum scrub length are only redacted as whole words; substring
+        occurrences inside innocent text survive untouched."""
+        token = "abc"
+        records = []
+        policy = _RecordingPolicy(
+            _deny_decision("value xabcy is not abc and abc alone")
+        )
+        request = CapabilityRequest(
+            wizard="gandalf", tool="static_scan", approval_token=token
+        )
+        result = Pipeline(make_adapters(records)).run(
+            make_candidate(),
+            workdir=self.workdir,
+            capability_policy=policy,
+            capability_request=request,
+        )
+        self.assertFalse(result.passed)
+        self.assertEqual(records, [])
+        governance = result.evidence["capability_governance"]
+        self.assertFalse(governance["allow"])
+        self.assertEqual(
+            governance["reasons"],
+            ["value xabcy is not [REDACTED] and [REDACTED] alone"],
+        )
+
     def test_token_value_in_evaluator_reason_is_redacted(self):
         """Defense in depth: any occurrence of the approval token value in a
         recorded reason is replaced with ``[REDACTED]``."""

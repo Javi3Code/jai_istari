@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -45,6 +46,34 @@ class PhaseAdapters:
 
 def phase_key(spec: PhaseSpec) -> str:
     return spec.name.replace(" ", "_")
+
+
+# R4-003: tokens shorter than this are low-entropy; replacing every
+# occurrence of their value mangles innocent text, so short tokens are
+# only redacted as whole words.
+MIN_TOKEN_SCRUB_LENGTH = 8
+
+_WORD_CHAR = "0-9A-Za-z_"
+
+
+def scrub_approval_token(text: str, token: str | None) -> str:
+    """Replace occurrences of the approval token value in ``text``.
+
+    Tokens of at least :data:`MIN_TOKEN_SCRUB_LENGTH` characters are
+    high-entropy enough that every occurrence is safe to replace.
+    Shorter tokens are only redacted as whole words (not surrounded by
+    word characters), so innocent text that happens to contain the short
+    value as a substring is not mangled (R4-003). Non-string inputs and
+    missing/empty tokens are returned unchanged.
+    """
+    if not isinstance(text, str) or not isinstance(token, str) or not token:
+        return text
+    if len(token) >= MIN_TOKEN_SCRUB_LENGTH:
+        return text.replace(token, "[REDACTED]")
+    pattern = re.compile(
+        rf"(?<![{_WORD_CHAR}]){re.escape(token)}(?![{_WORD_CHAR}])"
+    )
+    return pattern.sub("[REDACTED]", text)
 
 
 class Pipeline:
@@ -174,25 +203,26 @@ class Pipeline:
             ]
         except Exception as exc:  # noqa: BLE001 - governance never crashes the run
             allow = False
-            # Never record str(exc) here: the exception text may embed the
-            # rejected approval token, and evidence is serialized into the
-            # durable report. Record only the exception type name plus a
-            # fixed generic message.
+            # R4-002: record the exception message with the token-scrubbing
+            # pass applied (token occurrences replaced by [REDACTED]) so
+            # failures whose message carries no secret (policy load error,
+            # missing module, malformed grant) stay diagnosable, while any
+            # embedded approval token value is still redacted. The type
+            # name is always recorded and the check stays fail closed.
             reasons = [
                 "capability: governance check failed: "
-                f"{type(exc).__name__} (message withheld)"
+                f"{type(exc).__name__}: {scrub_approval_token(str(exc), token)}"
             ]
         if not allow and not reasons:
             reasons = ["capability: denied without reason"]
         # Defense in depth: scrub any occurrence of the approval token value
         # from the recorded reasons before they reach durable evidence.
-        if isinstance(token, str) and token:
-            reasons = [
-                reason.replace(token, "[REDACTED]")
-                if isinstance(reason, str)
-                else reason
-                for reason in reasons
-            ]
+        reasons = [
+            scrub_approval_token(reason, token)
+            if isinstance(reason, str)
+            else reason
+            for reason in reasons
+        ]
         return {"active": True, "allow": allow, "reasons": reasons}
 
     @staticmethod
