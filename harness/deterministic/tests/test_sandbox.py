@@ -1,5 +1,6 @@
 """Behavior tests for the disposable Seatbelt sandbox."""
 
+import hashlib
 import json
 import os
 import resource
@@ -1025,6 +1026,201 @@ class TestSandboxProfileHygieneAndWatcher(SandboxFixture):
                 sandbox.run([sys.executable, "-c", "pass"], timeout=30)
         self.assertIn("integrity", str(caught.exception))
         # The poisoned per-launch file is cleaned up on the failure path.
+        self.assertEqual(self._profile_files(sandbox), [])
+
+
+@unittest.skipUnless(sys.platform == "darwin", "Seatbelt sandbox is macOS-only")
+class TestSandboxIntegrityWindow(SandboxFixture):
+    """S3 (audit A4): the verification window around execution.
+
+    The launch profile is hashed immediately before exec (same critical
+    section as the spawn) and immediately after the child exits (before any
+    cleanup); every hash and the watcher cadence are recorded in the launch
+    evidence with timestamps, so the residual undetected window is auditable.
+    The watcher stays as defense in depth with an adaptive cadence: the tight
+    start interval for the first ``WATCH_TIGHT_WINDOW_POLLS`` polls, then a
+    backed-off cadence capped at ``WATCH_POLL_INTERVAL_MAX``.
+    """
+
+    def _profile_files(self, sandbox):
+        return sorted(sandbox.profile_dir.glob("sandbox-*.sb"))
+
+    def test_pre_exec_and_post_run_hashes_are_recorded_with_timestamps(self):
+        sandbox = self.make_sandbox()
+        completed = subprocess.CompletedProcess(
+            args=["x"], returncode=0, stdout="", stderr=""
+        )
+        run_called_at = {}
+
+        def fake_run(*args, **kwargs):
+            run_called_at["t"] = time.time()
+            return completed
+
+        before = time.time()
+        with mock.patch(
+            "harness.deterministic.sandbox.subprocess.run", side_effect=fake_run
+        ):
+            result = sandbox.run([sys.executable, "-c", "pass"], timeout=30)
+        after = time.time()
+
+        integrity = result.integrity
+        self.assertEqual(
+            set(integrity), {"pre_launch", "pre_exec", "post_run", "watcher"}
+        )
+        canonical_digest = hashlib.sha256(
+            sandbox.profile_text.encode("utf-8")
+        ).hexdigest()
+        for key in ("pre_launch", "pre_exec", "post_run"):
+            entry = integrity[key]
+            self.assertIsInstance(entry["timestamp"], float)
+            self.assertGreaterEqual(entry["timestamp"], before)
+            self.assertLessEqual(entry["timestamp"], after)
+        self.assertEqual(integrity["pre_exec"]["digest"], canonical_digest)
+        self.assertTrue(integrity["pre_exec"]["match"])
+        self.assertEqual(integrity["post_run"]["digest"], canonical_digest)
+        self.assertTrue(integrity["post_run"]["match"])
+        # The hashes bracket the spawn: the pre-exec hash is taken before
+        # the child is launched and the post-run hash after it exits.
+        self.assertLessEqual(
+            integrity["pre_exec"]["timestamp"], run_called_at["t"]
+        )
+        self.assertGreaterEqual(
+            integrity["post_run"]["timestamp"], run_called_at["t"]
+        )
+        self.assertLessEqual(
+            integrity["pre_launch"]["timestamp"],
+            integrity["pre_exec"]["timestamp"],
+        )
+        self.assertLessEqual(
+            integrity["pre_exec"]["timestamp"],
+            integrity["post_run"]["timestamp"],
+        )
+        # The evidence dict exposes the same record.
+        self.assertEqual(result.to_dict()["integrity"], integrity)
+
+    def test_watcher_interval_schedule_is_recorded_in_evidence(self):
+        from harness.deterministic import sandbox as sandbox_module
+
+        sandbox = self.make_sandbox()
+        completed = subprocess.CompletedProcess(
+            args=["x"], returncode=0, stdout="", stderr=""
+        )
+        with mock.patch(
+            "harness.deterministic.sandbox.subprocess.run",
+            return_value=completed,
+        ):
+            result = sandbox.run([sys.executable, "-c", "pass"], timeout=30)
+        watcher = result.integrity["watcher"]
+        self.assertEqual(
+            watcher["poll_interval_start"],
+            sandbox_module.WATCH_POLL_INTERVAL_START,
+        )
+        self.assertEqual(
+            watcher["poll_interval_max"],
+            sandbox_module.WATCH_POLL_INTERVAL_MAX,
+        )
+        self.assertEqual(
+            watcher["tight_window_polls"],
+            sandbox_module.WATCH_TIGHT_WINDOW_POLLS,
+        )
+        self.assertLess(
+            watcher["poll_interval_start"], watcher["poll_interval_max"]
+        )
+
+    def test_watcher_holds_the_tight_interval_then_backs_off_to_the_cap(self):
+        from harness.deterministic import sandbox as sandbox_module
+
+        sandbox = self.make_sandbox()
+        stop_watch = threading.Event()
+        poisoned_during_run = threading.Event()
+        intervals: list = []
+        target = sandbox_module.WATCH_TIGHT_WINDOW_POLLS + 6
+
+        def fake_sleep(seconds):
+            intervals.append(seconds)
+            if len(intervals) >= target:
+                stop_watch.set()
+
+        sandbox._watch_profile(
+            sandbox.profile_path, poisoned_during_run, stop_watch, sleep=fake_sleep
+        )
+        tight = sandbox_module.WATCH_TIGHT_WINDOW_POLLS
+        self.assertGreaterEqual(len(intervals), target)
+        # The first WATCH_TIGHT_WINDOW_POLLS polls stay at the tight start
+        # interval (the launch window), then the cadence backs off.
+        self.assertEqual(
+            intervals[:tight],
+            [sandbox_module.WATCH_POLL_INTERVAL_START] * tight,
+        )
+        grown = intervals[tight:]
+        self.assertTrue(grown)
+        self.assertGreater(grown[0], sandbox_module.WATCH_POLL_INTERVAL_START)
+        for previous, current in zip(grown, grown[1:]):
+            self.assertLessEqual(previous, current)
+            self.assertLessEqual(current, sandbox_module.WATCH_POLL_INTERVAL_MAX)
+
+    def test_pre_exec_hash_mismatch_fails_closed_before_the_child_launches(self):
+        # S3: a poison that lands between the pre-launch check and the spawn
+        # is caught by the pre-exec hash: the child never launches. The
+        # poison is landed deterministically from build_command (called by
+        # run() before the watcher starts), simulating an external
+        # same-privilege process.
+        from harness.deterministic import sandbox as sandbox_module
+
+        sandbox = self.make_sandbox()
+        original_build = sandbox_module.Sandbox.build_command
+
+        def build_command_and_poison(self, command):
+            argv = original_build(self, command)
+            path = self.profile_path  # the per-launch profile at this point
+            os.chmod(path, 0o644)
+            path.write_text(
+                "(version 1)\n(allow default)\n", encoding="utf-8"
+            )
+            return argv
+
+        with mock.patch(
+            "harness.deterministic.sandbox.subprocess.run",
+            side_effect=AssertionError("must not launch"),
+        ), mock.patch.object(
+            sandbox_module.Sandbox, "build_command", build_command_and_poison
+        ):
+            with self.assertRaises(SandboxError) as caught:
+                sandbox.run([sys.executable, "-c", "pass"], timeout=30)
+        self.assertIn("integrity", str(caught.exception))
+        # F5: the offending per-launch file is still removed.
+        self.assertEqual(self._profile_files(sandbox), [])
+
+    def test_post_run_hash_mismatch_fails_closed_when_the_watcher_missed_it(self):
+        # PRESERVE + S3: a poison that persists through the child's exit is
+        # caught by the post-run hash even when the watcher never observed
+        # it; the result is discarded and the file is cleaned up.
+        from harness.deterministic import sandbox as sandbox_module
+
+        sandbox = self.make_sandbox()
+        completed = subprocess.CompletedProcess(
+            args=["x"], returncode=0, stdout="", stderr=""
+        )
+
+        def fake_run(*args, **kwargs):
+            path = sandbox.profile_path
+            os.chmod(path, 0o644)
+            path.write_text(
+                "(version 1)\n(allow default)\n", encoding="utf-8"
+            )
+            return completed
+
+        def no_watch(self, launch_profile, poisoned, stop_watch):
+            return None
+
+        with mock.patch(
+            "harness.deterministic.sandbox.subprocess.run", side_effect=fake_run
+        ), mock.patch.object(
+            sandbox_module.Sandbox, "_watch_profile", no_watch
+        ):
+            with self.assertRaises(SandboxError) as caught:
+                sandbox.run([sys.executable, "-c", "pass"], timeout=30)
+        self.assertIn("integrity", str(caught.exception))
         self.assertEqual(self._profile_files(sandbox), [])
 
 

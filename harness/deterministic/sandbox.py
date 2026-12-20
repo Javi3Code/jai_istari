@@ -23,23 +23,39 @@ the reason is recorded both in the profile (a ``;`` comment, which
 prefix outside a Homebrew Cellar layout has no package-prefix grant to narrow
 and is reported ``not-applicable``, exactly as before.
 
-Profile-integrity invariant (F1 + S3): every launch uses a fresh, unique profile
-file created exclusively (O_EXCL) at mode 0444 in a parent-owned directory
-outside the child-writable scratch. The sandboxed child's own profile denies it
-write access to that directory, so the creation-window race the earlier design
-documented is closed, not merely detected. The per-launch profile is still
-hash-verified before launch and re-verified during and after execution as
-defense in depth; any observed mismatch fails closed with SandboxError and is
-never a silent allow. The integrity watcher polls with a backed-off cadence
-(F6: starting at the launch-window interval and growing to a cap) instead of
-re-hashing every 10 ms for the whole child lifetime. Real invariant under that
-cadence: a poison that persists is caught — by the watcher on the next poll it
-observes, or by the post-execution final-state check. A poison that lands and
-is fully reverted between two polls can go unobserved; the bound of that
-residual undetected window is one poll interval, at most
-``WATCH_POLL_INTERVAL_MAX`` (250 ms) once the backoff has grown, because the
-post-execution check only sees the final state. The fail-closed invariant is
-unchanged for any mismatch the watcher or the final-state check observes.
+Profile-integrity invariant (F1 + S3, tightened by audit A4): every launch
+uses a fresh, unique profile file created exclusively (O_EXCL) at mode 0444
+in a parent-owned directory outside the child-writable scratch. The sandboxed
+child's own profile denies it write access to that directory, so the
+creation-window race the earlier design documented is closed, not merely
+detected. Verification is now anchored on the execution window itself: the
+profile is hashed before launch, hashed again immediately before exec (same
+critical section as the spawn, no intervening work between the hash and the
+child launch), and hashed again immediately after the child exits, before any
+cleanup or result handling. Every hash is recorded in the launch evidence
+(``CommandResult.integrity``) with the wall-clock timestamp at which it was
+taken, together with the watcher cadence used, so the residual window is
+auditable rather than assumed. Any observed mismatch fails closed with
+SandboxError and is never a silent allow.
+
+The integrity watcher remains as defense in depth during execution, with an
+adaptive cadence (F6 + A4): it holds the tight launch-window interval
+(``WATCH_POLL_INTERVAL_START``, 10 ms) for the first ``WATCH_TIGHT_WINDOW_POLLS``
+polls (~1 s at the tight interval), then doubles each poll up to a cap of
+``WATCH_POLL_INTERVAL_MAX`` (250 ms) instead of re-hashing every 10 ms for the
+whole child lifetime. Real invariant under that cadence: a poison that
+persists is caught — by the pre-exec hash, the watcher on the next poll it
+observes, or the post-execution hash. The residual risk the audit names — an
+external same-privilege process swapping the profile and restoring it between
+two polls — is bounded, not eliminated: a poison that lands and is fully
+reverted between two watcher polls, outside the pre-exec and post-exec hash
+points, can go unobserved; the bound of that undetected window is one poll
+interval, at most ``WATCH_POLL_INTERVAL_MAX`` (250 ms) once the backoff has
+grown and one tight interval (10 ms) during the tight window, because the
+endpoint hashes only see the file at the two anchor points. The recorded
+timestamps and watcher schedule make that window auditable after the fact.
+The fail-closed invariant is unchanged for any mismatch the hashes, the
+watcher or the final-state check observe.
 
 Resource hygiene (F5): the per-launch profile file is removed once the launch
 is verified — on success, timeout, launch failure and integrity violation
@@ -75,6 +91,7 @@ import sys
 import sysconfig
 import tempfile
 import threading
+import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -98,6 +115,13 @@ DEPENDENCY_WALK_MAX_DEPTH = 8
 # final state regardless of the polling cadence.
 WATCH_POLL_INTERVAL_START = 0.01
 WATCH_POLL_INTERVAL_MAX = 0.25
+# S3 (audit A4): adaptive cadence — the watcher holds the tight start
+# interval for the first WATCH_TIGHT_WINDOW_POLLS polls (~1 s of tight
+# coverage at 10 ms), which is when a swap-and-restore attack is most likely
+# to target, then backs off up to WATCH_POLL_INTERVAL_MAX. The residual
+# undetected window stays bounded by one poll interval (see the module
+# docstring); the tight window only shrinks it during the launch window.
+WATCH_TIGHT_WINDOW_POLLS = 100
 
 
 class SandboxError(RuntimeError):
@@ -159,6 +183,10 @@ class CommandResult:
     stderr: str
     timed_out: bool
     limit_outcomes: dict = field(default_factory=dict)
+    # S3 (audit A4): the launch's profile-integrity evidence — the timestamp
+    # of every hash taken around execution and the watcher cadence used, so
+    # the residual undetected window is auditable.
+    integrity: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return {
@@ -168,6 +196,7 @@ class CommandResult:
             "stderr": self.stderr,
             "timed_out": self.timed_out,
             "limit_outcomes": self.limit_outcomes,
+            "integrity": self.integrity,
         }
 
 
@@ -822,28 +851,78 @@ file before building the argv).
         stop_watch: threading.Event,
         sleep=None,
     ) -> None:
-        """Re-verify the launch profile while the child runs (F6).
+        """Re-verify the launch profile while the child runs (F6 + A4).
 
-        Polls with a backed-off cadence: starts at ``WATCH_POLL_INTERVAL_START``
-        and doubles each poll up to ``WATCH_POLL_INTERVAL_MAX``, instead of
-        re-reading and re-hashing the whole profile every 10 ms for the whole
-        child lifetime. The fail-closed invariant is unchanged: any mismatch
-        the watcher observes sets ``poisoned_during_run`` and the watcher
-        stops, and the post-execution check still verifies the final state
-        regardless of the cadence. A poison fully reverted between two polls
-        is not observed (residual window bounded by one poll interval, see
-        the module docstring). ``sleep`` is injectable for tests.
+        Adaptive cadence: holds the tight launch-window interval
+        (``WATCH_POLL_INTERVAL_START``) for the first
+        ``WATCH_TIGHT_WINDOW_POLLS`` polls, then doubles each poll up to
+        ``WATCH_POLL_INTERVAL_MAX``, instead of re-reading and re-hashing the
+        whole profile every 10 ms for the whole child lifetime. The
+        fail-closed invariant is unchanged: any mismatch the watcher observes
+        sets ``poisoned_during_run`` and the watcher stops, and the
+        post-execution check still verifies the final state regardless of the
+        cadence. A poison fully reverted between two polls is not observed
+        (residual window bounded by one poll interval, see the module
+        docstring). ``sleep`` is injectable for tests.
         """
         if sleep is None:
             sleep = stop_watch.wait
         interval = WATCH_POLL_INTERVAL_START
+        polls = 0
         while not stop_watch.is_set():
             if not _profile_file_matches(launch_profile, self._profile_digest):
                 poisoned_during_run.set()
                 return
+            polls += 1
             if sleep(interval):
                 return
-            interval = min(interval * 2, WATCH_POLL_INTERVAL_MAX)
+            if polls >= WATCH_TIGHT_WINDOW_POLLS:
+                interval = min(interval * 2, WATCH_POLL_INTERVAL_MAX)
+
+    def _hash_launch_profile(self, launch_profile: Path) -> dict:
+        """Hash the launch profile file and record exactly when the hash was
+        taken (S3/A4). ``match`` is False when the file is missing or does
+        not hash to the canonical digest, so callers fail closed on any
+        mismatch. The timestamp is the wall-clock time at which the hash was
+        taken, recorded in the launch evidence.
+        """
+        timestamp = time.time()
+        try:
+            data = launch_profile.read_bytes()
+        except OSError:
+            return {"timestamp": timestamp, "digest": None, "match": False}
+        digest = hashlib.sha256(data).hexdigest()
+        return {
+            "timestamp": timestamp,
+            "digest": digest,
+            "match": digest == self._profile_digest,
+        }
+
+    def _integrity_record(
+        self,
+        pre_launch_at: float,
+        pre_exec: dict,
+        post_run: dict,
+    ) -> dict:
+        """The launch's profile-integrity evidence: every hash taken around
+        execution with its timestamp, plus the watcher cadence used, so the
+        residual undetected window is auditable (S3/A4).
+        """
+        return {
+            "pre_launch": {"timestamp": pre_launch_at, "verified": True},
+            "pre_exec": pre_exec,
+            "post_run": post_run,
+            "watcher": {
+                "poll_interval_start": WATCH_POLL_INTERVAL_START,
+                "poll_interval_max": WATCH_POLL_INTERVAL_MAX,
+                "tight_window_polls": WATCH_TIGHT_WINDOW_POLLS,
+                "cadence": (
+                    "tight at poll_interval_start for the first "
+                    "tight_window_polls polls, then doubling each poll up "
+                    "to poll_interval_max"
+                ),
+            },
+        }
 
     def run(
         self,
@@ -870,6 +949,7 @@ file before building the argv).
         except OSError as exc:
             raise SandboxError(f"cannot create per-launch profile: {exc}") from exc
         self.profile_path = launch_profile
+        pre_launch_at = time.time()
         if not _profile_file_matches(launch_profile, self._profile_digest):
             # F5: remove the offending per-launch file before refusing.
             _unlink_quietly(launch_profile)
@@ -894,16 +974,21 @@ file before building the argv).
         os.chmod(outcomes_name, 0o600)
         outcomes_path = Path(outcomes_name)
         # Integrity verification during execution: a background watcher
-        # re-verifies the launch profile while the child runs (F6: backed-off
-        # cadence, capped at WATCH_POLL_INTERVAL_MAX). Real invariant: a
-        # poison that persists is caught — by the watcher on the next poll it
-        # observes, or by the post-execution final-state check below. A
-        # poison that lands and is fully reverted between two polls can be
-        # missed: the bound of that undetected window is one poll interval,
-        # at most WATCH_POLL_INTERVAL_MAX (250 ms) once the backoff has
-        # grown, because the post-execution check only sees the final state.
-        # Any observed mismatch still fails closed; nothing here silently
-        # allows a poison that was seen.
+        # re-verifies the launch profile while the child runs (F6 + A4:
+        # adaptive cadence — tight for the first WATCH_TIGHT_WINDOW_POLLS
+        # polls, then backed off up to WATCH_POLL_INTERVAL_MAX). The
+        # verification window is anchored on execution itself: the profile
+        # is hashed immediately before exec (below, same critical section as
+        # the spawn) and immediately after the child exits (before any
+        # cleanup), and every hash plus the watcher cadence is recorded in
+        # the launch evidence with its timestamp. Real invariant: a poison
+        # that persists is caught — by the pre-exec hash, the watcher on the
+        # next poll it observes, or the post-execution hash. A poison that
+        # lands and is fully reverted between two polls, outside the two
+        # anchor points, can be missed: the bound of that undetected window
+        # is one poll interval, at most WATCH_POLL_INTERVAL_MAX (250 ms)
+        # once the backoff has grown. Any observed mismatch still fails
+        # closed; nothing here silently allows a poison that was seen.
         stop_watch = threading.Event()
         poisoned_during_run = threading.Event()
         watcher = threading.Thread(
@@ -914,6 +999,19 @@ file before building the argv).
         )
         watcher.start()
         try:
+            # S3/A4: hash immediately before exec — same critical section as
+            # the launch, no intervening work between this hash and the
+            # spawn. A mismatch here means the profile was poisoned after
+            # the pre-launch check and before the child started: fail closed,
+            # never launch. The raise is inside the try so the finally still
+            # stops the watcher and removes the per-launch file (F5).
+            pre_exec = self._hash_launch_profile(launch_profile)
+            if not pre_exec["match"]:
+                raise SandboxError(
+                    "sandbox profile integrity check failed before exec: "
+                    f"{launch_profile} does not match the canonical profile; "
+                    "refusing to launch"
+                )
             try:
                 completed = subprocess.run(
                     argv,
@@ -930,7 +1028,14 @@ file before building the argv).
                     shell=False,
                     check=False,
                 )
+                # S3/A4: hash immediately after the child exits, before any
+                # other work (limit outcomes, cleanup): the post-execution
+                # anchor of the verification window.
+                post_run = self._hash_launch_profile(launch_profile)
             except subprocess.TimeoutExpired as exc:
+                # The child is gone (killed on timeout): the post-execution
+                # anchor still applies before any cleanup.
+                post_run = self._hash_launch_profile(launch_profile)
                 result = CommandResult(
                     argv=argv,
                     exit_code=None,
@@ -938,6 +1043,9 @@ file before building the argv).
                     stderr=_decode(exc.stderr),
                     timed_out=True,
                     limit_outcomes=self._read_limit_outcomes(outcomes_path),
+                    integrity=self._integrity_record(
+                        pre_launch_at, pre_exec, post_run
+                    ),
                 )
             except OSError as exc:
                 raise SandboxError(f"failed to launch sandbox: {exc}") from exc
@@ -949,12 +1057,13 @@ file before building the argv).
                     stderr=completed.stderr or "",
                     timed_out=False,
                     limit_outcomes=self._read_limit_outcomes(outcomes_path),
+                    integrity=self._integrity_record(
+                        pre_launch_at, pre_exec, post_run
+                    ),
                 )
             # Fail closed on any integrity violation: the result is not
             # trusted and is discarded rather than silently allowed.
-            if poisoned_during_run.is_set() or not _profile_file_matches(
-                launch_profile, self._profile_digest
-            ):
+            if poisoned_during_run.is_set() or not post_run["match"]:
                 raise SandboxError(
                     "sandbox profile integrity violation: the profile file used "
                     f"by this launch was modified during execution "
