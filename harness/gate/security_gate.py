@@ -34,8 +34,11 @@ Security profiles (``DeterministicSecurityGate(profile=...)``):
 
 - ``normal`` (default): the historical behavior above, unchanged.
 - ``strict``: every scan entry must have actually run; an empty or absent
-  ``scans`` list blocks, and any scan that did not run (``available is
-  False``, or malformed) adds a blocking reason.
+  ``scans`` list blocks, any scan that did not run (``available is
+  False``, or malformed) adds a blocking reason, and every scanner in
+  ``REQUIRED_SCANNERS`` (semgrep, gitleaks, trivy) must appear exactly once:
+  a missing or duplicated mandatory scanner adds a blocking reason, so an
+  incomplete collection can never pass as a complete evaluation.
 - ``exploratory``: incomplete results are permitted, but the decision carries
   an explicit marker that the evaluation is incomplete and must never be
   presented as a security validation.
@@ -65,6 +68,11 @@ MAX_PREVIEW_ITEMS = 5
 MAX_ITEM_CHARS = 120
 
 GATE_PROFILES = ("strict", "normal", "exploratory")
+
+# Mandatory scanners for the strict profile (audit H2): each must appear
+# exactly once in a strict evaluation. Names cross-checked against
+# harness/gate/scanners.py (run_semgrep / run_gitleaks / run_trivy).
+REQUIRED_SCANNERS = frozenset({"semgrep", "gitleaks", "trivy"})
 
 STRICT_EMPTY_SCANS_REASON = (
     "scans: strict profile requires scan results "
@@ -242,6 +250,10 @@ def _strict_scan_reasons(scans: object) -> list[str]:
     An empty or absent scans list blocks, and any scan entry that did not
     actually run (``available`` is not ``True``, including malformed entries)
     adds a blocking reason. Malformed evidence already blocks on its own.
+
+    Coverage (audit H2): every scanner in ``REQUIRED_SCANNERS`` must appear
+    exactly once; a missing or duplicated mandatory scanner adds a blocking
+    reason so an incomplete collection is never a complete evaluation.
     """
     entries = _scan_entries(scans)
     if entries is None:
@@ -249,6 +261,7 @@ def _strict_scan_reasons(scans: object) -> list[str]:
     if not entries:
         return [STRICT_EMPTY_SCANS_REASON]
     reasons: list[str] = []
+    counts: dict[str, int] = {}
     for scan in entries:
         if getattr(scan, "available", None) is not True:
             name = getattr(scan, "name", None)
@@ -256,6 +269,20 @@ def _strict_scan_reasons(scans: object) -> list[str]:
             reasons.append(
                 f"scan {label}: strict profile: "
                 "scanner did not run (not scanned)"
+            )
+        name = getattr(scan, "name", None)
+        if isinstance(name, str):
+            counts[name] = counts.get(name, 0) + 1
+    for required in sorted(REQUIRED_SCANNERS):
+        count = counts.get(required, 0)
+        if count == 0:
+            reasons.append(
+                f"scans: strict profile: required scanner missing: {required}"
+            )
+        elif count > 1:
+            reasons.append(
+                f"scans: strict profile: required scanner duplicated "
+                f"({count} entries): {required}"
             )
     return reasons
 

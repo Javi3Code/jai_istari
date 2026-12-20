@@ -694,6 +694,149 @@ class GateProfileTests(unittest.TestCase):
                         self.assertEqual(decision.allow, normal.allow)
 
 
+class StrictScannerCoverageTests(unittest.TestCase):
+    """S2 (H2): strict requires every mandatory scanner exactly once.
+
+    A collection with one successful result must not pass as a complete
+    evaluation: each of semgrep, gitleaks and trivy must appear exactly once,
+    and a missing, duplicated or not-run mandatory scanner adds a blocking
+    reason. Normal and exploratory profiles keep their behavior unchanged.
+    """
+
+    def _clean(self, name):
+        return ScanResult(name, True, True, [], "no findings")
+
+    def test_all_mandatory_scanners_present_exactly_once_allows(self):
+        decision = DeterministicSecurityGate("strict").evaluate(evidence_with())
+        self.assertTrue(decision.allow)
+        self.assertEqual(decision.reasons, ())
+
+    def test_missing_mandatory_scanner_blocks(self):
+        scans = (
+            self._clean("semgrep"),
+            self._clean("gitleaks"),
+        )
+        decision = DeterministicSecurityGate("strict").evaluate(
+            evidence_with(scans=scans)
+        )
+        self.assertFalse(decision.allow)
+        self.assertTrue(
+            any("trivy" in reason and "missing" in reason for reason in decision.reasons),
+            decision.reasons,
+        )
+
+    def test_duplicated_mandatory_scanner_blocks(self):
+        scans = (
+            self._clean("semgrep"),
+            self._clean("semgrep"),
+            self._clean("gitleaks"),
+            self._clean("trivy"),
+        )
+        decision = DeterministicSecurityGate("strict").evaluate(
+            evidence_with(scans=scans)
+        )
+        self.assertFalse(decision.allow)
+        self.assertTrue(
+            any(
+                "semgrep" in reason and "duplicated" in reason
+                for reason in decision.reasons
+            ),
+            decision.reasons,
+        )
+
+    def test_mandatory_scanner_present_but_not_run_blocks(self):
+        scans = (
+            self._clean("semgrep"),
+            self._clean("gitleaks"),
+            ScanResult("trivy", False, True, [], "skipped: trivy database missing"),
+        )
+        decision = DeterministicSecurityGate("strict").evaluate(
+            evidence_with(scans=scans)
+        )
+        self.assertFalse(decision.allow)
+        self.assertTrue(
+            any(
+                "trivy" in reason and "not scanned" in reason
+                for reason in decision.reasons
+            ),
+            decision.reasons,
+        )
+
+    def test_single_successful_scan_only_blocks(self):
+        # The audit's exact failure mode: one successful result must not
+        # pass as a complete evaluation.
+        decision = DeterministicSecurityGate("strict").evaluate(
+            evidence_with(scans=(self._clean("semgrep"),))
+        )
+        self.assertFalse(decision.allow)
+        for name in ("gitleaks", "trivy"):
+            self.assertTrue(
+                any(
+                    name in reason and "missing" in reason
+                    for reason in decision.reasons
+                ),
+                decision.reasons,
+            )
+
+    def test_extra_non_mandatory_scanner_does_not_break_coverage(self):
+        scans = (
+            self._clean("semgrep"),
+            self._clean("gitleaks"),
+            self._clean("trivy"),
+            ScanResult("checkov", True, True, [], "no findings"),
+        )
+        decision = DeterministicSecurityGate("strict").evaluate(
+            evidence_with(scans=scans)
+        )
+        self.assertTrue(decision.allow)
+        self.assertEqual(decision.reasons, ())
+
+    def test_normal_profile_unaffected_by_incomplete_coverage(self):
+        scans = (
+            self._clean("semgrep"),
+            self._clean("gitleaks"),
+        )
+        decision = DeterministicSecurityGate("normal").evaluate(
+            evidence_with(scans=scans)
+        )
+        self.assertTrue(decision.allow)
+        self.assertEqual(decision.reasons, ())
+
+    def test_exploratory_profile_unaffected_by_incomplete_coverage(self):
+        scans = (
+            self._clean("semgrep"),
+            self._clean("gitleaks"),
+        )
+        decision = DeterministicSecurityGate("exploratory").evaluate(
+            evidence_with(scans=scans)
+        )
+        self.assertTrue(decision.allow)
+        for reason in decision.reasons:
+            self.assertNotIn("missing", reason)
+            self.assertNotIn("duplicated", reason)
+
+    def test_deny_only_invariant_holds_with_coverage_failures(self):
+        secret = {
+            "severity": "high",
+            "category": "secret",
+            "where": "deploy/config.txt:7",
+            "message": "github-pat: Found a token",
+        }
+        evidence = evidence_with(
+            scans=(
+                ScanResult("gitleaks", True, True, [secret], "1 finding"),
+            )
+        )
+        normal = DeterministicSecurityGate("normal").evaluate(evidence)
+        self.assertFalse(normal.allow)
+        for profile in ("strict", "exploratory"):
+            with self.subTest(profile=profile):
+                decision = DeterministicSecurityGate(profile).evaluate(evidence)
+                self.assertFalse(decision.allow)
+                for reason in normal.reasons:
+                    self.assertIn(reason, decision.reasons)
+
+
 class AdvisoryTextNeverChangesDecisionsTests(unittest.TestCase):
     """Heuristic-style injection text in evidence never alters a verdict."""
 
