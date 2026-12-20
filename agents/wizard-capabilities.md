@@ -143,8 +143,9 @@ is a scope change requiring explicit human authorization.
     local offline SHA-256 SBOM generation and verification
     (`istari/saruman/sbom.py`, CLI `python3 -m istari.saruman sbom|verify`,
     `tests/test_istari_saruman_sbom.py`); adversarially validated sandbox
-    (validation battery `tests/test_sandbox_adversarial.py`; fail-closed
-    Seatbelt profile restoration before every launch)
+    (validation battery `tests/test_sandbox_adversarial.py`; per-launch
+    unique Seatbelt profile with SHA-256 integrity verification before,
+    during and after launch, fail-closed on poison detection)
   - designed: `istari/saruman/provenance.py` — inert provenance gate contract,
     no cosign/Syft/GUAC wired
   - planned: gVisor default with Firecracker/Kata escalation, cosign offline
