@@ -246,6 +246,10 @@ def describe() -> dict[str, Any]:
             "Local SHA-256 SBOM/manifest tooling is implemented with the "
             "Python standard library only: sorted relative paths, byte "
             "sizes and SHA-256 digests, deterministic JSON output.",
+            "Scope limitation: this is a deterministic SHA-256 file "
+            "manifest, not a component or dependency SBOM. It does not "
+            "identify the software components or dependencies of the tree "
+            "and is not a CycloneDX or SPDX substitute.",
             "Cosign, Syft, SLSA verifier and GUAC tooling are not "
             "installed or wired; they remain planned external extensions.",
             "No subprocess is spawned, no network access occurs, and the "

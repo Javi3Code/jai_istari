@@ -21,6 +21,17 @@ nothing marked `designed` or `planned` is installed, active or wired.
 
 The canonical capability manifest is [agents/wizard-capabilities.md](agents/wizard-capabilities.md).
 
+Honest boundaries (third external audit, hardening pass): the sandbox writes a
+unique per-launch profile (`sandbox-<uuid>.sb`, O_EXCL, mode 0444) in a
+parent-owned directory outside the child's write scope and re-verifies it by
+SHA-256 before, during (every 10 ms) and after each launch, failing closed —
+but a same-user parent-side compromise during execution is outside what the
+sandbox can prevent, and a poison restored between two polls is a theoretical
+detection window; this is not full privilege separation. The offline SBOM is a
+deterministic SHA-256 file manifest, not a component/dependency SBOM and not a
+CycloneDX or SPDX substitute. Capability-policy activation is an operator
+decision: the harness never loads policy files itself.
+
 ## Quick start
 
 Operator entry points (stdlib-only Python 3, no installs):

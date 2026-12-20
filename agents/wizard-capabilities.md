@@ -131,7 +131,9 @@ is a scope change requiring explicit human authorization.
   (`harness/gate/integrity.py`), report normalization
   (`harness/flows/normalize_report.py`), local offline SHA-256 SBOM
   generation and verification (`istari/saruman/sbom.py`, operator CLI
-  `python3 -m istari.saruman sbom|verify`)
+  `python3 -m istari.saruman sbom|verify`) — a deterministic SHA-256 file
+  manifest, not a component or dependency SBOM, and not a CycloneDX or SPDX
+  substitute
 - denied_by_default: network beyond `api.github.com`/`codeload.github.com`
   HTTPS in acquisition phases; credentials; writes outside sandbox scratch;
   execution outside the disposable sandbox; auto-running install scripts,
@@ -147,7 +149,12 @@ is a scope change requiring explicit human authorization.
     `tests/test_istari_saruman_sbom.py`); adversarially validated sandbox
     (validation battery `tests/test_sandbox_adversarial.py`; per-launch
     unique Seatbelt profile with SHA-256 integrity verification before,
-    during and after launch, fail-closed on poison detection)
+    during and after launch, fail-closed on poison detection). Residual
+    boundary, stated honestly: a same-user parent-side compromise during
+    execution is not something the sandbox can prevent, and a poison
+    restored between two 10 ms polls of the integrity watcher is a
+    theoretical detection window; this is not full privilege separation
+    and the race is not claimed to be physically impossible
   - designed: `istari/saruman/provenance.py` — inert provenance gate contract,
     no cosign/Syft/GUAC wired
   - planned: gVisor default with Firecracker/Kata escalation, cosign offline
@@ -196,7 +203,18 @@ is a scope change requiring explicit human authorization.
   - designed: `istari/common/capabilities.py` — existing and tested
     (`tests/test_istari_capabilities.py`, 39 test methods); deny-only wiring
     point, no policy loaded by default
-  - planned: activation by an operator-configured policy
+  - planned: activation by an operator-configured policy. Exact activation
+    path (documented, not activated): the operator loads the policy with
+    `load_policy` in `istari/common/capabilities.py` from a JSON file that
+    must live outside the repository working tree (fail-closed inside it
+    unless `allow_in_repo=True` is set explicitly), optionally binding an
+    `approval_validator` at load time; the harness consumes the policy
+    through `ctx.capability_policy` (`harness/deterministic/adapters.py`,
+    `_capability_outcome`, deny-only and fail closed). No production path
+    constructs such a context today — only tests do. Activation is an
+    operator decision; the harness never loads policy files itself, and
+    auto-loading would violate the repository invariant that capability
+    grants live outside agent-writable configuration
 
 ## designed connector — abliterated LLM (Gandalf reasoning support only)
 

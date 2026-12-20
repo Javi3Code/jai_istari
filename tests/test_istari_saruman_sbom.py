@@ -352,6 +352,19 @@ class NoExternalProcessTests(unittest.TestCase):
             self.assertIn(tool, joined)
         self.assertIn("sha-256", joined)
 
+    def test_describe_states_scope_limitation(self):
+        # S5 (audit H5): describe() must state honestly that the SBOM is a
+        # deterministic SHA-256 file manifest, not a component/dependency
+        # SBOM, and not a CycloneDX or SPDX substitute.
+        from istari.saruman.sbom import describe
+
+        info = describe()
+        joined = " ".join(info["notes"]).lower()
+        self.assertIn("file manifest", joined)
+        self.assertIn("not a component or dependency sbom", joined)
+        self.assertIn("cyclonedx", joined)
+        self.assertIn("spdx", joined)
+
 
 class PublicApiTests(unittest.TestCase):
     def test_package_exports_sbom_names(self):
