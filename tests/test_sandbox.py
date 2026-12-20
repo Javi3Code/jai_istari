@@ -258,7 +258,7 @@ class TestSandboxCommand(SandboxFixture):
             result = sandbox.run([sys.executable, "-m", "unittest"], timeout=7)
         args, kwargs = runner.call_args
         argv = args[0]
-        self.assertEqual(argv[:3], [SANDBOX_EXEC, "-f", str(sandbox.profile_path)])
+        self.assertEqual(argv[:3], [SANDBOX_EXEC, "-f", str(used_state["path"])])
         self.assertEqual(argv[3:], [sys.executable, "-m", "unittest"])
         self.assertFalse(kwargs.get("shell", False))
         self.assertEqual(kwargs["env"], sandbox.env())

@@ -16,11 +16,17 @@ outside the child-writable scratch. The sandboxed child's own profile denies it
 write access to that directory, so the creation-window race the earlier design
 documented is closed, not merely detected. The per-launch profile is still
 hash-verified before launch and re-verified during and after execution as
-defense in depth; any mismatch fails closed with SandboxError and is never a
-silent allow. The integrity watcher polls with a backed-off cadence (F6:
-starting at the launch-window interval and growing to a cap) instead of
-re-hashing every 10 ms for the whole child lifetime; the fail-closed invariant
-is unchanged because the post-execution check still verifies the final state.
+defense in depth; any observed mismatch fails closed with SandboxError and is
+never a silent allow. The integrity watcher polls with a backed-off cadence
+(F6: starting at the launch-window interval and growing to a cap) instead of
+re-hashing every 10 ms for the whole child lifetime. Real invariant under that
+cadence: a poison that persists is caught — by the watcher on the next poll it
+observes, or by the post-execution final-state check. A poison that lands and
+is fully reverted between two polls can go unobserved; the bound of that
+residual undetected window is one poll interval, at most
+``WATCH_POLL_INTERVAL_MAX`` (250 ms) once the backoff has grown, because the
+post-execution check only sees the final state. The fail-closed invariant is
+unchanged for any mismatch the watcher or the final-state check observes.
 
 Resource hygiene (F5): the per-launch profile file is removed once the launch
 is verified — on success, timeout, launch failure and integrity violation
@@ -28,7 +34,11 @@ alike — so profile files never accumulate across launches. The canonical
 ``sandbox.sb`` written by the constructor is an unused template: no launch
 reads it (``run`` always creates and verifies a fresh per-launch file first);
 it exists only so ``build_command`` called directly, outside ``run``, still
-has a profile path to point at.
+has a profile path to point at. After ``run`` completes, ``profile_path`` is
+restored to that canonical template (S5), so a direct ``build_command`` call
+after a run still yields an argv whose ``-f`` target exists; the launch's own
+evidence (the argv recorded in the ``CommandResult``) still names the
+per-launch file the launch actually used.
 
 Residual capability (documented): ``(allow process-fork)`` is retained. Fork
 alone cannot execute a binary that is not already in the process image, and the
@@ -521,9 +531,10 @@ class Sandbox:
         """Build the sandbox-exec argv for ``command``.
 
         Uses ``self.profile_path``: the canonical ``sandbox.sb`` template when
-        called directly, or the fresh per-launch profile when called from
-        ``run`` (which sets ``profile_path`` to the launch file before
-        building the argv).
+called directly (also after ``run`` completes, which restores ``profile_path``
+to the template once the per-launch file is removed), or the fresh per-launch
+profile when called from ``run`` (which sets ``profile_path`` to the launch
+file before building the argv).
         """
         _require_darwin()
         if isinstance(command, (str, bytes)) or not isinstance(command, (list, tuple)):
@@ -548,9 +559,11 @@ class Sandbox:
         and doubles each poll up to ``WATCH_POLL_INTERVAL_MAX``, instead of
         re-reading and re-hashing the whole profile every 10 ms for the whole
         child lifetime. The fail-closed invariant is unchanged: any mismatch
-        sets ``poisoned_during_run`` and the watcher stops, and the
-        post-execution check still verifies the final state regardless of the
-        cadence. ``sleep`` is injectable for tests.
+        the watcher observes sets ``poisoned_during_run`` and the watcher
+        stops, and the post-execution check still verifies the final state
+        regardless of the cadence. A poison fully reverted between two polls
+        is not observed (residual window bounded by one poll interval, see
+        the module docstring). ``sleep`` is injectable for tests.
         """
         if sleep is None:
             sleep = stop_watch.wait
@@ -578,7 +591,11 @@ class Sandbox:
         # F1 profile-poison invariant: never reuse or mutate one canonical
         # profile path. Each launch gets a fresh unique file (O_EXCL, 0444),
         # so a poisoned stale file cannot affect this or any later launch.
-        # ``profile_path`` tracks the profile file the most recent launch used.
+        # ``profile_path`` tracks the profile file the most recent launch
+        # used while the launch is in flight; after the run completes and
+        # the per-launch file is removed (F5), it is restored to the
+        # canonical template so a direct ``build_command`` call stays usable
+        # (S5).
         try:
             launch_profile = self._create_launch_profile()
         except OSError as exc:
@@ -587,6 +604,8 @@ class Sandbox:
         if not _profile_file_matches(launch_profile, self._profile_digest):
             # F5: remove the offending per-launch file before refusing.
             _unlink_quietly(launch_profile)
+            # S5: restore a usable profile path even on the refused path.
+            self.profile_path = self.profile_dir / "sandbox.sb"
             raise SandboxError(
                 "sandbox profile integrity check failed before launch: "
                 f"{launch_profile} does not match the canonical profile; "
@@ -607,8 +626,15 @@ class Sandbox:
         outcomes_path = Path(outcomes_name)
         # Integrity verification during execution: a background watcher
         # re-verifies the launch profile while the child runs (F6: backed-off
-        # cadence), so a poison that lands mid-execution is caught even if
-        # the file is later restored.
+        # cadence, capped at WATCH_POLL_INTERVAL_MAX). Real invariant: a
+        # poison that persists is caught — by the watcher on the next poll it
+        # observes, or by the post-execution final-state check below. A
+        # poison that lands and is fully reverted between two polls can be
+        # missed: the bound of that undetected window is one poll interval,
+        # at most WATCH_POLL_INTERVAL_MAX (250 ms) once the backoff has
+        # grown, because the post-execution check only sees the final state.
+        # Any observed mismatch still fails closed; nothing here silently
+        # allows a poison that was seen.
         stop_watch = threading.Event()
         poisoned_during_run = threading.Event()
         watcher = threading.Thread(
@@ -677,6 +703,12 @@ class Sandbox:
             # failure and integrity violation — so profile files never
             # accumulate across launches.
             _unlink_quietly(launch_profile)
+            # S5: the per-launch file is gone; restore the instance to the
+            # canonical template so a direct build_command() after run()
+            # still yields an argv whose -f target exists. The launch's own
+            # evidence (the argv in the CommandResult) still names the
+            # per-launch file that was actually used.
+            self.profile_path = self.profile_dir / "sandbox.sb"
 
     @staticmethod
     def _read_limit_outcomes(outcomes_path: Path) -> dict:

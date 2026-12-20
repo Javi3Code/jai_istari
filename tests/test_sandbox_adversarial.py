@@ -263,33 +263,50 @@ class TestProfilePersistenceRace(SandboxFixture):
         # Defense in depth: if the launch profile is modified while the child
         # runs (a parent-side compromise the sandbox itself cannot prevent),
         # the integrity watcher catches it and the launch fails closed.
-        sandbox = self.make_sandbox()
+        # S7: deterministic event-based synchronization instead of fixed
+        # sleeps — the watcher's injected sleep lands the poison, and the
+        # fake child waits on the poison_written event (same pattern as the
+        # watcher test in harness/deterministic/tests/test_sandbox.py).
+        from harness.deterministic import sandbox as sandbox_module
 
-        def poison_later():
-            time.sleep(0.5)
-            path = sandbox.profile_path
-            try:
+        sandbox = self.make_sandbox()
+        poison_written = threading.Event()
+        original_watch = sandbox_module.Sandbox._watch_profile
+
+        def fake_sleep(seconds):
+            if not poison_written.is_set():
+                path = sandbox.profile_path
                 os.chmod(path, 0o644)
                 path.write_text(
                     "(version 1)\n(allow default)\n", encoding="utf-8"
                 )
-            except OSError:
-                pass
+                poison_written.set()
+            return False
 
-        thread = threading.Thread(target=poison_later, daemon=True)
-        thread.start()
-        try:
+        def watch_with_fake_sleep(self, launch_profile, poisoned, stop_watch):
+            original_watch(
+                self, launch_profile, poisoned, stop_watch, sleep=fake_sleep
+            )
+
+        completed = subprocess.CompletedProcess(
+            args=["x"], returncode=0, stdout="", stderr=""
+        )
+
+        def fake_run(*args, **kwargs):
+            # Deterministic: the child "runs" until the watcher has landed
+            # the poison, so the detection is not a race against the mock.
+            self.assertTrue(
+                poison_written.wait(timeout=10), "poison never landed"
+            )
+            return completed
+
+        with mock.patch(
+            "harness.deterministic.sandbox.subprocess.run", side_effect=fake_run
+        ), mock.patch.object(
+            sandbox_module.Sandbox, "_watch_profile", watch_with_fake_sleep
+        ):
             with self.assertRaises(SandboxError) as caught:
-                sandbox.run(
-                    [
-                        sys.executable,
-                        "-c",
-                        "import time; time.sleep(2); print('done')",
-                    ],
-                    timeout=30,
-                )
-        finally:
-            thread.join(timeout=10)
+                sandbox.run([sys.executable, "-c", "pass"], timeout=30)
         self.assertIn("integrity", str(caught.exception))
 
     def test_concurrent_poison_campaign_cannot_weaken_a_racing_launch(self):
