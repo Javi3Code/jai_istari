@@ -12,6 +12,13 @@ and it never changes an allow/deny verdict. The binary is operator-configured vi
 (both read at call time, strictly validated); the harness never searches PATH or
 the home directory, and unconfigured or invalid values degrade to an explicit
 skip.
+
+Threading boundary (F3/R4-A3): the scanner bridges apply resource limits through
+a ``preexec_fn`` hook, which per the Python subprocess documentation is not safe
+in multithreaded contexts — the fork can deadlock in the child between fork and
+exec. These bridges must therefore be called from the single-threaded pipeline;
+if scanners are ever invoked from threads, a spawn-safe mechanism must replace
+``preexec_fn`` before threading arrives.
 """
 
 from __future__ import annotations
@@ -20,17 +27,24 @@ import hashlib
 import json
 import os
 import re
-import resource
 import signal
 import subprocess
 import sys
 import tarfile
+import time
 import tomllib
 import urllib.parse
 import urllib.request
 from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
+
+try:  # F4/R3-resource-import-portability: the Unix-only resource module is
+    # optional; without it this module stays importable and the scanner
+    # limits degrade to a recorded NOT applied (see _apply_scanner_limits).
+    import resource
+except ImportError:  # pragma: no cover - platform-dependent
+    resource = None  # type: ignore[assignment]
 
 from .models import Candidate, PhaseResult, PipelineContext, json_safe
 from .phases import PHASES
@@ -1890,7 +1904,7 @@ SCANNER_MAX_CONFIG_KEYS = 8
 SCANNER_MAX_CONFIG_KEY_CHARS = 64
 
 
-def _apply_scanner_limits() -> None:
+def _apply_scanner_limits() -> dict:
     """preexec hook: bound a scanner child's CPU, address space and file size.
 
     Best effort: a limit the host kernel refuses to lower (macOS rejects a
@@ -1901,19 +1915,51 @@ def _apply_scanner_limits() -> None:
     per-user process cap below the host's current process count would make
     every scanner crash instead of run. Runaway behavior stays bounded by the
     CPU limit, the wall-clock timeout and the process-group SIGKILL.
+
+    Returns a per-limit outcome map (the preexec hook's return value is
+    ignored by subprocess; tests call it directly to observe the record).
+    When the platform has no ``resource`` module (F4), every limit is
+    recorded as NOT applied.
+
+    Threading boundary (F3/R4-A3): ``preexec_fn`` is not safe in
+    multithreaded contexts — the fork can deadlock in the child between
+    fork and exec. This bridge must be called from the single-threaded
+    pipeline; if scanners are ever invoked from threads, a spawn-safe
+    mechanism must replace ``preexec_fn`` first.
     """
-    targets = (
-        (resource.RLIMIT_CPU, SCANNER_CPU_SECONDS),
-        (resource.RLIMIT_AS, SCANNER_ADDRESS_SPACE_BYTES),
-        (resource.RLIMIT_FSIZE, SCANNER_FILE_SIZE_BYTES),
-    )
-    for limit, value in targets:
+    if resource is None:
+        return {
+            name: {
+                "applied": False,
+                "status": "NOT applied",
+                "error": "resource module unavailable on this platform",
+            }
+            for name in ("cpu", "address_space", "file_size")
+        }
+    outcomes: dict = {}
+    for name, limit, value in (
+        ("cpu", resource.RLIMIT_CPU, SCANNER_CPU_SECONDS),
+        ("address_space", resource.RLIMIT_AS, SCANNER_ADDRESS_SPACE_BYTES),
+        ("file_size", resource.RLIMIT_FSIZE, SCANNER_FILE_SIZE_BYTES),
+    ):
         try:
             _soft, hard = resource.getrlimit(limit)
             target = value if hard == resource.RLIM_INFINITY else min(value, hard)
             resource.setrlimit(limit, (target, target))
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
+            outcomes[name] = {
+                "applied": False,
+                "status": "NOT applied",
+                "value": value,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
             continue
+        outcomes[name] = {
+            "applied": True,
+            "status": "applied",
+            "value": target,
+        }
+    return outcomes
 
 
 def _scanner_limits_preexec() -> Callable[[], None]:
@@ -2270,6 +2316,23 @@ def _kill_scanner_process_group(process: subprocess.Popen) -> None:
         pass
 
 
+def _bounded_reap(process: subprocess.Popen, timeout: float = 2.0) -> bool:
+    """Bounded wait/reap of a killed scanner child; True when reaped.
+
+    F2/R4-A2: after the process-group SIGKILL and the grace-period
+    communicate, a scanner stuck in uninterruptible sleep can remain
+    unreaped (zombie). Polls the child with a bounded deadline instead of
+    blocking forever; the caller records the outcome honestly in the
+    failure evidence, never silently.
+    """
+    deadline = time.monotonic() + timeout
+    while process.poll() is None:
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
 def _run_govulncheck_subprocess(
     argv: list[str], *, env: dict[str, str], cwd: str, timeout: float
 ) -> CommandResult:
@@ -2295,17 +2358,26 @@ def _run_govulncheck_subprocess(
         stdout, stderr = process.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         _kill_scanner_process_group(process)
+        reaped = False
         try:
             stdout, stderr = process.communicate(timeout=5)
+            reaped = True
         except subprocess.TimeoutExpired:
+            # F2/R4-A2: the grace period expired — bounded reap instead of
+            # leaving a zombie silently behind.
             stdout, stderr = "", ""
-        return CommandResult(
+            reaped = _bounded_reap(process)
+        outcome = CommandResult(
             argv=list(argv),
             exit_code=None,
             stdout=stdout or "",
             stderr=stderr or "",
             timed_out=True,
         )
+        # Record the reap outcome honestly (additive attribute; the failure
+        # dict built by govulncheck_advisory carries it into evidence).
+        outcome.reaped = reaped
+        return outcome
     return CommandResult(
         argv=list(argv),
         exit_code=process.returncode,
@@ -2434,7 +2506,11 @@ def govulncheck_advisory(
         # Failure-mode behavior (A3/S3): a hung, killed or crashed scanner is
         # a recorded failure, never a clean result.
         if timed_out:
-            failure = {"kind": "timeout", "timeout_seconds": timeout}
+            failure = {
+                "kind": "timeout",
+                "timeout_seconds": timeout,
+                "reaped": bool(getattr(outcome, "reaped", False)),
+            }
         elif isinstance(exit_code, int) and exit_code < 0:
             failure = {"kind": "killed", "signal": -exit_code}
         else:

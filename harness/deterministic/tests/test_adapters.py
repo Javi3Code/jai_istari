@@ -1,6 +1,7 @@
 """Behavior tests for the real phase adapters (no network, no external binaries)."""
 
 import hashlib
+import importlib
 import io
 import json
 import os
@@ -1877,6 +1878,35 @@ class TestAnalyzerProcessHardening(unittest.TestCase):
         self.assertNotIn("findings", result)
         self.assertEqual(result["failure"]["kind"], "timeout")
 
+    def test_hung_scanner_timeout_reaps_or_records_honestly(self):
+        # F2/R4-A2: after the timeout kill the scanner must be reaped — or
+        # the non-reap recorded honestly in the failure dict, never silently.
+        pid_file = self.base / "scanner.pid"
+        binary = self.base / "bin" / "govulncheck"
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        binary.write_text(
+            f"#!/bin/sh\necho $$ > '{pid_file}'\nsleep 60\n", encoding="utf-8"
+        )
+        binary.chmod(0o755)
+        result = adapters.govulncheck_advisory(
+            self.root, binary=str(binary), db_dir=str(self.db), timeout=1
+        )
+        self.assertEqual(result["status"], "skipped")
+        self.assertIs(result["executed"], False)
+        self.assertEqual(result["failure"]["kind"], "timeout")
+        self.assertIn("reaped", result["failure"])
+        scanner_pid = int(pid_file.read_text().strip())
+        try:
+            os.waitpid(scanner_pid, os.WNOHANG)
+        except ChildProcessError:
+            # The harness already reaped the scanner: no zombie left.
+            self.assertTrue(result["failure"]["reaped"])
+        else:
+            # Not reaped by the harness: the failure dict must say so.
+            self.assertFalse(result["failure"]["reaped"])
+            # Reap it here so this test leaves no zombie behind.
+            os.waitpid(scanner_pid, 0)
+
     def test_killed_scanner_is_failure_never_clean(self):
         binary = self._script_binary(
             "govulncheck",
@@ -2713,6 +2743,42 @@ class TestBuildSandboxAdapter(unittest.TestCase):
             self.assertFalse(result.passed)
             self.assertEqual(result.condition, "Unprivileged")
             self.assertIn("error", result.evidence)
+
+
+class GuardedResourceImportTests(unittest.TestCase):
+    """F4/R3-resource-import-portability: the Unix-only ``resource`` module is
+    imported defensively. On a platform without it the module stays
+    importable and the scanner limits degrade to a recorded NOT applied."""
+
+    def test_module_stays_importable_without_resource(self):
+        real_import = __import__
+
+        def guarded_import(name, *args, **kwargs):
+            if name == "resource":
+                raise ImportError("simulated platform without the resource module")
+            return real_import(name, *args, **kwargs)
+
+        try:
+            with mock.patch("builtins.__import__", side_effect=guarded_import):
+                reloaded = importlib.reload(adapters)
+                self.assertIsNone(reloaded.resource)
+                # The public surface is intact after the guarded import.
+                self.assertTrue(callable(reloaded.govulncheck_advisory))
+                self.assertTrue(callable(reloaded.adapter_static_scan))
+        finally:
+            # Restore the real module state for the other tests.
+            importlib.reload(adapters)
+
+    def test_scanner_limits_degrade_to_recorded_not_applied(self):
+        with mock.patch.object(adapters, "resource", None):
+            outcomes = adapters._apply_scanner_limits()
+        self.assertEqual(
+            sorted(outcomes), ["address_space", "cpu", "file_size"]
+        )
+        for outcome in outcomes.values():
+            self.assertFalse(outcome["applied"])
+            self.assertEqual(outcome["status"], "NOT applied")
+            self.assertIn("resource module", outcome["error"])
 
 
 if __name__ == "__main__":

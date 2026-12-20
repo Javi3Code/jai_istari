@@ -12,6 +12,13 @@ Gitleaks uses the vetted local ruleset in ``harness/gate/rules/gitleaks.toml`` �
 extends (``[extend] useDefault = true``) rather than replaces gitleaks' embedded default
 rules — and scans the directory without git, and Trivy runs with ``--skip-db-update``
 and ``--offline-scan``.
+
+Threading boundary (F3/R4-A3): the scanner bridges apply resource limits through a
+``preexec_fn`` hook, which per the Python subprocess documentation is not safe in
+multithreaded contexts — the fork can deadlock in the child between fork and exec.
+These bridges must therefore be called from the single-threaded pipeline; if scanners
+are ever invoked from threads, a spawn-safe mechanism must replace ``preexec_fn``
+before threading arrives.
 """
 
 from __future__ import annotations
@@ -19,15 +26,22 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import resource
 import shutil
 import signal
 import stat
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping
+
+try:  # F4/R3-resource-import-portability: the Unix-only resource module is
+    # optional; without it this module stays importable and the scanner
+    # limits degrade to a recorded NOT applied (see _apply_scanner_limits).
+    import resource
+except ImportError:  # pragma: no cover - platform-dependent
+    resource = None  # type: ignore[assignment]
 
 MAX_FINDINGS_PER_SCANNER = 200
 MAX_MESSAGE_CHARS = 200
@@ -93,7 +107,7 @@ class ScanResult:
     failure: dict | None = None
 
 
-def _apply_scanner_limits() -> None:
+def _apply_scanner_limits() -> dict:
     """preexec hook: bound a scanner child's CPU, address space and file size.
 
     Best effort: a limit the host kernel refuses to lower (macOS rejects a
@@ -104,19 +118,51 @@ def _apply_scanner_limits() -> None:
     process count would make every scanner crash instead of run. Runaway
     behavior stays bounded by the CPU limit, the wall-clock timeout and the
     process-group SIGKILL.
+
+    Returns a per-limit outcome map (the preexec hook's return value is
+    ignored by subprocess; tests call it directly to observe the record).
+    When the platform has no ``resource`` module (F4), every limit is
+    recorded as NOT applied.
+
+    Threading boundary (F3/R4-A3): ``preexec_fn`` is not safe in
+    multithreaded contexts — the fork can deadlock in the child between
+    fork and exec. This bridge must be called from the single-threaded
+    pipeline; if scanners are ever invoked from threads, a spawn-safe
+    mechanism must replace ``preexec_fn`` first.
     """
-    targets = (
-        (resource.RLIMIT_CPU, SCANNER_CPU_SECONDS),
-        (resource.RLIMIT_AS, SCANNER_ADDRESS_SPACE_BYTES),
-        (resource.RLIMIT_FSIZE, SCANNER_FILE_SIZE_BYTES),
-    )
-    for limit, value in targets:
+    if resource is None:
+        return {
+            name: {
+                "applied": False,
+                "status": "NOT applied",
+                "error": "resource module unavailable on this platform",
+            }
+            for name in ("cpu", "address_space", "file_size")
+        }
+    outcomes: dict = {}
+    for name, limit, value in (
+        ("cpu", resource.RLIMIT_CPU, SCANNER_CPU_SECONDS),
+        ("address_space", resource.RLIMIT_AS, SCANNER_ADDRESS_SPACE_BYTES),
+        ("file_size", resource.RLIMIT_FSIZE, SCANNER_FILE_SIZE_BYTES),
+    ):
         try:
             _soft, hard = resource.getrlimit(limit)
             target = value if hard == resource.RLIM_INFINITY else min(value, hard)
             resource.setrlimit(limit, (target, target))
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
+            outcomes[name] = {
+                "applied": False,
+                "status": "NOT applied",
+                "value": value,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
             continue
+        outcomes[name] = {
+            "applied": True,
+            "status": "applied",
+            "value": target,
+        }
+    return outcomes
 
 
 def _kill_process_group(process: subprocess.Popen) -> None:
@@ -135,6 +181,23 @@ def _kill_process_group(process: subprocess.Popen) -> None:
         process.kill()
     except OSError:
         pass
+
+
+def _bounded_reap(process: subprocess.Popen, timeout: float = 2.0) -> bool:
+    """Bounded wait/reap of a killed scanner child; True when reaped.
+
+    F2/R4-A1: after the process-group SIGKILL and the grace-period
+    communicate, a scanner stuck in uninterruptible sleep can remain
+    unreaped (zombie). Polls the child with a bounded deadline instead of
+    blocking forever; the caller records the outcome honestly in the
+    failure evidence, never silently.
+    """
+    deadline = time.monotonic() + timeout
+    while process.poll() is None:
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+    return True
 
 
 def _sha256_file(path: Path) -> str:
@@ -287,11 +350,18 @@ def _run(
         stdout, stderr = process.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         _kill_process_group(process)
+        reaped = False
         try:
             process.communicate(timeout=5)
+            reaped = True
         except subprocess.TimeoutExpired:
-            pass
-        raise subprocess.TimeoutExpired(cmd=argv, timeout=timeout)
+            # F2/R4-A1: the grace period expired — bounded reap instead of
+            # leaving a zombie silently behind.
+            reaped = _bounded_reap(process)
+        error = subprocess.TimeoutExpired(cmd=argv, timeout=timeout)
+        # Carry the reap outcome to the caller's failure dict.
+        error.reaped = reaped
+        raise error
     return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
 
 
@@ -466,7 +536,7 @@ def run_semgrep(
         ]
         try:
             completed = _run(argv, harness_env, timeout)
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as error:
             return ScanResult(
                 "semgrep",
                 True,
@@ -474,7 +544,11 @@ def run_semgrep(
                 [],
                 f"timed out after {timeout}s",
                 provenance=provenance,
-                failure={"kind": "timeout", "timeout_seconds": timeout},
+                failure={
+                    "kind": "timeout",
+                    "timeout_seconds": timeout,
+                    "reaped": bool(getattr(error, "reaped", False)),
+                },
             )
         except OSError as error:
             return ScanResult(
@@ -571,7 +645,7 @@ def run_gitleaks(
         ]
         try:
             completed = _run(argv, harness_env, timeout)
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as error:
             return ScanResult(
                 "gitleaks",
                 True,
@@ -579,7 +653,11 @@ def run_gitleaks(
                 [],
                 f"timed out after {timeout}s",
                 provenance=provenance,
-                failure={"kind": "timeout", "timeout_seconds": timeout},
+                failure={
+                    "kind": "timeout",
+                    "timeout_seconds": timeout,
+                    "reaped": bool(getattr(error, "reaped", False)),
+                },
             )
         except OSError as error:
             return ScanResult(
@@ -674,7 +752,7 @@ def run_trivy(
     ]
     try:
         completed = _run(argv, base_env, timeout)
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as error:
         return ScanResult(
             "trivy",
             True,
@@ -682,7 +760,11 @@ def run_trivy(
             [],
             f"timed out after {timeout}s",
             provenance=provenance,
-            failure={"kind": "timeout", "timeout_seconds": timeout},
+            failure={
+                "kind": "timeout",
+                "timeout_seconds": timeout,
+                "reaped": bool(getattr(error, "reaped", False)),
+            },
         )
     except OSError as error:
         return ScanResult(

@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import importlib
 import json
+import os
 import shutil
 import stat
 import tempfile
 import tomllib
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from harness.gate import GateEvidence, evaluate_gate
+from harness.gate import scanners as scanners_module
 from harness.gate.scanners import (
     MAX_FINDINGS_PER_SCANNER,
     ScanResult,
@@ -653,6 +657,39 @@ class ScannerProcessHardeningTests(unittest.TestCase):
             self.assertEqual(result.failure["timeout_seconds"], 1)
             self.assertIn("timed out", result.summary)
 
+    def test_hung_scanner_with_children_is_reaped_or_recorded(self):
+        # F2/R4-A1: after the timeout kill the scanner must be reaped — or
+        # the non-reap recorded honestly in the failure dict, never silently.
+        # A hung scanner that spawned children is the exact advisory shape.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            root = tmp_path / "repo"
+            root.mkdir()
+            env = self._env(tmp_path)
+            pid_file = tmp_path / "scanner.pid"
+            write_script(
+                tmp_path / "bin",
+                "semgrep",
+                f"/bin/sleep 60 &\necho $$ > '{pid_file}'\nwait\n",
+            )
+            result = run_semgrep(root, timeout=1, env=env)
+            self.assertTrue(result.available)
+            self.assertFalse(result.ok)
+            self.assertEqual(result.findings, [])
+            self.assertEqual(result.failure["kind"], "timeout")
+            self.assertIn("reaped", result.failure)
+            scanner_pid = int(pid_file.read_text().strip())
+            try:
+                os.waitpid(scanner_pid, os.WNOHANG)
+            except ChildProcessError:
+                # The harness already reaped the scanner: no zombie left.
+                self.assertTrue(result.failure["reaped"])
+            else:
+                # Not reaped by the harness: the failure dict must say so.
+                self.assertFalse(result.failure["reaped"])
+                # Reap it here so this test leaves no zombie behind.
+                os.waitpid(scanner_pid, 0)
+
     def test_killed_scanner_is_classified_failure_never_clean(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -779,6 +816,10 @@ class ScannerProcessHardeningTests(unittest.TestCase):
             # Gitleaks reports carry no version field: no self-reported identity.
             self.assertIsNone(result.provenance.get("scanner_reported"))
 
+    @unittest.skipIf(
+        hasattr(os, "geteuid") and os.geteuid() == 0,
+        "root bypasses file permissions: an execute-only file is still readable",
+    )
     def test_unhashable_binary_is_never_executed(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -1059,6 +1100,43 @@ class GitleaksRealBinaryTests(unittest.TestCase):
             )
             decision = evaluate_gate(evidence)
             self.assertTrue(decision.allow, decision.reasons)
+
+
+class GuardedResourceImportTests(unittest.TestCase):
+    """F4/R3-resource-import-portability: the Unix-only ``resource`` module is
+    imported defensively. On a platform without it the module stays
+    importable and the scanner limits degrade to a recorded NOT applied."""
+
+    def test_module_stays_importable_without_resource(self):
+        real_import = __import__
+
+        def guarded_import(name, *args, **kwargs):
+            if name == "resource":
+                raise ImportError("simulated platform without the resource module")
+            return real_import(name, *args, **kwargs)
+
+        try:
+            with mock.patch("builtins.__import__", side_effect=guarded_import):
+                reloaded = importlib.reload(scanners_module)
+                self.assertIsNone(reloaded.resource)
+                # The public surface is intact after the guarded import.
+                self.assertTrue(callable(reloaded.run_semgrep))
+                self.assertTrue(callable(reloaded.run_gitleaks))
+                self.assertTrue(callable(reloaded.run_trivy))
+        finally:
+            # Restore the real module state for the other tests.
+            importlib.reload(scanners_module)
+
+    def test_scanner_limits_degrade_to_recorded_not_applied(self):
+        with mock.patch.object(scanners_module, "resource", None):
+            outcomes = scanners_module._apply_scanner_limits()
+        self.assertEqual(
+            sorted(outcomes), ["address_space", "cpu", "file_size"]
+        )
+        for outcome in outcomes.values():
+            self.assertFalse(outcome["applied"])
+            self.assertEqual(outcome["status"], "NOT applied")
+            self.assertIn("resource module", outcome["error"])
 
 
 if __name__ == "__main__":
