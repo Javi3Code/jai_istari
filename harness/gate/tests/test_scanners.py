@@ -1392,11 +1392,14 @@ class LauncherFailureClassificationTests(unittest.TestCase):
     resource-None degradation must not regress into a launcher failure
     (R1-resource-none-failclosed), a launcher that dies before writing any
     protocol file must fail closed instead of surfacing as the scanner's own
-    exit code (R3-launcher-death-surfaced-as-child-exit), the exec-failure
+    exit code (R3-launcher-death-surfaced-as-child-exit), a scanner that ran
+    and exited non-zero flows through when only the best-effort "launched"
+    status write failed (R4-LAUNCHED-STATUS-BEST-EFFORT), the exec-failure
     and usage-error classifications are pinned end to end
     (R3-untested-exec-failure-classification-in-parents), and a caller-
-    supplied PYTHONPATH is preserved when safe
-    (R4-SCRUBBED-ENV-PYTHONPATH-DROPPED)."""
+    supplied PYTHONPATH is preserved only when the repository root is its
+    first entry (R4-SCRUBBED-ENV-PYTHONPATH-DROPPED,
+    R4-PYTHONPATH-FIRST-ENTRY)."""
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -1507,6 +1510,59 @@ class LauncherFailureClassificationTests(unittest.TestCase):
         self.assertEqual(result.failure["kind"], "crash")
         self.assertEqual(result.failure["exit_code"], 7)
 
+    # R4-LAUNCHED-STATUS-BEST-EFFORT: the protocol writes are best effort —
+    # a scanner that ran and exited non-zero flows through as its own result
+    # when only the final "launched" status write failed: the launcher-
+    # written outcomes file (written after the limits are applied and before
+    # exec) is the positive evidence the launcher reached the launch stage,
+    # so the exit code is the scanner's own, never a runner_error.
+    def test_nonzero_child_exit_without_final_status_returns_child_result(self):
+        self._fake_semgrep()
+        outcomes = {
+            "cpu": {"applied": True, "status": "applied", "value": 120,
+                    "mandatory": True},
+            "file_size": {"applied": True, "status": "applied", "value": 1,
+                          "mandatory": True},
+            "address_space": {"applied": False, "status": "NOT applied",
+                              "value": 1, "error": "refused",
+                              "mandatory": False},
+        }
+        with mock.patch(
+            "subprocess.Popen",
+            side_effect=self._fake_popen(
+                7,
+                protocol={"outcomes": outcomes},  # status deliberately absent
+            ),
+        ):
+            result = run_semgrep(self.root, timeout=60, env=self._env())
+        self.assertFalse(result.ok)
+        self.assertEqual(result.failure["kind"], "crash")
+        self.assertEqual(result.failure["exit_code"], 7)
+
+    def test_nonzero_child_exit_with_startup_marker_and_outcomes_returns_child_result(self):
+        # Boundary mirror of the preserved mid-protocol death test: the
+        # startup marker WITHOUT launcher-written outcomes is launcher death;
+        # WITH the outcomes evidence the same non-zero exit is the scanner's
+        # own — the final status write failed, the launcher did not die
+        # before exec.
+        self._fake_semgrep()
+        outcomes = {
+            "cpu": {"applied": True, "status": "applied", "value": 120,
+                    "mandatory": True},
+        }
+        with mock.patch(
+            "subprocess.Popen",
+            side_effect=self._fake_popen(
+                3,
+                protocol={"status": {"state": "startup"},
+                          "outcomes": outcomes},
+            ),
+        ):
+            result = run_semgrep(self.root, timeout=60, env=self._env())
+        self.assertFalse(result.ok)
+        self.assertEqual(result.failure["kind"], "crash")
+        self.assertEqual(result.failure["exit_code"], 3)
+
     # R3-untested-exec-failure-classification-in-parents: the exec_failed
     # and usage_error launcher statuses are classified as runner_error
     # end to end, through the public run_semgrep interface.
@@ -1585,6 +1641,38 @@ class LauncherFailureClassificationTests(unittest.TestCase):
         # launcher module: the repo-root default + pop is kept (fail safe).
         launcher_env, pop_env = scanners_module._launcher_env(
             {"PYTHONPATH": "/somewhere/else"}
+        )
+        self.assertEqual(
+            launcher_env["PYTHONPATH"], scanners_module._REPO_ROOT
+        )
+        self.assertIn("PYTHONPATH", pop_env)
+
+    def test_launcher_env_drops_caller_pythonpath_with_entries_before_repo_root(self):
+        # R4-PYTHONPATH-FIRST-ENTRY: a caller PYTHONPATH whose repository
+        # root is NOT the first entry is unsafe to pass through:
+        # PYTHONPATH is searched in order, so any entry preceding the
+        # repository root shadows the launcher module (and every other
+        # PYTHONPATH import the launcher and the scanner make) — a
+        # caller-controlled directory earlier in the list could resolve
+        # harness.deterministic.rlaunch to its own code. The repo-root
+        # default + pop is kept (fail safe) even though the repository root
+        # appears somewhere in the list.
+        caller = "/caller/lib" + os.pathsep + str(scanners_module._REPO_ROOT)
+        launcher_env, pop_env = scanners_module._launcher_env(
+            {"PYTHONPATH": caller}
+        )
+        self.assertEqual(
+            launcher_env["PYTHONPATH"], scanners_module._REPO_ROOT
+        )
+        self.assertIn("PYTHONPATH", pop_env)
+
+    def test_launcher_env_drops_caller_pythonpath_with_empty_leading_entry(self):
+        # Boundary: an empty leading PYTHONPATH entry means the cwd, which
+        # can shadow the launcher module just like any other earlier entry:
+        # the pass-through is unsafe, the repo-root default + pop is kept.
+        caller = os.pathsep + str(scanners_module._REPO_ROOT)
+        launcher_env, pop_env = scanners_module._launcher_env(
+            {"PYTHONPATH": caller}
         )
         self.assertEqual(
             launcher_env["PYTHONPATH"], scanners_module._REPO_ROOT

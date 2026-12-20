@@ -527,15 +527,20 @@ def _launcher_env(env: Mapping[str, str]) -> tuple[dict[str, str], list[str]]:
     function had to add it) so the launcher removes them before exec: the
     scanner sees exactly ``env``.
 
-    R4-SCRUBBED-ENV-PYTHONPATH-DROPPED: a caller-supplied ``PYTHONPATH`` that
-    reached the scanner at baseline is preserved — passed through in the
-    launch env and NOT popped — but only when it is safe for the launcher's
-    own import: the repository root must already be one of its entries
-    (otherwise the launcher module could not resolve and the pass-through
-    would break the launch). When the caller did not set one (or the
-    pass-through would be unsafe), the repo-root default + pop is kept.
-    The runtime-injected scrub (``__CF_USER_TEXT_ENCODING``) is unaffected:
-    the launcher removes it before exec in every case.
+    R4-SCRUBBED-ENV-PYTHONPATH-DROPPED, corrected by
+    R4-PYTHONPATH-FIRST-ENTRY: a caller-supplied ``PYTHONPATH`` that reached
+    the scanner at baseline is preserved — passed through in the launch env
+    and NOT popped — but only when it is safe for the launcher's own import:
+    the repository root must be its FIRST entry. A root merely present
+    somewhere in the list is not safe: PYTHONPATH is searched in order, so
+    any entry preceding the repository root (including an empty leading
+    entry, which means the cwd) shadows the launcher module — and every
+    other PYTHONPATH import the launcher and the scanner make — and could
+    resolve ``harness.deterministic.rlaunch`` to caller-controlled code.
+    When the caller did not set one, or the repository root is not the first
+    entry, the repo-root default + pop is kept. The runtime-injected scrub
+    (``__CF_USER_TEXT_ENCODING``) is unaffected: the launcher removes it
+    before exec in every case.
     """
     launcher_env = dict(env)
     pop_env: list[str] = []
@@ -546,14 +551,18 @@ def _launcher_env(env: Mapping[str, str]) -> tuple[dict[str, str], list[str]]:
         # launcher removes it before exec (the scanner sees exactly env).
         pop_env.append("PYTHONPATH")
         launcher_env["PYTHONPATH"] = _REPO_ROOT
-    elif _REPO_ROOT not in caller_pythonpath.split(os.pathsep):
-        # A caller PYTHONPATH without the repository root cannot resolve the
-        # launcher module: keep the fail-safe repo-root default + pop.
+    elif caller_pythonpath.split(os.pathsep)[0] != _REPO_ROOT:
+        # A caller PYTHONPATH whose first entry is not the repository root
+        # cannot resolve the launcher module safely: every entry before the
+        # repository root (including an empty leading entry, which means the
+        # cwd) shadows the launcher import and the scanner's own imports.
+        # Keep the fail-safe repo-root default + pop.
         pop_env.append("PYTHONPATH")
         launcher_env["PYTHONPATH"] = _REPO_ROOT
-    # else: the caller's PYTHONPATH already contains the repository root —
-    # pass it through unchanged (not popped): the launcher resolves via it
-    # and the scanner sees the caller-supplied value, as at baseline.
+    # else: the repository root is the caller's first PYTHONPATH entry —
+    # nothing precedes it to shadow the launcher import: pass the list
+    # through unchanged (not popped); the launcher resolves via it and the
+    # scanner sees the caller-supplied value, as at baseline.
     if "PYTHONDONTWRITEBYTECODE" not in launcher_env:
         launcher_env["PYTHONDONTWRITEBYTECODE"] = "1"
         pop_env.append("PYTHONDONTWRITEBYTECODE")
@@ -578,8 +587,29 @@ def _read_launcher_status(status_path: Path) -> dict | None:
     return data
 
 
+def _launcher_wrote_outcomes(outcomes_path: Path) -> bool:
+    """True when the outcomes file holds a launcher-written protocol map.
+
+    The launcher writes the outcomes file after applying the limits and
+    before exec'ing the target — the one protocol write that proves the
+    launcher reached the launch stage. The parent pre-creates an empty file
+    for it, so the evidence is a valid JSON document: the empty pre-created
+    file, or a write truncated by a launcher death mid-write, does not
+    parse. A valid map (even an empty one) means the limits were applied
+    and the launch proceeded: a later best-effort protocol write (the final
+    status) may have failed without the launcher dying, and a non-zero exit
+    code is then the target's own, never a launcher failure.
+    """
+    try:
+        data = json.loads(outcomes_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, dict)
+
+
 def _raise_launcher_failure(
-    outcomes: dict, status_path: Path, returncode: int | None
+    outcomes: dict, outcomes_path: Path, status_path: Path,
+    returncode: int | None,
 ) -> None:
     """Fail closed on positive evidence that the launcher did not reach the scanner.
 
@@ -591,17 +621,25 @@ def _raise_launcher_failure(
     raised as an OSError carrying the limit evidence, which callers record as
     a failure, never as a clean result.
 
-    R3-launcher-death-surfaced-as-child-exit: a launcher that died before
-    reporting a final protocol state — no status file, or a non-final state
-    such as the startup marker — AND exited non-zero never reached the
-    scanner, so its exit code is the launcher's own and is never trusted as
-    the scanner's: fail closed with a clear message. Exit code 0 is the one
-    exception: the launcher has no path that exits 0 except ``os.execv`` (the
-    process image becomes the target), so exit code 0 is positive evidence
-    the scanner ran — a missing or non-final protocol state at exit code 0 is
-    a best-effort protocol-write gap, not launcher death, and the scanner
-    result flows through. A ``launched`` status means the scanner ran and its
-    exit code, stdout and stderr flow through unchanged.
+    R3-launcher-death-surfaced-as-child-exit, corrected by
+    R4-LAUNCHED-STATUS-BEST-EFFORT: a launcher that died before reporting a
+    final protocol state — no status file, or a non-final state such as the
+    startup marker — AND exited non-zero is launcher death only when the
+    protocol shows it never reached the launch stage. The launcher writes
+    the outcomes file after applying the limits and before exec, so
+    launcher-written outcomes evidence (a valid JSON map; the empty
+    pre-created file does not parse) proves the scanner ran and a non-zero
+    exit is the scanner's own result — it flows through even when the
+    best-effort "launched" status write failed. Without that evidence the
+    launcher died before the launch stage: its exit code is never trusted
+    as the scanner's — fail closed with a clear message. Exit code 0 is the
+    one unconditional exception: the launcher has no path that exits 0
+    except ``os.execv`` (the process image becomes the target), so exit
+    code 0 is positive evidence the scanner ran — a missing or non-final
+    protocol state at exit code 0 is a best-effort protocol-write gap, not
+    launcher death, and the scanner result flows through. A ``launched``
+    status means the scanner ran and its exit code, stdout and stderr flow
+    through unchanged.
     """
     status = _read_launcher_status(status_path)
     state = status.get("state") if status is not None else None
@@ -638,23 +676,30 @@ def _raise_launcher_failure(
         detail = (status or {}).get("error") or state
         raise OSError(f"scanner launcher failed before launch: {detail}")
     if state != _RLAUNCH_STATE_LAUNCHED and returncode != 0:
-        # R3-launcher-death-surfaced-as-child-exit: no final protocol state
-        # (the launcher died before writing any protocol file, or died
-        # mid-protocol after the startup marker, or never started) AND a
-        # non-zero exit code: the launcher has no path that exits 0 except
+        # R3-launcher-death-surfaced-as-child-exit, corrected by
+        # R4-LAUNCHED-STATUS-BEST-EFFORT: protocol writes are best effort,
+        # so a missing or non-final state alone does not prove the scanner
+        # never ran — the launcher has no path that exits 0 except
         # ``os.execv`` (the process image becomes the target), so every
-        # launcher-side outcome is non-zero — the reserved codes, 1 on an
-        # unexpected exception, or a negative signal code. The exit code is
-        # the launcher's own, never the scanner's: fail closed. Exit code 0
-        # is the one code that can only be the scanner's own, so a missing
-        # or non-final protocol state at exit code 0 is a best-effort
-        # protocol-write gap, not launcher death: the scanner result flows
-        # through.
-        raise OSError(
-            "scanner launcher died before reporting a launch state "
-            f"(exit code {returncode}); the scanner's exit code cannot be "
-            "trusted"
-        )
+        # launcher-side outcome is non-zero, but so is the scanner's own
+        # exit. The outcomes file is the discriminator: the launcher writes
+        # it after applying the limits and before exec, so launcher-written
+        # outcomes evidence proves the launcher reached the launch stage and
+        # the scanner ran — a non-zero exit is then the scanner's own result
+        # and flows through even when the best-effort "launched" status
+        # write failed. Without that evidence (the empty pre-created file,
+        # or a write truncated by a death mid-protocol) the launcher died
+        # before the launch stage: the exit code is the launcher's own,
+        # never the scanner's — fail closed. Exit code 0 is the one code
+        # that can only be the scanner's own, so a missing or non-final
+        # protocol state at exit code 0 is a best-effort protocol-write
+        # gap, not launcher death: the scanner result flows through.
+        if not _launcher_wrote_outcomes(outcomes_path):
+            raise OSError(
+                "scanner launcher died before reporting a launch state "
+                f"(exit code {returncode}); the scanner's exit code cannot be "
+                "trusted"
+            )
 
 
 def _run(
@@ -759,7 +804,9 @@ def _run(
             # launcher protocol to classify; the resource-None degradation
             # path launches directly and its recorded outcomes are the
             # degradation, never a refusal.
-            _raise_launcher_failure(outcomes, status_path, process.returncode)
+            _raise_launcher_failure(
+                outcomes, outcomes_path, status_path, process.returncode
+            )
         completed = subprocess.CompletedProcess(
             argv, process.returncode, stdout, stderr
         )

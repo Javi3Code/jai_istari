@@ -2404,12 +2404,13 @@ class OtoolDependencyParsingTests(unittest.TestCase):
 
 class LauncherFailureClassificationTests(SandboxFixture):
     """T16 advisory findings on the sandbox native launch path: a launcher
-    that dies before reporting a final protocol state fails closed instead
-    of surfacing as the child's exit code
-    (R3-launcher-death-surfaced-as-child-exit), the resource-None degradation
-    launches without limits (R3-missing-resource-degradation-in-launcher-
-    spec), and the exec-failure / usage-error / refusal-unverifiable
-    classifications are pinned end to end."""
+    that dies before writing the outcomes evidence fails closed instead of
+    surfacing as the child's exit code (R3-launcher-death-surfaced-as-child-
+    exit, corrected by R4-LAUNCHED-STATUS-BEST-EFFORT: a child that ran
+    flows through when only the best-effort "launched" status write failed),
+    the resource-None degradation launches without limits (R3-missing-
+    resource-degradation-in-launcher-spec), and the exec-failure / usage-
+    error / refusal-unverifiable classifications are pinned end to end."""
 
     @staticmethod
     def _fake_run(returncode, stdout="", stderr="", protocol=None):
@@ -2502,6 +2503,57 @@ class LauncherFailureClassificationTests(SandboxFixture):
             result = sandbox.run([sys.executable, "-c", "pass"], timeout=30)
         self.assertEqual(result.exit_code, 7)
         self.assertEqual(result.stdout, "out")
+
+    @unittest.skipUnless(sys.platform == "darwin", "Seatbelt sandbox is macOS-only")
+    def test_nonzero_child_exit_without_final_status_returns_child_result(self):
+        # R4-LAUNCHED-STATUS-BEST-EFFORT: the protocol writes are best
+        # effort — a sandboxed child that ran and exited non-zero flows
+        # through as its own result when only the final "launched" status
+        # write failed: the launcher-written outcomes file (written after
+        # the limits are applied and before exec) is the positive evidence
+        # the launcher reached the launch stage, so the exit code is the
+        # child's own, never a launcher-death SandboxError.
+        sandbox = self.make_sandbox()
+        outcomes = {
+            "cpu": {"applied": True, "status": "applied", "value": 30,
+                    "mandatory": True},
+            "file_size": {"applied": True, "status": "applied", "value": 1,
+                          "mandatory": True},
+            "nproc": {"applied": True, "status": "applied", "value": 256,
+                      "mandatory": True},
+        }
+        with mock.patch(
+            "harness.deterministic.sandbox.subprocess.run",
+            side_effect=self._fake_run(
+                5, stdout="child-out", protocol={"outcomes": outcomes}
+            ),
+        ):
+            result = sandbox.run([sys.executable, "-c", "pass"], timeout=30)
+        self.assertEqual(result.exit_code, 5)
+        self.assertEqual(result.stdout, "child-out")
+
+    @unittest.skipUnless(sys.platform == "darwin", "Seatbelt sandbox is macOS-only")
+    def test_nonzero_child_exit_with_startup_marker_and_outcomes_returns_child_result(self):
+        # Boundary mirror of the preserved mid-protocol death test: the
+        # startup marker WITHOUT launcher-written outcomes is launcher death;
+        # WITH the outcomes evidence the same non-zero exit is the child's
+        # own — the final status write failed, the launcher did not die
+        # before exec.
+        sandbox = self.make_sandbox()
+        outcomes = {
+            "cpu": {"applied": True, "status": "applied", "value": 30,
+                    "mandatory": True},
+        }
+        with mock.patch(
+            "harness.deterministic.sandbox.subprocess.run",
+            side_effect=self._fake_run(
+                4,
+                protocol={"status": {"state": "startup"},
+                          "outcomes": outcomes},
+            ),
+        ):
+            result = sandbox.run([sys.executable, "-c", "pass"], timeout=30)
+        self.assertEqual(result.exit_code, 4)
 
     @unittest.skipUnless(sys.platform == "darwin", "Seatbelt sandbox is macOS-only")
     def test_exec_failed_status_is_classified_as_launch_failure(self):
