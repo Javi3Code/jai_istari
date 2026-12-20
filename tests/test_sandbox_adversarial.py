@@ -19,6 +19,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from harness.deterministic.sandbox import (
     SANDBOX_EXEC,
@@ -169,23 +170,38 @@ class TestProfilePersistenceRace(SandboxFixture):
 
         escape_target = Path(tempfile.gettempdir()) / "adversarial-poison-escape.txt"
         self.addCleanup(_unlink_quietly, escape_target)
-        second = sandbox.run(
-            [
-                sys.executable,
-                "-c",
-                f"open({str(escape_target)!r}, 'w').write('escaped')",
-            ],
-            timeout=30,
-        )
         # The next run must not be weakened: it launches with a fresh unique
         # per-launch profile, so the untouched canonical path is irrelevant.
+        # F5: the per-launch file is removed once the launch is verified, so
+        # capture its state at launch time (while it exists).
+        used_state = {}
+        real_run = subprocess.run
+
+        def capture_then_run(*args, **kwargs):
+            used = sandbox.profile_path
+            used_state["path"] = used
+            used_state["bytes"] = used.read_bytes()
+            used_state["mode"] = stat.S_IMODE(used.stat().st_mode)
+            return real_run(*args, **kwargs)
+
+        with mock.patch(
+            "harness.deterministic.sandbox.subprocess.run",
+            side_effect=capture_then_run,
+        ):
+            second = sandbox.run(
+                [
+                    sys.executable,
+                    "-c",
+                    f"open({str(escape_target)!r}, 'w').write('escaped')",
+                ],
+                timeout=30,
+            )
         self.assertNotEqual(second.exit_code, 0)
         self.assertIn("Operation not permitted", second.stderr)
         self.assertFalse(escape_target.exists())
-        used = sandbox.profile_path
-        self.assertNotEqual(used, canonical)
-        self.assertEqual(used.read_bytes(), before)
-        self.assertEqual(stat.S_IMODE(used.stat().st_mode), 0o444)
+        self.assertNotEqual(used_state["path"], canonical)
+        self.assertEqual(used_state["bytes"], before)
+        self.assertEqual(used_state["mode"], 0o444)
 
     def test_poisoned_profile_does_not_affect_a_fresh_instance(self):
         poisoned = self.make_sandbox()
@@ -303,15 +319,31 @@ class TestProfilePersistenceRace(SandboxFixture):
 
         poisoner = threading.Thread(target=poison_campaign, daemon=True)
         poisoner.start()
+        # F5: the per-launch file is removed once the launch is verified, so
+        # capture its state at launch time (while it exists).
+        used_state = {}
+        real_run = subprocess.run
+
+        def capture_then_run(*args, **kwargs):
+            used = sandbox.profile_path
+            used_state["path"] = used
+            used_state["text"] = used.read_text(encoding="utf-8")
+            used_state["mode"] = stat.S_IMODE(used.stat().st_mode)
+            return real_run(*args, **kwargs)
+
         try:
-            result = sandbox.run(
-                [
-                    sys.executable,
-                    "-c",
-                    f"open({str(escape_target)!r}, 'w').write('escaped')",
-                ],
-                timeout=30,
-            )
+            with mock.patch(
+                "harness.deterministic.sandbox.subprocess.run",
+                side_effect=capture_then_run,
+            ):
+                result = sandbox.run(
+                    [
+                        sys.executable,
+                        "-c",
+                        f"open({str(escape_target)!r}, 'w').write('escaped')",
+                    ],
+                    timeout=30,
+                )
         finally:
             stop.set()
             poisoner.join(timeout=10)
@@ -325,10 +357,9 @@ class TestProfilePersistenceRace(SandboxFixture):
         self.assertFalse(escape_target.exists())
         # The profile the launch actually used is a fresh unique file with
         # the canonical text at mode 0444, untouched by the campaign.
-        used = sandbox.profile_path
-        self.assertNotEqual(used, canonical)
-        self.assertEqual(used.read_text(encoding="utf-8"), sandbox.profile_text)
-        self.assertEqual(stat.S_IMODE(used.stat().st_mode), 0o444)
+        self.assertNotEqual(used_state["path"], canonical)
+        self.assertEqual(used_state["text"], sandbox.profile_text)
+        self.assertEqual(used_state["mode"], 0o444)
         # The canonical path the campaign hammered is poisoned, but it is
         # never used for a launch.
         self.assertNotEqual(
@@ -524,13 +555,30 @@ class TestProfileQuoting(SandboxFixture):
         self.assertIn("Operation not permitted", result.stderr)
         self.assertEqual(canonical.read_bytes(), before)
         # Any subsequent run launches with a fresh canonical per-launch
-        # profile; the untouched canonical path is never weakened.
-        follow_up = sandbox.run([sys.executable, "-c", "print('ok')"], timeout=30)
+        # profile; the untouched canonical path is never weakened. F5: the
+        # per-launch file is removed once the launch is verified, so capture
+        # its state at launch time (while it exists).
+        used_state = {}
+        real_run = subprocess.run
+
+        def capture_then_run(*args, **kwargs):
+            used = sandbox.profile_path
+            used_state["path"] = used
+            used_state["bytes"] = used.read_bytes()
+            used_state["mode"] = stat.S_IMODE(used.stat().st_mode)
+            return real_run(*args, **kwargs)
+
+        with mock.patch(
+            "harness.deterministic.sandbox.subprocess.run",
+            side_effect=capture_then_run,
+        ):
+            follow_up = sandbox.run(
+                [sys.executable, "-c", "print('ok')"], timeout=30
+            )
         self.assertEqual(follow_up.exit_code, 0, msg=follow_up.stderr)
-        used = sandbox.profile_path
-        self.assertNotEqual(used, canonical)
-        self.assertEqual(used.read_bytes(), before)
-        self.assertEqual(stat.S_IMODE(used.stat().st_mode), 0o444)
+        self.assertNotEqual(used_state["path"], canonical)
+        self.assertEqual(used_state["bytes"], before)
+        self.assertEqual(used_state["mode"], 0o444)
 
 
 @unittest.skipUnless(sys.platform == "darwin", DARWIN_ONLY)

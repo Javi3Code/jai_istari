@@ -240,8 +240,20 @@ class TestSandboxCommand(SandboxFixture):
         completed = subprocess.CompletedProcess(
             args=["x"], returncode=0, stdout="out", stderr="err"
         )
+        # F5: the per-launch profile file is removed once the launch is
+        # verified, so capture its state at launch time (while it exists).
+        used_state = {}
+
+        def capture_run(*args, **kwargs):
+            used = sandbox.profile_path
+            used_state["path"] = used
+            used_state["text"] = used.read_text(encoding="utf-8")
+            used_state["mode"] = stat.S_IMODE(used.stat().st_mode)
+            return completed
+
         with mock.patch(
-            "harness.deterministic.sandbox.subprocess.run", return_value=completed
+            "harness.deterministic.sandbox.subprocess.run",
+            side_effect=capture_run,
         ) as runner:
             result = sandbox.run([sys.executable, "-m", "unittest"], timeout=7)
         args, kwargs = runner.call_args
@@ -262,10 +274,9 @@ class TestSandboxCommand(SandboxFixture):
         # F1: the launch used a fresh unique per-launch profile file, never
         # the canonical template path, and it carries the canonical text at
         # mode 0444.
-        used = sandbox.profile_path
-        self.assertNotEqual(used, canonical_before)
-        self.assertEqual(used.read_text(encoding="utf-8"), sandbox.profile_text)
-        self.assertEqual(stat.S_IMODE(used.stat().st_mode), 0o444)
+        self.assertNotEqual(used_state["path"], canonical_before)
+        self.assertEqual(used_state["text"], sandbox.profile_text)
+        self.assertEqual(used_state["mode"], 0o444)
 
     def test_each_launch_uses_a_fresh_unique_profile_file(self):
         # F1: every launch gets its own unique profile file (O_EXCL, 0444),
@@ -274,19 +285,31 @@ class TestSandboxCommand(SandboxFixture):
         completed = subprocess.CompletedProcess(
             args=["x"], returncode=0, stdout="", stderr=""
         )
-        used_paths = []
+        # F5: the per-launch files are removed once each launch is verified,
+        # so capture each launch profile's state at launch time.
+        used_states = []
+
+        def capture_run(*args, **kwargs):
+            used = sandbox.profile_path
+            used_states.append(
+                (
+                    used,
+                    used.read_text(encoding="utf-8"),
+                    stat.S_IMODE(used.stat().st_mode),
+                )
+            )
+            return completed
+
         with mock.patch(
-            "harness.deterministic.sandbox.subprocess.run", return_value=completed
+            "harness.deterministic.sandbox.subprocess.run",
+            side_effect=capture_run,
         ):
             sandbox.run([sys.executable, "-c", "pass"], timeout=7)
-            used_paths.append(sandbox.profile_path)
             sandbox.run([sys.executable, "-c", "pass"], timeout=7)
-            used_paths.append(sandbox.profile_path)
-        self.assertNotEqual(used_paths[0], used_paths[1])
-        for path in used_paths:
-            self.assertTrue(path.is_file())
-            self.assertEqual(path.read_text(encoding="utf-8"), sandbox.profile_text)
-            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o444)
+        self.assertNotEqual(used_states[0][0], used_states[1][0])
+        for _path, text, mode in used_states:
+            self.assertEqual(text, sandbox.profile_text)
+            self.assertEqual(mode, 0o444)
 
     def test_run_rejects_cwd_outside_scratch(self):
         sandbox = self.make_sandbox()

@@ -8,6 +8,8 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -554,6 +556,195 @@ class TestSandboxIsolationBehavior(SandboxFixture):
         # unittest reports results on stderr.
         self.assertIn("Ran 1 test", result.stderr)
         self.assertIn("OK", result.stderr)
+
+
+@unittest.skipUnless(sys.platform == "darwin", "Seatbelt sandbox is macOS-only")
+class TestSandboxProfileHygieneAndWatcher(SandboxFixture):
+    """F5 (resource hygiene) + F6 (watcher cost) through the public interface.
+
+    F5: the per-launch ``sandbox-<uuid>.sb`` file is removed once the launch
+    is verified (success, timeout, launch failure, integrity violation and
+    pre-launch integrity failure alike), so profile files never accumulate
+    across launches; ``destroy`` still removes the whole profile directory.
+    F6: the integrity watcher backs off instead of re-hashing every 10 ms for
+    the whole child lifetime, while the fail-closed invariant is unchanged:
+    a poison that lands during execution is still detected and the result is
+    discarded.
+    """
+
+    def _profile_files(self, sandbox):
+        return sorted(sandbox.profile_dir.glob("sandbox-*.sb"))
+
+    def test_per_launch_profile_file_is_removed_after_a_successful_run(self):
+        sandbox = self.make_sandbox()
+        result = sandbox.run([sys.executable, "-c", "print('ok')"], timeout=30)
+        self.assertEqual(result.exit_code, 0, msg=result.stderr)
+        self.assertEqual(self._profile_files(sandbox), [])
+
+    def test_per_launch_profile_file_is_removed_after_a_failed_run(self):
+        # Failure path: the launch profile is removed even when the child
+        # exits nonzero, so a failed launch leaves no accumulated file.
+        sandbox = self.make_sandbox()
+        result = sandbox.run(
+            [sys.executable, "-c", "import sys; sys.exit(3)"], timeout=30
+        )
+        self.assertEqual(result.exit_code, 3, msg=result.stderr)
+        self.assertEqual(self._profile_files(sandbox), [])
+
+    def test_per_launch_profile_file_is_removed_after_a_timeout(self):
+        sandbox = self.make_sandbox()
+        result = sandbox.run(
+            [sys.executable, "-c", "import time; time.sleep(5)"], timeout=1
+        )
+        self.assertTrue(result.timed_out)
+        self.assertEqual(self._profile_files(sandbox), [])
+
+    def test_per_launch_profile_file_is_removed_when_launch_fails(self):
+        # Failure path: an OSError from subprocess.run (launch failure) must
+        # not leave the per-launch profile file behind.
+        sandbox = self.make_sandbox()
+        with mock.patch(
+            "harness.deterministic.sandbox.subprocess.run",
+            side_effect=OSError("launch refused"),
+        ):
+            with self.assertRaises(SandboxError):
+                sandbox.run([sys.executable, "-c", "pass"], timeout=30)
+        self.assertEqual(self._profile_files(sandbox), [])
+
+    def test_per_launch_profile_file_is_removed_after_an_integrity_violation(self):
+        # Failure path: a poison that lands mid-execution fails the launch
+        # closed, and the poisoned per-launch file is removed, not left on
+        # disk for a later launch or inspection to trip over.
+        sandbox = self.make_sandbox()
+
+        def poison_later():
+            time.sleep(0.5)
+            path = sandbox.profile_path
+            try:
+                os.chmod(path, 0o644)
+                path.write_text(
+                    "(version 1)\n(allow default)\n", encoding="utf-8"
+                )
+            except OSError:
+                pass
+
+        thread = threading.Thread(target=poison_later, daemon=True)
+        thread.start()
+        try:
+            with self.assertRaises(SandboxError) as caught:
+                sandbox.run(
+                    [
+                        sys.executable,
+                        "-c",
+                        "import time; time.sleep(2); print('done')",
+                    ],
+                    timeout=30,
+                )
+        finally:
+            thread.join(timeout=10)
+        self.assertIn("integrity", str(caught.exception))
+        self.assertEqual(self._profile_files(sandbox), [])
+
+    def test_per_launch_profile_file_is_removed_when_pre_launch_check_fails(self):
+        # Failure path: if the pre-launch hash verification fails, the
+        # offending per-launch file is removed before the launch is refused.
+        sandbox = self.make_sandbox()
+        with mock.patch(
+            "harness.deterministic.sandbox._profile_file_matches",
+            return_value=False,
+        ):
+            with self.assertRaises(SandboxError) as caught:
+                sandbox.run([sys.executable, "-c", "pass"], timeout=30)
+        self.assertIn("integrity", str(caught.exception))
+        self.assertEqual(self._profile_files(sandbox), [])
+
+    def test_destroy_removes_the_whole_profile_directory(self):
+        # PRESERVE: destroy still removes the profile directory outright.
+        sandbox = self.make_sandbox()
+        profile_dir = sandbox.profile_dir
+        self.assertTrue(profile_dir.is_dir())
+        sandbox.run([sys.executable, "-c", "print('ok')"], timeout=30)
+        sandbox.destroy()
+        self.assertFalse(profile_dir.exists())
+
+    def test_watcher_backoff_schedule_is_capped_and_growing(self):
+        # F6: driving the watcher directly with an injected sleep proves the
+        # poll schedule starts at the launch-window cadence, grows, and is
+        # capped far below the old fixed 10 ms cadence.
+        from harness.deterministic import sandbox as sandbox_module
+
+        sandbox = self.make_sandbox()
+        stop_watch = threading.Event()
+        poisoned_during_run = threading.Event()
+        intervals: list = []
+
+        def fake_sleep(seconds):
+            intervals.append(seconds)
+            if len(intervals) >= 12:
+                stop_watch.set()
+
+        sandbox._watch_profile(
+            sandbox.profile_path, poisoned_during_run, stop_watch, sleep=fake_sleep
+        )
+        self.assertGreaterEqual(len(intervals), 12)
+        self.assertEqual(intervals[0], sandbox_module.WATCH_POLL_INTERVAL_START)
+        for previous, current in zip(intervals, intervals[1:]):
+            self.assertLessEqual(previous, current)
+            self.assertLessEqual(current, sandbox_module.WATCH_POLL_INTERVAL_MAX)
+        # The steady-state cadence is at least 10x cheaper than the old
+        # fixed 10 ms poll: the cap bounds the interval.
+        self.assertGreaterEqual(
+            sandbox_module.WATCH_POLL_INTERVAL_MAX, 0.1
+        )
+
+    def test_watcher_still_detects_poison_during_execution_with_backoff(self):
+        # F6 + fail-closed invariant: with the backed-off cadence, a poison
+        # that lands during execution is still detected by the watcher and
+        # the launch fails closed.
+        from harness.deterministic import sandbox as sandbox_module
+
+        sandbox = self.make_sandbox()
+        poison_calls = {"count": 0}
+        poison_written = threading.Event()
+        original_watch = sandbox_module.Sandbox._watch_profile
+
+        def fake_sleep(seconds):
+            poison_calls["count"] += 1
+            if poison_calls["count"] == 3:
+                path = sandbox.profile_path
+                os.chmod(path, 0o644)
+                path.write_text(
+                    "(version 1)\n(allow default)\n", encoding="utf-8"
+                )
+                poison_written.set()
+
+        def watch_with_fake_sleep(self, launch_profile, poisoned, stop_watch):
+            original_watch(
+                self, launch_profile, poisoned, stop_watch, sleep=fake_sleep
+            )
+
+        completed = subprocess.CompletedProcess(
+            args=["x"], returncode=0, stdout="", stderr=""
+        )
+
+        def fake_run(*args, **kwargs):
+            # Deterministic: the child "runs" until the watcher has landed
+            # the poison, so the detection is not a race against the mock.
+            self.assertTrue(
+                poison_written.wait(timeout=10), "poison never landed"
+            )
+            return completed
+
+        with mock.patch(
+            "harness.deterministic.sandbox.subprocess.run", side_effect=fake_run
+        ), mock.patch.object(
+            sandbox_module.Sandbox, "_watch_profile", watch_with_fake_sleep
+        ):
+            with self.assertRaises(SandboxError) as caught:
+                sandbox.run([sys.executable, "-c", "pass"], timeout=30)
+        self.assertIn("integrity", str(caught.exception))
+        # The poisoned per-launch file is cleaned up on the failure path.
+        self.assertEqual(self._profile_files(sandbox), [])
 
 
 if __name__ == "__main__":

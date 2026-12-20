@@ -17,7 +17,18 @@ write access to that directory, so the creation-window race the earlier design
 documented is closed, not merely detected. The per-launch profile is still
 hash-verified before launch and re-verified during and after execution as
 defense in depth; any mismatch fails closed with SandboxError and is never a
-silent allow.
+silent allow. The integrity watcher polls with a backed-off cadence (F6:
+starting at the launch-window interval and growing to a cap) instead of
+re-hashing every 10 ms for the whole child lifetime; the fail-closed invariant
+is unchanged because the post-execution check still verifies the final state.
+
+Resource hygiene (F5): the per-launch profile file is removed once the launch
+is verified — on success, timeout, launch failure and integrity violation
+alike — so profile files never accumulate across launches. The canonical
+``sandbox.sb`` written by the constructor is an unused template: no launch
+reads it (``run`` always creates and verifies a fresh per-launch file first);
+it exists only so ``build_command`` called directly, outside ``run``, still
+has a profile path to point at.
 
 Residual capability (documented): ``(allow process-fork)`` is retained. Fork
 alone cannot execute a binary that is not already in the process image, and the
@@ -48,6 +59,15 @@ from pathlib import Path
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 DEFAULT_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 NPROC_LIMIT = 256
+
+# F6 watcher cadence: the integrity watcher starts at the launch-window
+# interval and doubles each poll up to a cap, instead of re-reading and
+# re-hashing the whole profile every 10 ms for the entire child lifetime.
+# The fail-closed invariant is unchanged: the watcher still fails closed on
+# any mismatch it observes, and the post-execution check still verifies the
+# final state regardless of the polling cadence.
+WATCH_POLL_INTERVAL_START = 0.01
+WATCH_POLL_INTERVAL_MAX = 0.25
 
 
 class SandboxError(RuntimeError):
@@ -457,6 +477,10 @@ class Sandbox:
             _make_read_only(self.root)
             self.profile_text = build_profile_text(scratch)
             self._profile_digest = _profile_digest(self.profile_text)
+            # F5: the canonical ``sandbox.sb`` is an unused template — no
+            # launch reads it (``run`` always creates and verifies a fresh
+            # per-launch file first). It exists only so ``build_command``
+            # called directly, outside ``run``, still has a profile path.
             self.profile_path = self.profile_dir / "sandbox.sb"
             self._write_profile_file(self.profile_path)
         except BaseException:
@@ -494,6 +518,13 @@ class Sandbox:
         return minimal_env(self.work)
 
     def build_command(self, command) -> list[str]:
+        """Build the sandbox-exec argv for ``command``.
+
+        Uses ``self.profile_path``: the canonical ``sandbox.sb`` template when
+        called directly, or the fresh per-launch profile when called from
+        ``run`` (which sets ``profile_path`` to the launch file before
+        building the argv).
+        """
         _require_darwin()
         if isinstance(command, (str, bytes)) or not isinstance(command, (list, tuple)):
             raise SandboxError(
@@ -503,6 +534,34 @@ class Sandbox:
         if not argv or any(part == "" for part in argv):
             raise SandboxError("command must contain non-empty arguments")
         return [self.sandbox_exec, "-f", str(self.profile_path), *argv]
+
+    def _watch_profile(
+        self,
+        launch_profile: Path,
+        poisoned_during_run: threading.Event,
+        stop_watch: threading.Event,
+        sleep=None,
+    ) -> None:
+        """Re-verify the launch profile while the child runs (F6).
+
+        Polls with a backed-off cadence: starts at ``WATCH_POLL_INTERVAL_START``
+        and doubles each poll up to ``WATCH_POLL_INTERVAL_MAX``, instead of
+        re-reading and re-hashing the whole profile every 10 ms for the whole
+        child lifetime. The fail-closed invariant is unchanged: any mismatch
+        sets ``poisoned_during_run`` and the watcher stops, and the
+        post-execution check still verifies the final state regardless of the
+        cadence. ``sleep`` is injectable for tests.
+        """
+        if sleep is None:
+            sleep = stop_watch.wait
+        interval = WATCH_POLL_INTERVAL_START
+        while not stop_watch.is_set():
+            if not _profile_file_matches(launch_profile, self._profile_digest):
+                poisoned_during_run.set()
+                return
+            if sleep(interval):
+                return
+            interval = min(interval * 2, WATCH_POLL_INTERVAL_MAX)
 
     def run(
         self,
@@ -526,6 +585,8 @@ class Sandbox:
             raise SandboxError(f"cannot create per-launch profile: {exc}") from exc
         self.profile_path = launch_profile
         if not _profile_file_matches(launch_profile, self._profile_digest):
+            # F5: remove the offending per-launch file before refusing.
+            _unlink_quietly(launch_profile)
             raise SandboxError(
                 "sandbox profile integrity check failed before launch: "
                 f"{launch_profile} does not match the canonical profile; "
@@ -545,19 +606,16 @@ class Sandbox:
         os.chmod(outcomes_name, 0o600)
         outcomes_path = Path(outcomes_name)
         # Integrity verification during execution: a background watcher
-        # re-hashes the launch profile while the child runs, so a poison that
-        # lands mid-execution is caught even if the file is later restored.
+        # re-verifies the launch profile while the child runs (F6: backed-off
+        # cadence), so a poison that lands mid-execution is caught even if
+        # the file is later restored.
         stop_watch = threading.Event()
         poisoned_during_run = threading.Event()
-
-        def _watch_profile() -> None:
-            while not stop_watch.wait(0.01):
-                if not _profile_file_matches(launch_profile, self._profile_digest):
-                    poisoned_during_run.set()
-                    return
-
         watcher = threading.Thread(
-            target=_watch_profile, name="profile-integrity", daemon=True
+            target=self._watch_profile,
+            args=(launch_profile, poisoned_during_run, stop_watch),
+            name="profile-integrity",
+            daemon=True,
         )
         watcher.start()
         try:
@@ -597,23 +655,28 @@ class Sandbox:
                     timed_out=False,
                     limit_outcomes=self._read_limit_outcomes(outcomes_path),
                 )
+            # Fail closed on any integrity violation: the result is not
+            # trusted and is discarded rather than silently allowed.
+            if poisoned_during_run.is_set() or not _profile_file_matches(
+                launch_profile, self._profile_digest
+            ):
+                raise SandboxError(
+                    "sandbox profile integrity violation: the profile file used "
+                    f"by this launch was modified during execution "
+                    f"({launch_profile}); the result is not trusted and is "
+                    "discarded"
+                )
+            return result
         finally:
             stop_watch.set()
             watcher.join(timeout=5)
             _unlink_quietly(outcomes_path)
             _unlink_quietly(legacy_outcomes)
-        # Fail closed on any integrity violation: the result is not trusted
-        # and is discarded rather than silently allowed.
-        if poisoned_during_run.is_set() or not _profile_file_matches(
-            launch_profile, self._profile_digest
-        ):
-            raise SandboxError(
-                "sandbox profile integrity violation: the profile file used "
-                f"by this launch was modified during execution "
-                f"({launch_profile}); the result is not trusted and is "
-                "discarded"
-            )
-        return result
+            # F5: the per-launch profile file is removed once the launch is
+            # verified (or refused), on every path — success, timeout, launch
+            # failure and integrity violation — so profile files never
+            # accumulate across launches.
+            _unlink_quietly(launch_profile)
 
     @staticmethod
     def _read_limit_outcomes(outcomes_path: Path) -> dict:
