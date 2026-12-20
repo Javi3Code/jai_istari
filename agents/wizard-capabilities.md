@@ -69,7 +69,8 @@ is a scope change requiring explicit human authorization.
 ## gandalf — the trust gate
 
 - trust_level: execution (owns the gate decision; analysis itself is read-only)
-- allowed_tools: deterministic gate (`harness/gate/security_gate.py`,
+- allowed_tools: deterministic gate with strict/normal/exploratory profiles
+  (deny-only; `normal` is the default) (`harness/gate/security_gate.py`,
   `evaluate_gate`); scanners Semgrep/Gitleaks/Trivy
   (`harness/gate/scanners.py`, local rules in `harness/gate/rules/`); SHA-256
   integrity (`harness/gate/integrity.py`); jq/yq report normalization
@@ -82,10 +83,16 @@ is a scope change requiring explicit human authorization.
   integration
 - evidence_path: `harness/evidence/` (gate evidence, end-to-end flow records)
 - status:
-  - implemented: deterministic gate, scanners, integrity, advisory heuristics
+  - implemented: deterministic gate with strict/normal/exploratory profiles
+    (deny-only; `normal` default), scanners, integrity, advisory heuristics;
+    hardened scanner process execution (resource limits, process-group kill on
+    timeout, result provenance, failure classification, never clean); local
+    adversarial regression battery (`ADVERSARIAL_CATALOG` /
+    `run_adversarial_regression` in `istari/gandalf/regression.py`,
+    `tests/test_adversarial_battery.py`)
   - designed: abliterated-LLM reasoning-support connector (see below)
   - planned: LlamaFirewall, NeMo Guardrails, Lakera Guard, Prompt Shields,
-    local red-team suite (AgentDojo/Garak/promptfoo/PyRIT)
+    external red-team suite (AgentDojo/Garak/promptfoo/PyRIT)
 
 ## radagast — scheduled monitoring
 
@@ -135,7 +142,9 @@ is a scope change requiring explicit human authorization.
   - implemented: nine-phase pipeline, sandbox, integrity, normalization;
     local offline SHA-256 SBOM generation and verification
     (`istari/saruman/sbom.py`, CLI `python3 -m istari.saruman sbom|verify`,
-    `tests/test_istari_saruman_sbom.py`)
+    `tests/test_istari_saruman_sbom.py`); adversarially validated sandbox
+    (validation battery `tests/test_sandbox_adversarial.py`; fail-closed
+    Seatbelt profile restoration before every launch)
   - designed: `istari/saruman/provenance.py` — inert provenance gate contract,
     no cosign/Syft/GUAC wired
   - planned: gVisor default with Firecracker/Kata escalation, cosign offline

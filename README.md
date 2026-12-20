@@ -12,9 +12,9 @@ nothing marked `designed` or `planned` is installed, active or wired.
 | Role | Job | Status |
 | --- | --- | --- |
 | Bombadil | Sovereign root of the domain; deny-only grant check, never an allow/deny verdict | designed, inert |
-| Gandalf | The trust gate: deterministic security gate, scanners, SHA-256 integrity, advisory heuristics | implemented |
+| Gandalf | The trust gate: deterministic security gate with strict/normal/exploratory profiles (deny-only), hardened scanners, SHA-256 integrity, advisory heuristics, local adversarial regression battery | implemented |
 | Radagast | Monitoring: Level-1 sanitize-and-record flow; one-pass local watch with kill switch and lock | implemented; scheduler/daemon planned |
-| Saruman | Acquisition and supply chain: nine-phase pipeline, sandboxed evaluation, offline SHA-256 SBOM | implemented; provenance tooling designed/planned |
+| Saruman | Acquisition and supply chain: nine-phase pipeline, adversarially validated sandbox, offline SHA-256 SBOM | implemented; provenance tooling designed/planned |
 | Blue Wizards | Exploratory research: evidence-only expedition runner, zero egress by default | implemented; live expeditions planned |
 | common | Shared magic: sanitizer, provenance labels, capability-grant policy | implemented; policy activation planned |
 | abliterated LLM connector | Gandalf reasoning support only | designed, disabled |
