@@ -4,6 +4,8 @@ Usage:
 
     python3 -m istari.saruman sbom <directory> --out <manifest.json>
     python3 -m istari.saruman verify <directory> --manifest <manifest.json>
+    python3 -m istari.saruman cyclonedx <target-dir> [-o sbom.json]
+    python3 -m istari.saruman cyclonedx-verify <target-dir> <sbom.json>
 
 The CLI is stdlib-only and offline: no external tool (cosign, Syft, GUAC)
 is ever invoked, no network access occurs, and ``verify`` never writes into
@@ -13,9 +15,17 @@ the verified tree.
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from typing import Any
 
+from istari.saruman.cyclonedx import (
+    CycloneDxError,
+    build_cyclonedx,
+    load_cyclonedx,
+    verify_cyclonedx,
+    write_cyclonedx,
+)
 from istari.saruman.sbom import (
     SbomError,
     load_manifest,
@@ -58,6 +68,65 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     return EXIT_MISMATCH
 
 
+def _cmd_cyclonedx(args: argparse.Namespace) -> int:
+    try:
+        if args.out is None:
+            sbom = _build_cyclonedx_to_stdout(args.target)
+        else:
+            sbom = write_cyclonedx(args.target, args.out)
+    except (CycloneDxError, OSError) as exc:
+        print(f"cyclonedx error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    if args.out is not None:
+        print(f"cyclonedx ok: {len(sbom['components'])} components")
+    return EXIT_OK
+
+
+def _build_cyclonedx_to_stdout(target: str) -> dict[str, Any]:
+    sbom = build_cyclonedx(target)
+    print(json.dumps(sbom, indent=2, sort_keys=True, ensure_ascii=False))
+    return sbom
+
+
+def _cmd_cyclonedx_verify(args: argparse.Namespace) -> int:
+    try:
+        sbom = load_cyclonedx(args.sbom)
+    except (CycloneDxError, OSError) as exc:
+        print(f"cyclonedx-verify error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    try:
+        report = verify_cyclonedx(args.target, sbom)
+    except (CycloneDxError, OSError) as exc:
+        print(f"cyclonedx-verify error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    if report["ok"]:
+        print(
+            f"cyclonedx-verify ok: {len(sbom['components'])} components"
+        )
+        return EXIT_OK
+    total = (
+        len(report["missing"])
+        + len(report["extra"])
+        + len(report["changed"])
+    )
+    print(
+        f"cyclonedx-verify failed: {total} mismatches",
+        file=sys.stderr,
+    )
+    for purl in report["missing"]:
+        print(f"missing: {purl}", file=sys.stderr)
+    for purl in report["extra"]:
+        print(f"extra: {purl}", file=sys.stderr)
+    for change in report["changed"]:
+        print(
+            f"changed: {change['name']} "
+            f"{','.join(change['sbom_versions'])} -> "
+            f"{','.join(change['actual_versions'])}",
+            file=sys.stderr,
+        )
+    return EXIT_MISMATCH
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python3 -m istari.saruman",
@@ -88,6 +157,40 @@ def main(argv: list[str] | None = None) -> int:
         "--manifest", required=True, help="SBOM manifest JSON path"
     )
     verify_parser.set_defaults(handler=_cmd_verify)
+
+    cyclonedx_parser = subcommands.add_parser(
+        "cyclonedx",
+        help=(
+            "build an offline CycloneDX 1.5 component/dependency SBOM "
+            "from Python ecosystem manifests"
+        ),
+    )
+    cyclonedx_parser.add_argument(
+        "target", help="target directory holding requirements.txt / "
+        "pyproject.toml"
+    )
+    cyclonedx_parser.add_argument(
+        "-o",
+        dest="out",
+        default=None,
+        help="SBOM JSON output path (default: print to stdout)",
+    )
+    cyclonedx_parser.set_defaults(handler=_cmd_cyclonedx)
+
+    cyclonedx_verify_parser = subcommands.add_parser(
+        "cyclonedx-verify",
+        help=(
+            "verify a target directory against a CycloneDX SBOM "
+            "(read-only)"
+        ),
+    )
+    cyclonedx_verify_parser.add_argument(
+        "target", help="target directory to verify"
+    )
+    cyclonedx_verify_parser.add_argument(
+        "sbom", help="CycloneDX SBOM JSON path"
+    )
+    cyclonedx_verify_parser.set_defaults(handler=_cmd_cyclonedx_verify)
 
     args = parser.parse_args(argv)
     result: Any = args.handler(args)

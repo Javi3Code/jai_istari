@@ -12,7 +12,10 @@ Thin facade over three existing harness surfaces:
 Local SBOM tooling is implemented: :mod:`istari.saruman.sbom` builds a
 deterministic offline SBOM/manifest over regular files (sorted relative
 paths, byte sizes, SHA-256 digests) with an operator CLI at
-``python3 -m istari.saruman``. Planned, not wired: external provenance
+``python3 -m istari.saruman``. Additionally, :mod:`istari.saruman.cyclonedx`
+builds an offline CycloneDX 1.5 JSON component/dependency SBOM from Python
+ecosystem manifests (requirements.txt, pyproject.toml) with generation and
+verification CLI modes (audit A8). Planned, not wired: external provenance
 tooling (cosign signature verification, Syft SBOM generation, SLSA
 verification, GUAC graph) is recorded in the research log as a planned
 extension; nothing here invokes or wires those tools. The designed, inert
@@ -41,6 +44,14 @@ from harness.gate.integrity import (
     sha256_tree,
     verify_manifest,
 )
+from istari.saruman.cyclonedx import (
+    CycloneDxError,
+    build_cyclonedx,
+    describe_cyclonedx,
+    load_cyclonedx,
+    verify_cyclonedx,
+    write_cyclonedx,
+)
 from istari.saruman.provenance import (
     Artifact,
     ProvenanceError,
@@ -61,16 +72,22 @@ from istari.saruman.sbom import (
 __all__ = [
     "ADAPTER_NAMES",
     "Artifact",
+    "CycloneDxError",
     "ProvenanceError",
     "ProvenanceRecord",
     "SBOM_SCHEMA",
     "SbomError",
+    "build_cyclonedx",
     "build_sbom",
+    "describe_cyclonedx",
     "describe_provenance",
     "describe_sbom",
     "evaluate_provenance",
+    "load_cyclonedx",
     "load_manifest",
+    "verify_cyclonedx",
     "verify_root",
+    "write_cyclonedx",
     "write_manifest",
     "PHASES",
     "SCANNER_NAMES",
