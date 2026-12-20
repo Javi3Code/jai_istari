@@ -5,11 +5,27 @@ inspected root. The inspected tree is copied read-only; the Seatbelt profile den
 everything by default, denies network entirely, denies writes except under the
 disposable scratch, and the child gets CPU/RAM/file-size/process limits and a
 scrubbed environment with no credentials.
+
+Profile-poison invariant (F1): every launch uses a fresh, unique profile file
+created exclusively (O_EXCL) at mode 0444, so a poisoned stale file can never
+affect this or any later launch. The profile file the launch actually used is
+hash-verified before launch and re-verified during and after execution; any
+mismatch fails closed with SandboxError and is never a silent allow.
+
+Residual same-user boundary: the sandboxed child runs as the same user and
+Seatbelt grants it write access to the scratch directory, so it can
+unlink/replace the per-launch profile file during the creation window (between
+file creation and sandbox-exec reading it). That race cannot be prevented
+inside the same-user model; the integrity verification detects the
+modification and fails the launch closed, so a raced launch is never silently
+allowed, but in the narrowest window a poisoned profile could take effect
+before detection.
 """
 
 from __future__ import annotations
 
 import functools
+import hashlib
 import json
 import os
 import resource
@@ -18,6 +34,8 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -218,6 +236,19 @@ def _unlink_quietly(path: Path) -> None:
         pass
 
 
+def _profile_digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _profile_file_matches(path: Path, expected_digest: str) -> bool:
+    """True only when ``path`` exists and hashes to the canonical digest."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return False
+    return hashlib.sha256(data).hexdigest() == expected_digest
+
+
 class Sandbox:
     """A disposable scratch area with a read-only copy of the inspected tree."""
 
@@ -247,13 +278,38 @@ class Sandbox:
             self.root = scratch / "repo"
             shutil.copytree(self.source_root, self.root, symlinks=True)
             _make_read_only(self.root)
-            self.profile_path = scratch / "sandbox.sb"
             self.profile_text = build_profile_text(scratch)
-            self.profile_path.write_text(self.profile_text, encoding="utf-8")
-            os.chmod(self.profile_path, 0o444)
+            self._profile_digest = _profile_digest(self.profile_text)
+            self.profile_path = scratch / "sandbox.sb"
+            self._write_profile_file(self.profile_path)
         except BaseException:
             _force_remove(scratch)
             raise
+
+    def _write_profile_file(self, path: Path) -> None:
+        """Create ``path`` exclusively (O_EXCL) with the canonical text, 0444.
+
+        O_EXCL guarantees a stale or poisoned file at this path is never
+        silently reused: creation fails if anything already placed a file
+        there. The explicit chmod keeps the mode exact regardless of umask.
+        """
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o444)
+        try:
+            os.write(fd, self.profile_text.encode("utf-8"))
+        finally:
+            os.close(fd)
+        os.chmod(path, 0o444)
+
+    def _create_launch_profile(self) -> Path:
+        """A unique per-launch profile file: O_EXCL creation, canonical text."""
+        for _ in range(64):
+            candidate = self.scratch / f"sandbox-{uuid.uuid4().hex}.sb"
+            try:
+                self._write_profile_file(candidate)
+            except FileExistsError:
+                continue
+            return candidate
+        raise SandboxError("cannot create a unique per-launch profile file")
 
     def env(self) -> dict[str, str]:
         """Environment handed to sandboxed commands (HOME/TMPDIR in writable scratch)."""
@@ -276,23 +332,30 @@ class Sandbox:
         timeout: float | None = 30,
         cwd: Path | str | None = None,
     ) -> CommandResult:
-        argv = self.build_command(command)
         wall = timeout if timeout is not None else self.limits.wall_seconds
         cwd_path = (self.work if cwd is None else Path(cwd)).resolve()
         if not _is_within(cwd_path, self.scratch):
             raise SandboxError(
                 f"cwd must live inside the disposable scratch: {cwd_path}"
             )
-        # The profile file lives inside the writable scratch, so a previous
-        # command could have chmod'd or overwritten it. Restore the canonical
-        # text before every launch: a poisoned profile must never weaken a
-        # later run. Fail closed if the restore itself is impossible.
+        # F1 profile-poison invariant: never reuse or mutate one canonical
+        # profile path. Each launch gets a fresh unique file (O_EXCL, 0444),
+        # so a poisoned stale file cannot affect this or any later launch.
+        # ``profile_path`` tracks the profile file the most recent launch used.
         try:
-            _unlink_quietly(self.profile_path)
-            self.profile_path.write_text(self.profile_text, encoding="utf-8")
-            os.chmod(self.profile_path, 0o444)
+            launch_profile = self._create_launch_profile()
         except OSError as exc:
-            raise SandboxError(f"cannot restore sandbox profile: {exc}") from exc
+            raise SandboxError(f"cannot create per-launch profile: {exc}") from exc
+        self.profile_path = launch_profile
+        if not _profile_file_matches(launch_profile, self._profile_digest):
+            raise SandboxError(
+                "sandbox profile integrity check failed before launch: "
+                f"{launch_profile} does not match the canonical profile; "
+                "refusing to launch"
+            )
+        # Build argv only after the per-launch profile is in place, so the
+        # launch always points at the file that was just verified.
+        argv = self.build_command(command)
         # The old scratch location is writable by the untrusted command; never
         # read it, and remove any file found there.
         legacy_outcomes = self.scratch / "limit-outcomes.json"
@@ -303,6 +366,22 @@ class Sandbox:
         os.close(outcomes_fd)
         os.chmod(outcomes_name, 0o600)
         outcomes_path = Path(outcomes_name)
+        # Integrity verification during execution: a background watcher
+        # re-hashes the launch profile while the child runs, so a poison that
+        # lands mid-execution is caught even if the file is later restored.
+        stop_watch = threading.Event()
+        poisoned_during_run = threading.Event()
+
+        def _watch_profile() -> None:
+            while not stop_watch.wait(0.01):
+                if not _profile_file_matches(launch_profile, self._profile_digest):
+                    poisoned_during_run.set()
+                    return
+
+        watcher = threading.Thread(
+            target=_watch_profile, name="profile-integrity", daemon=True
+        )
+        watcher.start()
         try:
             try:
                 completed = subprocess.run(
@@ -321,7 +400,7 @@ class Sandbox:
                     check=False,
                 )
             except subprocess.TimeoutExpired as exc:
-                return CommandResult(
+                result = CommandResult(
                     argv=argv,
                     exit_code=None,
                     stdout=_decode(exc.stdout),
@@ -331,17 +410,32 @@ class Sandbox:
                 )
             except OSError as exc:
                 raise SandboxError(f"failed to launch sandbox: {exc}") from exc
-            return CommandResult(
-                argv=argv,
-                exit_code=completed.returncode,
-                stdout=completed.stdout or "",
-                stderr=completed.stderr or "",
-                timed_out=False,
-                limit_outcomes=self._read_limit_outcomes(outcomes_path),
-            )
+            else:
+                result = CommandResult(
+                    argv=argv,
+                    exit_code=completed.returncode,
+                    stdout=completed.stdout or "",
+                    stderr=completed.stderr or "",
+                    timed_out=False,
+                    limit_outcomes=self._read_limit_outcomes(outcomes_path),
+                )
         finally:
+            stop_watch.set()
+            watcher.join(timeout=5)
             _unlink_quietly(outcomes_path)
             _unlink_quietly(legacy_outcomes)
+        # Fail closed on any integrity violation: the result is not trusted
+        # and is discarded rather than silently allowed.
+        if poisoned_during_run.is_set() or not _profile_file_matches(
+            launch_profile, self._profile_digest
+        ):
+            raise SandboxError(
+                "sandbox profile integrity violation: the profile file used "
+                f"by this launch was modified during execution "
+                f"({launch_profile}); the result is not trusted and is "
+                "discarded"
+            )
+        return result
 
     @staticmethod
     def _read_limit_outcomes(outcomes_path: Path) -> dict:

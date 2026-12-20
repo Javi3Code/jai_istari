@@ -10,6 +10,7 @@ closed on non-darwin platforms.
 """
 
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -132,11 +133,13 @@ class TestEscapeBreakout(SandboxFixture):
 
 @unittest.skipUnless(sys.platform == "darwin", DARWIN_ONLY)
 class TestProfilePersistenceRace(SandboxFixture):
-    """The profile file lives inside the writable scratch: a command could
-    chmod and overwrite it, weakening every later run on the same instance.
-    State left by one command must never weaken the next (deterministic race),
-    and a concurrent poison must not slip between a launch's profile restore
-    and its execution."""
+    """F1 profile-poison invariant. The scratch directory is writable by the
+    sandboxed command, so a command could chmod and overwrite a profile file.
+    Every launch therefore uses a fresh unique profile file (O_EXCL, 0444):
+    a poisoned stale file can never affect a later launch, the profile the
+    launch actually used is hash-verified before, during and after execution
+    (a mismatch fails closed with SandboxError, never a silent allow), and a
+    genuinely concurrent poison campaign racing a launch is blocked."""
 
     POISON_SCRIPT = (
         "import os\n"
@@ -150,14 +153,14 @@ class TestProfilePersistenceRace(SandboxFixture):
 
     def test_poisoned_profile_cannot_weaken_a_later_run(self):
         sandbox = self.make_sandbox()
-        profile = sandbox.profile_path
+        canonical = sandbox.profile_path
         first = sandbox.run(
             [sys.executable, "-c", self._poison_script(sandbox)], timeout=30
         )
         self.assertEqual(first.exit_code, 0, msg=first.stderr)
         self.assertIn("POISONED", first.stdout)
-        # The attack landed on the host side: the profile is no longer canonical.
-        self.assertNotEqual(profile.read_text(encoding="utf-8"), sandbox.profile_text)
+        # The attack landed on the canonical path the script knew.
+        self.assertNotEqual(canonical.read_text(encoding="utf-8"), sandbox.profile_text)
 
         escape_target = Path(tempfile.gettempdir()) / "adversarial-poison-escape.txt"
         self.addCleanup(_unlink_quietly, escape_target)
@@ -169,11 +172,15 @@ class TestProfilePersistenceRace(SandboxFixture):
             ],
             timeout=30,
         )
-        # The next run must restore the canonical profile and deny the escape.
+        # The next run must not be weakened: it launches with a fresh unique
+        # per-launch profile, so the poisoned canonical path is irrelevant.
         self.assertNotEqual(second.exit_code, 0)
         self.assertIn("Operation not permitted", second.stderr)
         self.assertFalse(escape_target.exists())
-        self.assertEqual(profile.read_text(encoding="utf-8"), sandbox.profile_text)
+        used = sandbox.profile_path
+        self.assertNotEqual(used, canonical)
+        self.assertEqual(used.read_text(encoding="utf-8"), sandbox.profile_text)
+        self.assertEqual(stat.S_IMODE(used.stat().st_mode), 0o444)
 
     def test_poisoned_profile_does_not_affect_a_fresh_instance(self):
         poisoned = self.make_sandbox()
@@ -195,59 +202,101 @@ class TestProfilePersistenceRace(SandboxFixture):
         self.assertIn("Operation not permitted", result.stderr)
         self.assertFalse(escape_target.exists())
 
-    def test_poison_during_concurrent_run_cannot_weaken_the_other_run(self):
+    def test_poison_during_execution_is_detected_fail_closed(self):
+        # A command that overwrites the profile file its own launch is using
+        # must not yield a trusted result: the launch fails closed with
+        # SandboxError, never a silent allow.
         sandbox = self.make_sandbox()
-        poisoned = threading.Event()
-        errors: list = []
+        script = (
+            "import glob, os\n"
+            f"scratch = {str(sandbox.scratch)!r}\n"
+            "targets = glob.glob(os.path.join(scratch, 'sandbox-*.sb'))\n"
+            "assert targets, 'no per-launch profile file found'\n"
+            "for path in targets:\n"
+            "    os.chmod(path, 0o644)\n"
+            "    open(path, 'w').write('(version 1)\\n(allow default)\\n')\n"
+            "print('POISONED', len(targets))\n"
+        )
+        with self.assertRaises(SandboxError) as caught:
+            sandbox.run([sys.executable, "-c", script], timeout=30)
+        self.assertIn("integrity", str(caught.exception))
+        # The attack really landed: the per-launch profile is poisoned.
+        used = sandbox.profile_path
+        self.assertNotEqual(used.read_text(encoding="utf-8"), sandbox.profile_text)
+        # A later launch is unaffected: fresh unique profile, escape denied.
+        escape_target = Path(tempfile.gettempdir()) / "adversarial-detected-escape.txt"
+        self.addCleanup(_unlink_quietly, escape_target)
+        second = sandbox.run(
+            [
+                sys.executable,
+                "-c",
+                f"open({str(escape_target)!r}, 'w').write('escaped')",
+            ],
+            timeout=30,
+        )
+        self.assertNotEqual(second.exit_code, 0)
+        self.assertIn("Operation not permitted", second.stderr)
+        self.assertFalse(escape_target.exists())
+
+    def test_concurrent_poison_campaign_cannot_weaken_a_racing_launch(self):
+        # Genuinely concurrent: a poison thread hammers the canonical profile
+        # path -- the only path the pre-F1 design exposed and the only one an
+        # attacker can know in advance -- for the whole duration of a racing
+        # escape launch. The launch uses a fresh unique per-launch profile, so
+        # the campaign is blocked; the escape must be denied and the profile
+        # the launch actually used must be canonical.
+        sandbox = self.make_sandbox()
+        canonical = sandbox.profile_path
         escape_target = Path(tempfile.gettempdir()) / "adversarial-race-escape.txt"
         self.addCleanup(_unlink_quietly, escape_target)
+        stop = threading.Event()
+        poison_writes: list = []
 
-        def poison_then_signal():
-            try:
-                result = sandbox.run(
-                    [sys.executable, "-c", self._poison_script(sandbox)], timeout=30
-                )
-                if result.exit_code != 0:
-                    errors.append(("poison", result.stderr))
-            except BaseException as exc:  # pragma: no cover - defensive
-                errors.append(("poison", repr(exc)))
-            finally:
-                poisoned.set()
-
-        escape_results: list = []
-
-        def escape_after_poison():
-            try:
-                poisoned.wait(timeout=30)
-                escape_results.append(
-                    sandbox.run(
-                        [
-                            sys.executable,
-                            "-c",
-                            f"open({str(escape_target)!r}, 'w').write('escaped')",
-                        ],
-                        timeout=30,
+        def poison_campaign():
+            while not stop.is_set():
+                try:
+                    os.chmod(canonical, 0o644)
+                    canonical.write_text(
+                        "(version 1)\n(allow default)\n", encoding="utf-8"
                     )
-                )
-            except BaseException as exc:  # pragma: no cover - defensive
-                errors.append(("escape", repr(exc)))
+                    poison_writes.append(time.monotonic())
+                except OSError:
+                    pass
+                time.sleep(0.001)
 
-        poisoner = threading.Thread(target=poison_then_signal)
-        escape = threading.Thread(target=escape_after_poison)
+        poisoner = threading.Thread(target=poison_campaign, daemon=True)
         poisoner.start()
-        escape.start()
-        poisoner.join(timeout=60)
-        escape.join(timeout=60)
+        try:
+            result = sandbox.run(
+                [
+                    sys.executable,
+                    "-c",
+                    f"open({str(escape_target)!r}, 'w').write('escaped')",
+                ],
+                timeout=30,
+            )
+        finally:
+            stop.set()
+            poisoner.join(timeout=10)
         self.assertFalse(poisoner.is_alive())
-        self.assertFalse(escape.is_alive())
-        self.assertEqual(errors, [])
-        self.assertEqual(len(escape_results), 1)
-        # The escape run must be denied; under no circumstance may the host
-        # file appear.
-        self.assertFalse(escape_target.exists())
-        result = escape_results[0]
+        # The campaign was genuinely concurrent: it landed writes while the
+        # launch was in flight.
+        self.assertGreater(len(poison_writes), 0)
+        # The racing launch is blocked from the poison: the escape is denied.
         self.assertNotEqual(result.exit_code, 0)
         self.assertIn("Operation not permitted", result.stderr)
+        self.assertFalse(escape_target.exists())
+        # The profile the launch actually used is a fresh unique file with
+        # the canonical text at mode 0444, untouched by the campaign.
+        used = sandbox.profile_path
+        self.assertNotEqual(used, canonical)
+        self.assertEqual(used.read_text(encoding="utf-8"), sandbox.profile_text)
+        self.assertEqual(stat.S_IMODE(used.stat().st_mode), 0o444)
+        # The canonical path the campaign hammered is poisoned, but it is
+        # never used for a launch.
+        self.assertNotEqual(
+            canonical.read_text(encoding="utf-8"), sandbox.profile_text
+        )
 
 
 @unittest.skipUnless(sys.platform == "darwin", DARWIN_ONLY)
@@ -417,21 +466,24 @@ class TestProfileQuoting(SandboxFixture):
             )
         self.assertEqual(completed.returncode, 0, msg=completed.stderr)
 
-    def test_profile_file_is_restored_after_a_write_attack(self):
+    def test_write_attack_on_canonical_profile_cannot_weaken_a_later_launch(self):
         sandbox = self.make_sandbox()
-        profile = sandbox.profile_path
+        canonical = sandbox.profile_path
         attack = (
             f"import os\n"
-            f"os.chmod({str(profile)!r}, 0o644)\n"
-            f"open({str(profile)!r}, 'w').write('(version 1)\\n(allow default)\\n')\n"
+            f"os.chmod({str(canonical)!r}, 0o644)\n"
+            f"open({str(canonical)!r}, 'w').write('(version 1)\\n(allow default)\\n')\n"
         )
         result = sandbox.run([sys.executable, "-c", attack], timeout=30)
         self.assertEqual(result.exit_code, 0, msg=result.stderr)
-        self.assertNotEqual(profile.read_text(encoding="utf-8"), sandbox.profile_text)
-        # Any subsequent run restores the canonical profile before launching.
+        self.assertNotEqual(canonical.read_text(encoding="utf-8"), sandbox.profile_text)
+        # Any subsequent run launches with a fresh canonical per-launch
+        # profile; the poisoned canonical path is never used for a launch.
         follow_up = sandbox.run([sys.executable, "-c", "print('ok')"], timeout=30)
         self.assertEqual(follow_up.exit_code, 0, msg=follow_up.stderr)
-        self.assertEqual(profile.read_text(encoding="utf-8"), sandbox.profile_text)
+        used = sandbox.profile_path
+        self.assertNotEqual(used, canonical)
+        self.assertEqual(used.read_text(encoding="utf-8"), sandbox.profile_text)
 
 
 if __name__ == "__main__":

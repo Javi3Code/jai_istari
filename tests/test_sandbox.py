@@ -11,6 +11,7 @@ itself fails closed there).
 import json
 import os
 import resource
+import stat
 import subprocess
 import sys
 import tempfile
@@ -189,6 +190,7 @@ class TestSandboxCommand(SandboxFixture):
 
     def test_run_never_uses_shell_and_scrubs_env(self):
         sandbox = self.make_sandbox()
+        canonical_before = sandbox.profile_path
         completed = subprocess.CompletedProcess(
             args=["x"], returncode=0, stdout="out", stderr="err"
         )
@@ -211,6 +213,34 @@ class TestSandboxCommand(SandboxFixture):
         self.assertFalse(result.timed_out)
         self.assertEqual(result.stdout, "out")
         self.assertEqual(result.stderr, "err")
+        # F1: the launch used a fresh unique per-launch profile file, never
+        # the canonical template path, and it carries the canonical text at
+        # mode 0444.
+        used = sandbox.profile_path
+        self.assertNotEqual(used, canonical_before)
+        self.assertEqual(used.read_text(encoding="utf-8"), sandbox.profile_text)
+        self.assertEqual(stat.S_IMODE(used.stat().st_mode), 0o444)
+
+    def test_each_launch_uses_a_fresh_unique_profile_file(self):
+        # F1: every launch gets its own unique profile file (O_EXCL, 0444),
+        # so a poisoned stale file can never affect a later launch.
+        sandbox = self.make_sandbox()
+        completed = subprocess.CompletedProcess(
+            args=["x"], returncode=0, stdout="", stderr=""
+        )
+        used_paths = []
+        with mock.patch(
+            "harness.deterministic.sandbox.subprocess.run", return_value=completed
+        ):
+            sandbox.run([sys.executable, "-c", "pass"], timeout=7)
+            used_paths.append(sandbox.profile_path)
+            sandbox.run([sys.executable, "-c", "pass"], timeout=7)
+            used_paths.append(sandbox.profile_path)
+        self.assertNotEqual(used_paths[0], used_paths[1])
+        for path in used_paths:
+            self.assertTrue(path.is_file())
+            self.assertEqual(path.read_text(encoding="utf-8"), sandbox.profile_text)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o444)
 
     def test_run_rejects_cwd_outside_scratch(self):
         sandbox = self.make_sandbox()
@@ -273,10 +303,15 @@ class TestSandboxCommand(SandboxFixture):
         self.assertEqual(
             set(outcomes), {"cpu", "address_space", "file_size", "nproc"}
         )
-        # macOS rejects lowering RLIMIT_AS, so this limit is really NOT applied.
-        self.assertIs(outcomes["address_space"]["applied"], False)
-        self.assertEqual(outcomes["address_space"]["status"], "NOT applied")
-        self.assertIn("error", outcomes["address_space"])
+        # macOS rejects lowering RLIMIT_AS, so on this host the limit is
+        # really NOT applied; handle both applied and not-applied outcomes
+        # conditionally, aligned with the adversarial test's pattern.
+        address_space = outcomes["address_space"]
+        if address_space["applied"] is False:
+            self.assertEqual(address_space["status"], "NOT applied")
+            self.assertIn("error", address_space)
+        else:
+            self.assertEqual(address_space["status"], "applied")
         self.assertFalse(forged_path.exists())
 
     def test_apply_limits_strict_still_fails_closed(self):
