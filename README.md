@@ -93,11 +93,12 @@ PYTHONPATH=. python3 -m harness.deterministic --owner OWNER --repo REPO --commit
 PYTHONPATH=. python3 -m istari.radagast watch --plan <plan.json> --evidence <file.md> --lock <lock-file> --kill-switch <file>
 ```
 
-`brew install` is not available today: there is no tagged release artifact, no
-published checksum, and no Homebrew formula or tap. The minimal path to one
-would be to cut a tagged release, publish a checksummed source artifact, and
-add a formula or tap pointing at it; that work is not done, and this README
-does not claim otherwise.
+Pushing a `v*` tag runs the release workflow
+([.github/workflows/release.yml](.github/workflows/release.yml)), which
+publishes a source archive built from tracked files plus a `SHA-256SUMS`
+checksum file as a GitHub release. Homebrew remains unsupported: there is no
+Homebrew formula or tap, and none is planned. The supported run method is the
+from-source `PYTHONPATH=. python3 -m ...` command above.
 
 ## Repository layout
 

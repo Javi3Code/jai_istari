@@ -1,0 +1,43 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run package test suite
+        run: PYTHONPATH=. python3 -m unittest discover -s tests -t tests -v
+
+      - name: Run harness test suite
+        run: python3 -m unittest discover -s harness -t . -v
+
+      - name: Build source archive and checksums
+        run: |
+          git archive --format=tar.gz --prefix="istari-${GITHUB_REF_NAME}/" \
+            -o "istari-${GITHUB_REF_NAME}.tar.gz" HEAD
+          sha256sum "istari-${GITHUB_REF_NAME}.tar.gz" > SHA-256SUMS
+
+      - name: Publish release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            "istari-${GITHUB_REF_NAME}.tar.gz" \
+            SHA-256SUMS \
+            --generate-notes
