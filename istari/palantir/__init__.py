@@ -1,8 +1,8 @@
-"""Istari common magic: shared primitives re-exported from the harness.
+"""Istari palantir magic: shared primitives re-exported from the harness.
 
-See :mod:`istari.common.magic` for the primitives and the truthful
+See :mod:`istari.palantir.magic` for the primitives and the truthful
 ``provenance`` contract (labels only, no injection detection), and
-:mod:`istari.common.capabilities` for the shared capability-grant policy.
+:mod:`istari.palantir.capabilities` for the shared capability-grant policy.
 """
 
 from .capabilities import (

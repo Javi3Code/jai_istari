@@ -52,7 +52,7 @@ from istari.bombadil.domain_root import (
     StandingGrant,
     evaluate_grant_request,
 )
-from istari.common.capabilities import (
+from istari.palantir.capabilities import (
     Capability,
     CapabilityPolicy,
     CapabilityPolicyError,

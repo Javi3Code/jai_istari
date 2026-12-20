@@ -17,8 +17,8 @@ from pathlib import Path
 
 ISTARI_MODULES = (
     "istari",
-    "istari.common",
-    "istari.common.magic",
+    "istari.palantir",
+    "istari.palantir.magic",
     "istari.gandalf",
     "istari.radagast",
     "istari.saruman",
@@ -45,23 +45,32 @@ class TestIstariPackage(unittest.TestCase):
                 module = importlib.import_module(name)
                 self.assertIsNotNone(module)
 
-    def test_wizards_tuple_and_common_marker(self):
+    def test_wizards_tuple_and_palantir_marker(self):
         import istari
 
         self.assertEqual(
             istari.WIZARDS, ("gandalf", "radagast", "saruman", "blue")
         )
-        self.assertEqual(istari.COMMON, "common")
+        self.assertEqual(istari.PALANTIR, "palantir")
         for wizard in istari.WIZARDS:
             with self.subTest(wizard=wizard):
                 importlib.import_module(f"istari.{wizard}")
-        importlib.import_module(f"istari.{istari.COMMON}")
+        importlib.import_module(f"istari.{istari.PALANTIR}")
 
-    def test_common_magic_reexports_harness_primitives(self):
+    def test_old_package_paths_are_gone(self):
+        """Clean contract break: no compatibility aliases at the old paths."""
+        import istari
+
+        root = Path(__file__).resolve().parent.parent
+        self.assertFalse(hasattr(istari, "COMMON"))
+        self.assertFalse((root / "istari" / "common").exists())
+        self.assertFalse((root / "istari" / "llm").exists())
+
+    def test_palantir_magic_reexports_harness_primitives(self):
         from harness.gate import heuristics
         from harness.probabilistic import interfaces, sanitizer
-        from istari import common
-        from istari.common import magic
+        from istari import palantir
+        from istari.palantir import magic
 
         self.assertIs(magic.TrustLevel, interfaces.TrustLevel)
         self.assertIs(
@@ -79,12 +88,12 @@ class TestIstariPackage(unittest.TestCase):
         self.assertIs(magic.analyze_text, heuristics.analyze_text)
         self.assertIs(magic.ADVISORY_SEVERITY, heuristics.ADVISORY_SEVERITY)
         # Package-level re-export resolves to the same harness objects.
-        self.assertIs(common.TrustLevel, interfaces.TrustLevel)
-        self.assertIs(common.provenance, magic.provenance)
+        self.assertIs(palantir.TrustLevel, interfaces.TrustLevel)
+        self.assertIs(palantir.provenance, magic.provenance)
 
     def test_provenance_only_labels_data(self):
         from harness.probabilistic.interfaces import TrustLevel
-        from istari.common.magic import provenance
+        from istari.palantir.magic import provenance
 
         record = provenance("https://example.com/repo")
         self.assertEqual(record.source, "https://example.com/repo")

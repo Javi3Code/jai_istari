@@ -19,8 +19,8 @@ import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-ABLITERATED_SOURCE = REPO_ROOT / "istari" / "llm" / "abliterated.py"
-CONNECTOR_MODULE = "istari.llm.abliterated"
+ABLITERATED_SOURCE = REPO_ROOT / "istari" / "silmaril" / "abliterated.py"
+CONNECTOR_MODULE = "istari.silmaril.abliterated"
 FACTORY_NAME = "AbliteratedLLMAdapter"
 CONNECTOR_EXPORTS = frozenset(
     {
@@ -48,11 +48,11 @@ class _Forbidden:
 
     def __call__(self, *args, **kwargs):
         self.calls += 1
-        raise AssertionError(f"{self.label} invoked during istari.llm import")
+        raise AssertionError(f"{self.label} invoked during istari.silmaril import")
 
 
 def _fresh_import_snapshot(module_name: str):
-    """Import ``module_name`` fresh; return (module, loaded istari.llm modules).
+    """Import ``module_name`` fresh; return (module, loaded istari.silmaril modules).
 
     Network, subprocess and thread side effects during import fail loudly.
     """
@@ -65,7 +65,7 @@ def _fresh_import_snapshot(module_name: str):
     saved = {
         name: mod
         for name, mod in sys.modules.items()
-        if name == "istari.llm" or name.startswith("istari.llm.")
+        if name == "istari.silmaril" or name.startswith("istari.silmaril.")
     }
     try:
         for name in saved:
@@ -77,7 +77,7 @@ def _fresh_import_snapshot(module_name: str):
         snapshot = {
             name: mod
             for name, mod in sys.modules.items()
-            if name == "istari.llm" or name.startswith("istari.llm.")
+            if name == "istari.silmaril" or name.startswith("istari.silmaril.")
         }
     finally:
         subprocess.Popen = original_popen
@@ -86,7 +86,7 @@ def _fresh_import_snapshot(module_name: str):
         for name in [
             name
             for name in sys.modules
-            if name == "istari.llm" or name.startswith("istari.llm.")
+            if name == "istari.silmaril" or name.startswith("istari.silmaril.")
         ]:
             del sys.modules[name]
         sys.modules.update(saved)
@@ -115,13 +115,13 @@ def _import_target(call: ast.Call):
 def _scan_runtime_consumers(root: Path) -> list[str]:
     """AST-scan harness/** and istari/** for runtime connector consumers.
 
-    ``istari/llm/__init__.py`` is the allowed re-export and the connector module
-    itself is skipped. Any import of ``istari.llm.abliterated`` or call to its
+    ``istari/silmaril/__init__.py`` is the allowed re-export and the connector module
+    itself is skipped. Any import of ``istari.silmaril.abliterated`` or call to its
     factory from another module is reported.
     """
     excluded = {
-        (root / "istari" / "llm" / "__init__.py").resolve(),
-        (root / "istari" / "llm" / "abliterated.py").resolve(),
+        (root / "istari" / "silmaril" / "__init__.py").resolve(),
+        (root / "istari" / "silmaril" / "abliterated.py").resolve(),
     }
     violations: list[str] = []
     for package in ("harness", "istari"):
@@ -153,12 +153,12 @@ def _scan_runtime_consumers(root: Path) -> list[str]:
                         violations.append(
                             f"{relative}:{node.lineno}: imports from {module}"
                         )
-                    elif module == "istari.llm":
+                    elif module == "istari.silmaril":
                         for alias in node.names:
                             if alias.name in CONNECTOR_EXPORTS:
                                 violations.append(
                                     f"{relative}:{node.lineno}: imports "
-                                    f"{alias.name} from istari.llm"
+                                    f"{alias.name} from istari.silmaril"
                                 )
                 elif isinstance(node, ast.Call):
                     func = node.func
@@ -194,7 +194,7 @@ def _scan_runtime_consumers(root: Path) -> list[str]:
 
 class TestAbliteratedConnectorDisabledByDefault(unittest.TestCase):
     def test_default_construction_is_inert(self):
-        from istari.llm.abliterated import AbliteratedLLMAdapter
+        from istari.silmaril.abliterated import AbliteratedLLMAdapter
 
         adapter = AbliteratedLLMAdapter()
         self.assertFalse(adapter.active)
@@ -204,7 +204,7 @@ class TestAbliteratedConnectorDisabledByDefault(unittest.TestCase):
         self.assertFalse(described["active"])
 
     def test_complete_raises_connector_disabled_when_not_enabled(self):
-        from istari.llm.abliterated import AbliteratedLLMAdapter, ConnectorDisabled
+        from istari.silmaril.abliterated import AbliteratedLLMAdapter, ConnectorDisabled
 
         calls = []
 
@@ -220,7 +220,7 @@ class TestAbliteratedConnectorDisabledByDefault(unittest.TestCase):
         self.assertEqual(calls, [])
 
     def test_describe_reports_designed_and_inactive_by_default(self):
-        from istari.llm.abliterated import AbliteratedLLMAdapter
+        from istari.silmaril.abliterated import AbliteratedLLMAdapter
 
         described = AbliteratedLLMAdapter().describe()
         self.assertEqual(described["status"], "designed")
@@ -230,7 +230,7 @@ class TestAbliteratedConnectorDisabledByDefault(unittest.TestCase):
 
 class TestAbliteratedConnectorActivation(unittest.TestCase):
     def test_enabled_requires_callable_invoke(self):
-        from istari.llm.abliterated import AbliteratedLLMAdapter
+        from istari.silmaril.abliterated import AbliteratedLLMAdapter
 
         with self.assertRaises(ValueError):
             AbliteratedLLMAdapter(enabled=True, invoke=None)
@@ -238,13 +238,13 @@ class TestAbliteratedConnectorActivation(unittest.TestCase):
             AbliteratedLLMAdapter(enabled=True, invoke="not-callable")
 
     def test_enabled_flag_must_be_bool(self):
-        from istari.llm.abliterated import AbliteratedLLMAdapter
+        from istari.silmaril.abliterated import AbliteratedLLMAdapter
 
         with self.assertRaises(TypeError):
             AbliteratedLLMAdapter(enabled="yes", invoke=lambda p: p)
 
     def test_operator_token_validated_and_only_presence_recorded(self):
-        from istari.llm.abliterated import AbliteratedLLMAdapter
+        from istari.silmaril.abliterated import AbliteratedLLMAdapter
 
         with self.assertRaises(ValueError):
             AbliteratedLLMAdapter(
@@ -268,15 +268,15 @@ class TestAbliteratedConnectorActivation(unittest.TestCase):
 
 class TestAbliteratedConnectorOutput(unittest.TestCase):
     def _enabled(self, invoke):
-        from istari.llm.abliterated import AbliteratedLLMAdapter
+        from istari.silmaril.abliterated import AbliteratedLLMAdapter
 
         return AbliteratedLLMAdapter(
             enabled=True, invoke=invoke, model_id="test-abliterated-model"
         )
 
     def test_output_wrapped_as_untrusted_data(self):
-        from istari.common.magic import END_MARKER, START_MARKER_PREFIX
-        from istari.llm.abliterated import LLMResult
+        from istari.palantir.magic import END_MARKER, START_MARKER_PREFIX
+        from istari.silmaril.abliterated import LLMResult
 
         adapter = self._enabled(lambda prompt: "model output")
         result = adapter.complete("prompt")
@@ -324,7 +324,7 @@ class TestAbliteratedConnectorOutput(unittest.TestCase):
 
 class TestAbliteratedConnectorTruthfulness(unittest.TestCase):
     def test_describe_claims_only_design_and_third_party_risks(self):
-        from istari.llm.abliterated import AbliteratedLLMAdapter
+        from istari.silmaril.abliterated import AbliteratedLLMAdapter
 
         described = AbliteratedLLMAdapter().describe()
         self.assertEqual(described["status"], "designed")
@@ -346,7 +346,7 @@ class TestAbliteratedConnectorTruthfulness(unittest.TestCase):
         self.assertTrue(described["advisory"])
 
     def test_describe_active_reflects_runtime_state_only(self):
-        from istari.llm.abliterated import AbliteratedLLMAdapter
+        from istari.silmaril.abliterated import AbliteratedLLMAdapter
 
         active = AbliteratedLLMAdapter(enabled=True, invoke=lambda p: p)
         described = active.describe()
@@ -356,8 +356,8 @@ class TestAbliteratedConnectorTruthfulness(unittest.TestCase):
         self.assertFalse(described["locally_verified"])
 
     def test_module_import_has_no_side_effects(self):
-        _fresh_import("istari.llm")
-        module = _fresh_import("istari.llm.abliterated")
+        _fresh_import("istari.silmaril")
+        module = _fresh_import("istari.silmaril.abliterated")
         self.assertTrue(hasattr(module, "AbliteratedLLMAdapter"))
 
     def test_module_never_imports_gate_decision_functions(self):
@@ -376,7 +376,7 @@ class TestAbliteratedConnectorTruthfulness(unittest.TestCase):
                 self.assertNotIn("harness.gate", mod)
                 self.assertNotIn(mod.split(".")[0], FORBIDDEN_IMPORTS)
         # No gate decision callable is reachable from the module namespace.
-        module = _fresh_import("istari.llm.abliterated")
+        module = _fresh_import("istari.silmaril.abliterated")
         for name in ("evaluate_gate", "DeterministicSecurityGate", "GateDecision"):
             self.assertFalse(
                 hasattr(module, name), f"gate decision name {name} exposed"
@@ -385,7 +385,7 @@ class TestAbliteratedConnectorTruthfulness(unittest.TestCase):
 
 class TestAbliteratedConnectorTamperRevalidation(unittest.TestCase):
     def test_no_public_writable_enabled_attribute(self):
-        from istari.llm.abliterated import AbliteratedLLMAdapter
+        from istari.silmaril.abliterated import AbliteratedLLMAdapter
 
         adapter = AbliteratedLLMAdapter(enabled=True, invoke=lambda p: p)
         # The activation flag is private; there is no public `enabled`
@@ -397,7 +397,7 @@ class TestAbliteratedConnectorTamperRevalidation(unittest.TestCase):
         self.assertTrue(adapter.active)
 
     def test_active_property_is_read_only(self):
-        from istari.llm.abliterated import AbliteratedLLMAdapter
+        from istari.silmaril.abliterated import AbliteratedLLMAdapter
 
         adapter = AbliteratedLLMAdapter()
         self.assertFalse(adapter.active)
@@ -406,7 +406,7 @@ class TestAbliteratedConnectorTamperRevalidation(unittest.TestCase):
         self.assertFalse(adapter.active)
 
     def test_tampered_private_flag_still_fails_closed_without_callable(self):
-        from istari.llm.abliterated import (
+        from istari.silmaril.abliterated import (
             AbliteratedLLMAdapter,
             ConnectorDisabled,
         )
@@ -425,7 +425,7 @@ class TestAbliteratedConnectorTamperRevalidation(unittest.TestCase):
         self.assertEqual(calls, [])
 
     def test_complete_revalidates_invoke_callable_before_invocation(self):
-        from istari.llm.abliterated import (
+        from istari.silmaril.abliterated import (
             AbliteratedLLMAdapter,
             ConnectorDisabled,
         )
@@ -454,12 +454,12 @@ class TestAbliteratedConnectorNoRuntimeConsumer(unittest.TestCase):
             (root / "istari" / "radagast").mkdir(parents=True)
             (root / "harness" / "flows").mkdir(parents=True)
             (root / "istari" / "radagast" / "wired.py").write_text(
-                "from istari.llm.abliterated import AbliteratedLLMAdapter\n"
+                "from istari.silmaril.abliterated import AbliteratedLLMAdapter\n"
                 "adapter = AbliteratedLLMAdapter()\n",
                 encoding="utf-8",
             )
             (root / "harness" / "flows" / "wired.py").write_text(
-                "import istari.llm.abliterated as connector\n"
+                "import istari.silmaril.abliterated as connector\n"
                 "connector.AbliteratedLLMAdapter()\n",
                 encoding="utf-8",
             )
@@ -469,7 +469,7 @@ class TestAbliteratedConnectorNoRuntimeConsumer(unittest.TestCase):
             self.assertIn("istari/radagast/wired.py", joined)
             self.assertIn("harness/flows/wired.py", joined)
 
-    def test_importing_istari_llm_is_inert_and_leaves_gate_decisions_unchanged(
+    def test_importing_istari_silmaril_is_inert_and_leaves_gate_decisions_unchanged(
         self,
     ):
         from harness.gate.security_gate import evaluate_gate
@@ -513,9 +513,9 @@ class TestAbliteratedConnectorNoRuntimeConsumer(unittest.TestCase):
         before = decisions()
         self.assertTrue(before[0].allow)
         self.assertFalse(before[1].allow)
-        _module, fresh_modules = _fresh_import_snapshot("istari.llm")
+        _module, fresh_modules = _fresh_import_snapshot("istari.silmaril")
         after = decisions()
-        # Importing istari.llm never changes gate decisions.
+        # Importing istari.silmaril never changes gate decisions.
         self.assertEqual(after, before)
 
         # The re-export loads the connector module but creates no instance and

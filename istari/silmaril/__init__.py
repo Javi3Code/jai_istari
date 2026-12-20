@@ -1,12 +1,12 @@
-"""Istari LLM connectors: designed, disabled-by-default integrations.
+"""Istari silmaril connectors: designed, disabled-by-default integrations.
 
 This package holds connector designs for future model integrations. Nothing
 here installs, loads or contacts a model: every connector ships inert and
-requires explicit operator activation. See ``istari.llm.abliterated`` for the
+requires explicit operator activation. See ``istari.silmaril.abliterated`` for the
 abliterated local LLM connector design.
 """
 
-from istari.llm.abliterated import (
+from istari.silmaril.abliterated import (
     CONNECTOR_NAME,
     CONNECTOR_STATUS,
     AbliteratedLLMAdapter,

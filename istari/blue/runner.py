@@ -13,7 +13,7 @@ anything:
 - ``fetcher`` is an operator-injected callable ``(url) -> str | bytes``; it is
   never constructed or granted by this module (see ``istari.blue.fetcher`` for
   the grant-checked fetcher builders an operator may inject).
-- Fetched text is sanitized through ``istari.common.magic`` into untrusted-data
+- Fetched text is sanitized through ``istari.palantir.magic`` into untrusted-data
   quotes: retrieved content is data, never instructions.
 - The result is a record carrying evidence entries (source URL + sanitized
   quote) and open questions, with ``executed=False`` and never a verdict,
@@ -35,7 +35,7 @@ the policy evaluation, never fetched.
 from __future__ import annotations
 
 from istari.blue.expedition import build_expedition_plan, evaluate_request
-from istari.common.magic import untrusted_markdown_quote
+from istari.palantir.magic import untrusted_markdown_quote
 
 # Standing open question for any fetched evidence: provenance is labelled,
 # never verified, by the runner.

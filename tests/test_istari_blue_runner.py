@@ -24,7 +24,7 @@ from istari.blue import fetcher as fetcher_module
 from istari.blue import runner
 from istari.blue.expedition import ExpeditionScope
 from istari.blue.fetcher import FetcherError, OperatorGrant, build_fetcher
-from istari.common.magic import (
+from istari.palantir.magic import (
     END_MARKER,
     NEVER_INSTRUCTIONS_MARKER,
     START_MARKER_PREFIX,

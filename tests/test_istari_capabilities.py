@@ -6,7 +6,7 @@ log: minimum tools, per-tool permission scoping, explicit authorization for
 sensitive operations, fail-closed on unknown tools, and project/workspace
 config that may narrow but never widen permissions.
 
-These tests exercise only the public interface of ``istari.common.capabilities``
+These tests exercise only the public interface of ``istari.palantir.capabilities``
 (``load_policy``, ``narrow``, ``CapabilityPolicy.evaluate``) and never write
 inside the repository working tree: every policy file lives in a fresh system
 temp directory removed in teardown.
@@ -20,8 +20,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from istari.common import capabilities
-from istari.common.capabilities import (
+from istari.palantir import capabilities
+from istari.palantir.capabilities import (
     Capability,
     CapabilityPolicy,
     CapabilityPolicyError,
@@ -586,7 +586,7 @@ class TestNarrow(_PolicyFileTestCase):
 
 class TestPublicSurface(unittest.TestCase):
     def test_package_reexports_capability_names(self):
-        from istari import common
+        from istari import palantir
 
         for name in (
             "RiskLevel",
@@ -598,13 +598,13 @@ class TestPublicSurface(unittest.TestCase):
             "narrow",
         ):
             with self.subTest(name=name):
-                self.assertTrue(hasattr(common, name))
-                self.assertIn(name, common.__all__)
+                self.assertTrue(hasattr(palantir, name))
+                self.assertIn(name, palantir.__all__)
         # Existing exports are preserved.
-        from istari.common import magic
+        from istari.palantir import magic
 
-        self.assertIn("provenance", common.__all__)
-        self.assertIs(common.TrustLevel, magic.TrustLevel)
+        self.assertIn("provenance", palantir.__all__)
+        self.assertIs(palantir.TrustLevel, magic.TrustLevel)
 
     def test_module_has_no_execution_side_effects(self):
         # The policy module only decides: it must not shell out or open

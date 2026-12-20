@@ -13,7 +13,7 @@ grant check happens BEFORE any network call:
   refuses any redirect before a second request is made.
 - Fetched content is returned as raw bytes only. Nothing here ever executes
   fetched content; sanitization and quoting belong to the runner via
-  ``istari.common.magic``.
+  ``istari.palantir.magic``.
 
 The module imports stdlib only (``urllib.parse``, ``urllib.request``) and
 performs no network call at import time. Grants live outside agent-writable

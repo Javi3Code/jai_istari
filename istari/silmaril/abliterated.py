@@ -10,7 +10,7 @@ Security contract (non-negotiable):
 
 - The operator callable receives already-sanitized prompt text, never tool
   schemas; the adapter exposes no tool surface at all.
-- Model output is wrapped as untrusted data through ``istari.common.magic``
+- Model output is wrapped as untrusted data through ``istari.palantir.magic``
   and returned as an :class:`LLMResult` whose explicit ``tool_authority`` and
   ``verdict_authority`` fields are ``"none"`` and whose ``advisory`` flag is
   ``True``: the connector can neither call tools nor influence gate verdicts.
@@ -33,7 +33,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Callable
 
-from istari.common.magic import (
+from istari.palantir.magic import (
     Provenance,
     clean_untrusted_text,
     provenance,
