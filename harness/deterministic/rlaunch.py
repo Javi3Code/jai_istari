@@ -45,7 +45,11 @@ The limits spec is a compact JSON object::
   (``launched`` / ``refused`` / ``exec_failed`` / ``usage_error``) so the
   parent can tell "the target ran and exited with code N" from "the launcher
   itself failed before the target started" — a target's own exit code is
-  never swallowed or confused with a launcher failure.
+  never swallowed or confused with a launcher failure. The final ``launched``
+  write is MANDATORY (R4-outcomes-is-not-post-exec-proof): the outcomes file
+  is written BEFORE exec and proves nothing about exec, so a launcher that
+  cannot land the ``launched`` status (after one retry) does not exec —
+  the parents fail closed on any non-final state with a non-zero exit.
 - ``pop_env`` lists environment variables the parent added only so this
   module could import (e.g. ``PYTHONPATH`` pointing at the repository root);
   the launcher removes them before ``execv`` so the target sees exactly the
@@ -74,6 +78,8 @@ code unless the outcomes/status evidence says otherwise):
   written after one retry (R4-STATUS-WRITE-BEST-EFFORT): the parents
   classify this as launch-refusal-unverifiable and fail closed — the
   refusal is never a bare non-zero exit.
+- ``79``  the mandatory ``launched`` status write could not land (after one
+  retry): the target never exec'd — the parents fail closed.
 - ``73``  ``os.execv`` failed: the target never started.
 
 Any other exit code is the target's own: ``execv`` replaces this process, so
@@ -101,6 +107,9 @@ REFUSAL_EXIT_CODE = 97
 # could not land (after one retry). The parents classify this distinct
 # reserved code as launch-refusal-unverifiable and fail closed.
 REFUSAL_UNVERIFIABLE_EXIT_CODE = 78
+# R4-outcomes-is-not-post-exec-proof: the mandatory "launched" write could
+# not land; the launcher does NOT exec (fail closed).
+LAUNCH_STATUS_UNVERIFIABLE_EXIT_CODE = 79
 EXEC_FAILURE_EXIT_CODE = 73
 
 # Launcher protocol states written to the status file.
@@ -364,7 +373,20 @@ def main(argv: list[str] | None = None) -> int:
     for key in _RUNTIME_INJECTED_ENV:
         os.environ.pop(key, None)
     target = argv[2:]
-    _write_json(spec["status_path"], {"state": STATE_LAUNCHED})
+    # R4-outcomes-is-not-post-exec-proof: the final "launched" write is the
+    # verifiable proof the launcher reached the exec stage (the outcomes
+    # file, written earlier, proves nothing about exec). Mandatory: if it
+    # cannot land (after one retry) the launcher does NOT exec — fail closed.
+    launch_status = {"state": STATE_LAUNCHED}
+    if not _write_json(spec["status_path"], launch_status) and not (
+        _write_json(spec["status_path"], launch_status)
+    ):
+        print(
+            "rlaunch: the launched status could not be written; refusing "
+            "to exec",
+            file=sys.stderr,
+        )
+        return LAUNCH_STATUS_UNVERIFIABLE_EXIT_CODE
     try:
         os.execv(target[0], target)
     except OSError as exc:

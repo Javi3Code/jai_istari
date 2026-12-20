@@ -2505,14 +2505,10 @@ class LauncherFailureClassificationTests(SandboxFixture):
         self.assertEqual(result.stdout, "out")
 
     @unittest.skipUnless(sys.platform == "darwin", "Seatbelt sandbox is macOS-only")
-    def test_nonzero_child_exit_without_final_status_returns_child_result(self):
-        # R4-LAUNCHED-STATUS-BEST-EFFORT: the protocol writes are best
-        # effort — a sandboxed child that ran and exited non-zero flows
-        # through as its own result when only the final "launched" status
-        # write failed: the launcher-written outcomes file (written after
-        # the limits are applied and before exec) is the positive evidence
-        # the launcher reached the launch stage, so the exit code is the
-        # child's own, never a launcher-death SandboxError.
+    def test_launcher_death_after_outcomes_write_fails_closed(self):
+        # R3-001/R4-outcomes-is-not-post-exec-proof: outcomes are written
+        # BEFORE exec — a launcher death after that write, before exec, fails
+        # closed; its non-zero exit is never the child's.
         sandbox = self.make_sandbox()
         outcomes = {
             "cpu": {"applied": True, "status": "applied", "value": 30,
@@ -2528,17 +2524,15 @@ class LauncherFailureClassificationTests(SandboxFixture):
                 5, stdout="child-out", protocol={"outcomes": outcomes}
             ),
         ):
-            result = sandbox.run([sys.executable, "-c", "pass"], timeout=30)
-        self.assertEqual(result.exit_code, 5)
-        self.assertEqual(result.stdout, "child-out")
+            with self.assertRaises(SandboxError) as caught:
+                sandbox.run([sys.executable, "-c", "pass"], timeout=30)
+        self.assertIn("launcher died", str(caught.exception))
 
     @unittest.skipUnless(sys.platform == "darwin", "Seatbelt sandbox is macOS-only")
-    def test_nonzero_child_exit_with_startup_marker_and_outcomes_returns_child_result(self):
+    def test_startup_marker_with_outcomes_is_not_proof_of_exec(self):
         # Boundary mirror of the preserved mid-protocol death test: the
-        # startup marker WITHOUT launcher-written outcomes is launcher death;
-        # WITH the outcomes evidence the same non-zero exit is the child's
-        # own — the final status write failed, the launcher did not die
-        # before exec.
+        # startup marker WITH outcomes is still launcher death — outcomes are
+        # written before exec, never proof of exec.
         sandbox = self.make_sandbox()
         outcomes = {
             "cpu": {"applied": True, "status": "applied", "value": 30,
@@ -2552,8 +2546,9 @@ class LauncherFailureClassificationTests(SandboxFixture):
                           "outcomes": outcomes},
             ),
         ):
-            result = sandbox.run([sys.executable, "-c", "pass"], timeout=30)
-        self.assertEqual(result.exit_code, 4)
+            with self.assertRaises(SandboxError) as caught:
+                sandbox.run([sys.executable, "-c", "pass"], timeout=30)
+        self.assertIn("launcher died", str(caught.exception))
 
     @unittest.skipUnless(sys.platform == "darwin", "Seatbelt sandbox is macOS-only")
     def test_exec_failed_status_is_classified_as_launch_failure(self):

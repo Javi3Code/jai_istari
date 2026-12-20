@@ -399,10 +399,8 @@ def _launcher_wrote_outcomes(outcomes_path: Path) -> bool:
     launcher reached the launch stage. The parent pre-creates an empty file
     for it, so the evidence is a valid JSON document: the empty pre-created
     file, or a write truncated by a launcher death mid-write, does not
-    parse. A valid map (even an empty one) means the limits were applied
-    and the launch proceeded: a later best-effort protocol write (the final
-    status) may have failed without the launcher dying, and a non-zero exit
-    code is then the target's own, never a launcher failure.
+    parse. R4-outcomes-is-not-post-exec-proof: a valid map (even an empty
+    one) proves the launch stage was reached, NEVER that exec happened.
     """
     try:
         data = json.loads(outcomes_path.read_text(encoding="utf-8"))
@@ -1851,19 +1849,12 @@ file before building the argv).
         state (usage error, exec failure) raises SandboxError — the child
         result is never trusted and the launch is never silently allowed.
 
-        R3-launcher-death-surfaced-as-child-exit, corrected by
-        R4-LAUNCHED-STATUS-BEST-EFFORT: a launcher that died before
+        R4-outcomes-is-not-post-exec-proof: a launcher that died before
         reporting a final protocol state — no status file, or a non-final
-        state such as the startup marker — AND exited non-zero is launcher
-        death only when the protocol shows it never reached the launch
-        stage. The launcher writes the outcomes file after applying the
-        limits and before exec, so launcher-written outcomes evidence (a
-        valid JSON map; the empty pre-created file does not parse) proves
-        the child ran and a non-zero exit is the child's own result — it
-        flows through even when the best-effort "launched" status write
-        failed. Without that evidence the launcher died before the launch
-        stage: its exit code is never trusted as the child's — fail closed
-        with a clear message. Exit code 0 is the one unconditional
+        state such as the startup marker — AND exited non-zero never
+        reached the child: the outcomes file is written BEFORE exec, so it
+        proves the launch stage, NEVER exec. Fail closed on every non-final
+        state with a non-zero exit (baseline). Exit code 0 is the one unconditional
         exception: the launcher has no path that exits 0 except ``os.execv``
         (the process image becomes the target), so exit code 0 is positive
         evidence the child ran — a missing or non-final protocol state at
@@ -1911,31 +1902,16 @@ file before building the argv).
             detail = (status or {}).get("error") or state
             raise SandboxError(f"failed to launch sandbox: {detail}")
         if state != _RLAUNCH_STATE_LAUNCHED and returncode != 0:
-            # R3-launcher-death-surfaced-as-child-exit, corrected by
-            # R4-LAUNCHED-STATUS-BEST-EFFORT: protocol writes are best
-            # effort, so a missing or non-final state alone does not prove
-            # the child never ran — the launcher has no path that exits 0
-            # except ``os.execv`` (the process image becomes the target), so
-            # every launcher-side outcome is non-zero, but so is the
-            # child's own exit. The outcomes file is the discriminator: the
-            # launcher writes it after applying the limits and before exec,
-            # so launcher-written outcomes evidence proves the launcher
-            # reached the launch stage and the child ran — a non-zero exit
-            # is then the child's own result and flows through even when the
-            # best-effort "launched" status write failed. Without that
-            # evidence (the empty pre-created file, or a write truncated by
-            # a death mid-protocol) the launcher died before the launch
-            # stage: the exit code is the launcher's own, never the child's
-            # — fail closed. Exit code 0 is the one code that can only be
-            # the child's own, so a missing or non-final protocol state at
-            # exit code 0 is a best-effort protocol-write gap, not launcher
-            # death: the child's exit code flows through.
-            if not _launcher_wrote_outcomes(outcomes_path):
-                raise SandboxError(
-                    "failed to launch sandbox: the launcher died before reporting "
-                    f"a launch state (exit code {returncode}); the child's exit "
-                    "code cannot be trusted"
-                )
+            # R4-outcomes-is-not-post-exec-proof: baseline fail closed — a
+            # non-final state with a non-zero exit means the launcher never
+            # reached a verifiable "launched" report, so it never exec'd the
+            # child; outcomes evidence, written before exec, is never proof
+            # of exec.
+            raise SandboxError(
+                "failed to launch sandbox: the launcher died before reporting "
+                f"a launch state (exit code {returncode}); the child's exit "
+                "code cannot be trusted"
+            )
 
     @staticmethod
     def _read_limit_outcomes(outcomes_path: Path) -> dict:

@@ -1510,13 +1510,10 @@ class LauncherFailureClassificationTests(unittest.TestCase):
         self.assertEqual(result.failure["kind"], "crash")
         self.assertEqual(result.failure["exit_code"], 7)
 
-    # R4-LAUNCHED-STATUS-BEST-EFFORT: the protocol writes are best effort —
-    # a scanner that ran and exited non-zero flows through as its own result
-    # when only the final "launched" status write failed: the launcher-
-    # written outcomes file (written after the limits are applied and before
-    # exec) is the positive evidence the launcher reached the launch stage,
-    # so the exit code is the scanner's own, never a runner_error.
-    def test_nonzero_child_exit_without_final_status_returns_child_result(self):
+    # R3-002/R4-outcomes-is-not-post-exec-proof: outcomes are written BEFORE
+    # exec — a launcher death after that write, before exec, fails closed as
+    # a runner_error, never the scanner's crash.
+    def test_launcher_death_after_outcomes_write_fails_closed(self):
         self._fake_semgrep()
         outcomes = {
             "cpu": {"applied": True, "status": "applied", "value": 120,
@@ -1536,15 +1533,13 @@ class LauncherFailureClassificationTests(unittest.TestCase):
         ):
             result = run_semgrep(self.root, timeout=60, env=self._env())
         self.assertFalse(result.ok)
-        self.assertEqual(result.failure["kind"], "crash")
-        self.assertEqual(result.failure["exit_code"], 7)
+        self.assertEqual(result.failure["kind"], "runner_error")
+        self.assertIn("launcher died", result.failure["detail"])
 
-    def test_nonzero_child_exit_with_startup_marker_and_outcomes_returns_child_result(self):
+    def test_startup_marker_with_outcomes_is_not_proof_of_exec(self):
         # Boundary mirror of the preserved mid-protocol death test: the
-        # startup marker WITHOUT launcher-written outcomes is launcher death;
-        # WITH the outcomes evidence the same non-zero exit is the scanner's
-        # own — the final status write failed, the launcher did not die
-        # before exec.
+        # startup marker WITH outcomes is still launcher death — outcomes are
+        # written before exec, never proof of exec.
         self._fake_semgrep()
         outcomes = {
             "cpu": {"applied": True, "status": "applied", "value": 120,
@@ -1560,8 +1555,8 @@ class LauncherFailureClassificationTests(unittest.TestCase):
         ):
             result = run_semgrep(self.root, timeout=60, env=self._env())
         self.assertFalse(result.ok)
-        self.assertEqual(result.failure["kind"], "crash")
-        self.assertEqual(result.failure["exit_code"], 3)
+        self.assertEqual(result.failure["kind"], "runner_error")
+        self.assertIn("launcher died", result.failure["detail"])
 
     # R3-untested-exec-failure-classification-in-parents: the exec_failed
     # and usage_error launcher statuses are classified as runner_error
