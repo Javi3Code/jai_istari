@@ -156,6 +156,7 @@ class Pipeline:
                     "request; denying fail closed"
                 ],
             }
+        token = getattr(request, "approval_token", None)
         try:
             from harness.gate.capability_check import check_capability
 
@@ -173,12 +174,25 @@ class Pipeline:
             ]
         except Exception as exc:  # noqa: BLE001 - governance never crashes the run
             allow = False
+            # Never record str(exc) here: the exception text may embed the
+            # rejected approval token, and evidence is serialized into the
+            # durable report. Record only the exception type name plus a
+            # fixed generic message.
             reasons = [
-                f"capability: governance check failed: "
-                f"{type(exc).__name__}: {exc}"
+                "capability: governance check failed: "
+                f"{type(exc).__name__} (message withheld)"
             ]
         if not allow and not reasons:
             reasons = ["capability: denied without reason"]
+        # Defense in depth: scrub any occurrence of the approval token value
+        # from the recorded reasons before they reach durable evidence.
+        if isinstance(token, str) and token:
+            reasons = [
+                reason.replace(token, "[REDACTED]")
+                if isinstance(reason, str)
+                else reason
+                for reason in reasons
+            ]
         return {"active": True, "allow": allow, "reasons": reasons}
 
     @staticmethod

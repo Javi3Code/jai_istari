@@ -20,6 +20,7 @@ from harness.deterministic.models import (
 )
 from harness.deterministic.phases import PHASES
 from harness.deterministic.pipeline import ADAPTER_NAMES, PhaseAdapters, Pipeline
+from istari.palantir.capabilities import load_policy
 
 EXPECTED_PHASES = [
     (1, "search", "Search for the repository", "URL identified"),
@@ -575,6 +576,235 @@ class TestCapabilityGovernance(unittest.TestCase):
         self.assertFalse(governance["allow"])
         self.assertTrue(governance["reasons"])
         self.assertIn("RuntimeError", " ".join(governance["reasons"]))
+
+    # -- R1: the approval token value never reaches durable evidence --------
+
+    def test_checker_exception_embedding_token_never_leaks_into_evidence(self):
+        """A governance exception whose message embeds the rejected token must
+        not persist the token: evidence is serialized by ``to_dict``."""
+        token = "super-secret-token-abc123"
+        records = []
+        policy = _RecordingPolicy(_allow_decision())
+        request = CapabilityRequest(
+            wizard="gandalf", tool="static_scan", approval_token=token
+        )
+        with mock.patch(
+            "harness.gate.capability_check.check_capability",
+            side_effect=RuntimeError(f"rejected approval token {token}"),
+        ):
+            result = Pipeline(make_adapters(records)).run(
+                make_candidate(),
+                workdir=self.workdir,
+                capability_policy=policy,
+                capability_request=request,
+            )
+        self.assertFalse(result.passed)
+        self.assertEqual(records, [])
+        self.assertEqual(result.phases, [])
+        governance = result.evidence["capability_governance"]
+        self.assertTrue(governance["active"])
+        self.assertFalse(governance["allow"])
+        self.assertTrue(governance["reasons"])
+        # The exception type name is recorded; the message is not.
+        self.assertIn("RuntimeError", " ".join(governance["reasons"]))
+        for reason in governance["reasons"]:
+            self.assertNotIn(token, reason)
+        self.assertNotIn(token, json.dumps(result.to_dict()))
+
+    def test_token_value_in_evaluator_reason_is_redacted(self):
+        """Defense in depth: any occurrence of the approval token value in a
+        recorded reason is replaced with ``[REDACTED]``."""
+        token = "super-secret-token-abc123"
+        records = []
+        policy = _RecordingPolicy(_deny_decision(f"approval token {token} rejected"))
+        request = CapabilityRequest(
+            wizard="gandalf", tool="static_scan", approval_token=token
+        )
+        result = Pipeline(make_adapters(records)).run(
+            make_candidate(),
+            workdir=self.workdir,
+            capability_policy=policy,
+            capability_request=request,
+        )
+        self.assertFalse(result.passed)
+        self.assertEqual(records, [])
+        governance = result.evidence["capability_governance"]
+        self.assertFalse(governance["allow"])
+        self.assertTrue(
+            any("[REDACTED]" in reason for reason in governance["reasons"])
+        )
+        for reason in governance["reasons"]:
+            self.assertNotIn(token, reason)
+        self.assertNotIn(token, json.dumps(result.to_dict()))
+
+    # -- R3: the recorded outcome matches the REAL evaluator decision shape ---
+
+    def _write_policy(self, document):
+        path = Path(self._tmp.name) / "policy.json"
+        path.write_text(json.dumps(document), encoding="utf-8")
+        return path
+
+    def test_real_policy_allow_matches_real_evaluator_decision_shape(self):
+        """Exercise the REAL ``check_capability`` with a real policy built via
+        the ``istari.palantir.capabilities`` public API: the recorded
+        governance outcome must match the real evaluator's decision shape."""
+        policy = load_policy(
+            self._write_policy(
+                {
+                    "version": 1,
+                    "wizards": {
+                        "gandalf": [
+                            {
+                                "name": "static_scan",
+                                "risk": "low",
+                                "read_only": True,
+                                "resource_pattern": "octocat/*",
+                                "needs_approval": False,
+                            }
+                        ]
+                    },
+                }
+            )
+        )
+        request = CapabilityRequest(
+            wizard="gandalf", tool="static_scan", resource="octocat/Hello-World"
+        )
+        records = []
+        result = Pipeline(make_adapters(records)).run(
+            make_candidate(),
+            workdir=self.workdir,
+            capability_policy=policy,
+            capability_request=request,
+        )
+        self.assertTrue(result.passed)
+        self.assertEqual(records, list(EXPECTED_ADAPTERS))
+        decision = policy.evaluate(
+            request.wizard,
+            request.tool,
+            approval_token=request.approval_token,
+            resource=request.resource,
+        )
+        self.assertTrue(decision.allowed)
+        self.assertEqual(
+            result.evidence["capability_governance"],
+            {"active": True, "allow": decision.allowed, "reasons": []},
+        )
+        json.dumps(result.to_dict())
+
+    def test_real_policy_denials_record_the_real_decision_reason(self):
+        """Every real-policy denial path records the real evaluator's
+        ``Decision.reason`` normalized into the ``allow``/``reasons`` shape the
+        production reader consumes, and blocks the run before any phase."""
+        policy = load_policy(
+            self._write_policy(
+                {
+                    "version": 1,
+                    "wizards": {
+                        "gandalf": [
+                            {
+                                "name": "static_scan",
+                                "risk": "low",
+                                "read_only": True,
+                                "resource_pattern": "octocat/*",
+                                "needs_approval": False,
+                            },
+                            {
+                                "name": "deploy",
+                                "risk": "high",
+                                "read_only": False,
+                                "resource_pattern": "*",
+                                "needs_approval": True,
+                            },
+                        ]
+                    },
+                }
+            ),
+            approval_validator=lambda token, wizard, tool: token == "good-token",
+        )
+        cases = [
+            # unknown wizard
+            CapabilityRequest(wizard="sauron", tool="static_scan"),
+            # unknown tool (no grant for wizard)
+            CapabilityRequest(wizard="gandalf", tool="rm-rf"),
+            # resource does not match the grant pattern
+            CapabilityRequest(
+                wizard="gandalf", tool="static_scan", resource="evil/repo"
+            ),
+            # approval required, no token supplied
+            CapabilityRequest(wizard="gandalf", tool="deploy"),
+            # approval token rejected by the bound validator
+            CapabilityRequest(
+                wizard="gandalf", tool="deploy", approval_token="bad-token"
+            ),
+        ]
+        for request in cases:
+            with self.subTest(
+                wizard=request.wizard,
+                tool=request.tool,
+                resource=request.resource,
+            ):
+                records = []
+                result = Pipeline(make_adapters(records)).run(
+                    make_candidate(),
+                    workdir=self.workdir,
+                    capability_policy=policy,
+                    capability_request=request,
+                )
+                self.assertFalse(result.passed)
+                self.assertEqual(records, [])
+                self.assertEqual(result.phases, [])
+                decision = policy.evaluate(
+                    request.wizard,
+                    request.tool,
+                    approval_token=request.approval_token,
+                    resource=request.resource,
+                )
+                self.assertFalse(decision.allowed)
+                governance = result.evidence["capability_governance"]
+                self.assertTrue(governance["active"])
+                # The recorded outcome matches the real evaluator's decision
+                # shape: Decision.allowed/reason normalized into allow/reasons.
+                self.assertEqual(governance["allow"], decision.allowed)
+                self.assertEqual(governance["reasons"], [decision.reason])
+                json.dumps(result.to_dict())
+
+    def test_real_policy_approval_grant_with_valid_token_is_allowed(self):
+        """The approval path of the real policy flows through the pipeline:
+        a valid token grants, an invalid one denies with the real reason."""
+        policy = load_policy(
+            self._write_policy(
+                {
+                    "version": 1,
+                    "wizards": {
+                        "gandalf": [
+                            {
+                                "name": "deploy",
+                                "risk": "high",
+                                "read_only": False,
+                                "resource_pattern": "*",
+                                "needs_approval": True,
+                            }
+                        ]
+                    },
+                }
+            ),
+            approval_validator=lambda token, wizard, tool: token == "good-token",
+        )
+        records = []
+        result = Pipeline(make_adapters(records)).run(
+            make_candidate(),
+            workdir=self.workdir,
+            capability_policy=policy,
+            capability_request=CapabilityRequest(
+                wizard="gandalf", tool="deploy", approval_token="good-token"
+            ),
+        )
+        self.assertTrue(result.passed)
+        self.assertEqual(records, list(EXPECTED_ADAPTERS))
+        self.assertEqual(
+            result.evidence["capability_governance"],
+            {"active": True, "allow": True, "reasons": []},
+        )
 
     def test_policy_without_request_denies_fail_closed(self):
         records = []
