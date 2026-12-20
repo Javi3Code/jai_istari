@@ -534,5 +534,233 @@ class WatchUnchangedTests(unittest.TestCase):
         self.assertFalse(self.lock_path.exists())
 
 
+class StateDecodeGuardTests(unittest.TestCase):
+    """Invalid UTF-8 in the state file is a StateError refusal, not a crash.
+
+    R3-STATE-DECODE-GUARD: ``read_text`` on invalid UTF-8 raises
+    ``UnicodeDecodeError`` (a ``ValueError``), which the old
+    ``FileNotFoundError``/``OSError`` guard let escape as a traceback with
+    exit 1 instead of the documented ``StateError`` refusal (exit 7).
+    """
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="istari-radagast-sched-"))
+        self.signal = self.tmp / "signal.log"
+        self.signal.write_text("alpha\n", encoding="utf-8")
+        self.state_path = self.tmp / "state.json"
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_load_state_invalid_utf8_raises_state_error(self):
+        from istari.radagast.scheduler import StateError, load_state
+
+        self.state_path.write_bytes(b"\xff\xfe\x00 not utf-8")
+        with self.assertRaises(StateError):
+            load_state(self.state_path, 60)
+
+    def test_cli_invalid_utf8_state_exit_7_refusal(self):
+        self.state_path.write_bytes(b"\xff\xfe\x00 not utf-8")
+        result = run_cli(
+            "run-scheduled",
+            "--once",
+            "--interval", "60",
+            "--paths", str(self.signal),
+            "--state", str(self.state_path),
+        )
+        self.assertEqual(result.returncode, 7, result.stderr)
+        self.assertIn("scheduler refused", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        # The refused state file is left untouched.
+        self.assertEqual(
+            self.state_path.read_bytes(), b"\xff\xfe\x00 not utf-8"
+        )
+
+    def test_cli_malformed_json_state_exit_7_refusal(self):
+        self.state_path.write_text("{ not json", encoding="utf-8")
+        result = run_cli(
+            "run-scheduled",
+            "--once",
+            "--interval", "60",
+            "--paths", str(self.signal),
+            "--state", str(self.state_path),
+        )
+        self.assertEqual(result.returncode, 7, result.stderr)
+        self.assertIn("scheduler refused", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_cli_unreadable_state_exit_7_refusal(self):
+        # A directory where the state file belongs is unreadable (OSError).
+        self.state_path.mkdir()
+        result = run_cli(
+            "run-scheduled",
+            "--once",
+            "--interval", "60",
+            "--paths", str(self.signal),
+            "--state", str(self.state_path),
+        )
+        self.assertEqual(result.returncode, 7, result.stderr)
+        self.assertIn("scheduler refused", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_write_state_atomic_unwritable_parent_raises_state_error(self):
+        from istari.radagast.scheduler import (
+            StateError,
+            empty_state,
+            write_state_atomic,
+        )
+
+        read_only = self.tmp / "read-only"
+        read_only.mkdir()
+        os.chmod(read_only, 0o500)
+        try:
+            with self.assertRaises(StateError):
+                write_state_atomic(
+                    read_only / "state.json", empty_state(60)
+                )
+            # No temp file is left behind after the refusal.
+            leftovers = [
+                path for path in read_only.iterdir() if ".tmp." in path.name
+            ]
+            self.assertEqual(leftovers, [])
+        finally:
+            os.chmod(read_only, 0o700)
+
+
+class GracefulStopExitCodeTests(unittest.TestCase):
+    """R4-001: a graceful stop reflects the most recent pass failure.
+
+    Previously a continuous run whose last pass failed still exited 0 on
+    graceful stop; the failure was only recorded in the state file.
+    """
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="istari-radagast-sched-"))
+        self.signal = self.tmp / "signal.log"
+        self.signal.write_text("alpha\n", encoding="utf-8")
+        self.state_path = self.tmp / "state.json"
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_graceful_stop_returns_last_pass_failure_code(self):
+        from istari.radagast.scheduler import run_scheduled
+
+        stop_event = threading.Event()
+        runner = CountingRunner(code=5, stop_after=2, stop_event=stop_event)
+        code = run_scheduled(
+            paths=[self.signal],
+            interval_seconds=60,
+            state_path=self.state_path,
+            clock=FakeClock(),
+            runner=runner,
+            stop_event=stop_event,
+        )
+        self.assertEqual(code, 5)
+        self.assertEqual(runner.calls, [0, 1])
+        state = json.loads(self.state_path.read_text(encoding="utf-8"))
+        self.assertEqual(state["last_exit_code"], 5)
+        self.assertEqual(state["last_status"], "exit 5")
+
+    def test_graceful_stop_returns_zero_when_last_pass_succeeded(self):
+        from istari.radagast.scheduler import run_scheduled
+
+        stop_event = threading.Event()
+        calls: list[int] = []
+
+        def runner(pass_index: int) -> int:
+            calls.append(pass_index)
+            if len(calls) >= 2:
+                stop_event.set()
+            # First pass fails, second (most recent) succeeds.
+            return 5 if pass_index == 0 else 0
+
+        code = run_scheduled(
+            paths=[self.signal],
+            interval_seconds=60,
+            state_path=self.state_path,
+            clock=FakeClock(),
+            runner=runner,
+            stop_event=stop_event,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(calls, [0, 1])
+        state = json.loads(self.state_path.read_text(encoding="utf-8"))
+        self.assertEqual(state["last_exit_code"], 0)
+        self.assertEqual(state["last_status"], "ok")
+
+    def test_graceful_stop_without_any_pass_returns_zero(self):
+        from istari.radagast.scheduler import run_scheduled
+
+        stop_event = threading.Event()
+        stop_event.set()
+        code = run_scheduled(
+            paths=[self.signal],
+            interval_seconds=60,
+            state_path=self.state_path,
+            clock=FakeClock(),
+            runner=CountingRunner(),
+            stop_event=stop_event,
+        )
+        self.assertEqual(code, 0)
+
+
+class PlanWriteRefusalTests(unittest.TestCase):
+    """R4-002: an unwritable plan parent is a clean refusal, not a traceback.
+
+    ``make_watch_runner`` wrote the derived plan file with a plain
+    ``Path.write_text``; a missing/read-only parent escaped as a raw
+    ``OSError`` traceback instead of the documented refusal exit code.
+    """
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="istari-radagast-sched-"))
+        self.signal = self.tmp / "signal.log"
+        self.signal.write_text("alpha\n", encoding="utf-8")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_make_watch_runner_refuses_unwritable_plan_parent(self):
+        from istari.radagast.scheduler import (
+            StateError,
+            make_watch_runner,
+        )
+
+        read_only = self.tmp / "read-only"
+        read_only.mkdir()
+        os.chmod(read_only, 0o500)
+        runner = make_watch_runner(
+            [self.signal],
+            plan_path=read_only / "state.plan.json",
+            evidence_path=read_only / "state.evidence.md",
+            lock_path=read_only / "state.lock",
+            kill_switch_path=read_only / "state.kill-switch",
+        )
+        try:
+            with self.assertRaises(StateError):
+                runner(0)
+        finally:
+            os.chmod(read_only, 0o700)
+
+    def test_cli_plan_write_refusal_exit_7(self):
+        read_only = self.tmp / "read-only"
+        read_only.mkdir()
+        os.chmod(read_only, 0o500)
+        try:
+            result = run_cli(
+                "run-scheduled",
+                "--once",
+                "--interval", "60",
+                "--paths", str(self.signal),
+                "--state", str(read_only / "state.json"),
+            )
+        finally:
+            os.chmod(read_only, 0o700)
+        self.assertEqual(result.returncode, 7, result.stderr)
+        self.assertIn("scheduler refused", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

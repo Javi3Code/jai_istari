@@ -12,7 +12,8 @@ the one-pass watch over a set of watched paths at a fixed interval:
   + ``os.replace``) after every pass;
 - **Graceful stop**: the CLI installs SIGINT/SIGTERM handlers that set
   a stop event; the loop finishes the current pass, records the state
-  and exits 0;
+  and exits with the most recent pass's exit code (0 when that pass
+  succeeded, so a failed last pass is never hidden);
 - **Deterministic and testable**: the clock and the per-pass runner are
   injectable, so tests never sleep for real.
 
@@ -90,7 +91,9 @@ class IntervalBelowFloorError(SchedulerError):
 
 
 class StateError(SchedulerError):
-    """Raised when the state file is unreadable, malformed or unwritable."""
+    """Raised when the state file (or a derived plan file) is unreadable,
+    malformed or unwritable.
+    """
 
 
 class Clock(Protocol):
@@ -143,7 +146,10 @@ def load_state(state_path: Path, interval_seconds: int) -> dict:
         raw = state_path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return empty_state(interval_seconds)
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
+        # UnicodeDecodeError (invalid UTF-8) is a ValueError, not an
+        # OSError: without this guard it escapes as a traceback instead
+        # of the documented StateError refusal.
         raise StateError(
             f"state unreadable: {state_path}: {exc}"
         ) from exc
@@ -234,13 +240,20 @@ def make_watch_runner(
     """
 
     def runner(pass_index: int) -> int:
-        plan_path.write_text(
-            json.dumps(
-                build_plan_from_paths(paths), indent=2, sort_keys=True
+        try:
+            plan_path.write_text(
+                json.dumps(
+                    build_plan_from_paths(paths), indent=2, sort_keys=True
+                )
+                + "\n",
+                encoding="utf-8",
             )
-            + "\n",
-            encoding="utf-8",
-        )
+        except OSError as exc:
+            # A missing/read-only parent must produce the documented
+            # clean refusal exit code, never a raw traceback.
+            raise StateError(
+                f"plan unwritable: {plan_path}: {exc}"
+            ) from exc
         return run_watch(
             plan_path=plan_path,
             evidence_path=evidence_path,
@@ -294,7 +307,8 @@ def run_scheduled(
     Validation (interval floor, non-empty paths) happens before any state
     is read or written. With ``once`` the single pass's exit code is
     returned; in continuous mode a failed pass is recorded in the state
-    and the loop continues, and a graceful stop returns 0.
+    and the loop continues, and a graceful stop returns the most recent
+    pass's exit code (0 when that pass succeeded or no pass ran).
     """
     _validate_interval(interval_seconds)
     if not paths:
@@ -312,10 +326,12 @@ def run_scheduled(
         passes = int(state.get("runs") or 0)
     except (TypeError, ValueError):
         passes = 0
+    last_code = EXIT_OK
     while True:
         if _stopped(stop_event):
             break
         code = runner(passes)
+        last_code = code
         passes += 1
         state["runs"] = passes
         state["last_run"] = _utc_now_iso()
@@ -324,7 +340,7 @@ def run_scheduled(
         if once or (max_passes is not None and passes >= max_passes):
             state["next_due"] = None
             write_state_atomic(state_path, state)
-            return code if once else EXIT_OK
+            return code
         next_due = clock.now() + interval_seconds
         state["next_due"] = next_due
         write_state_atomic(state_path, state)
@@ -333,7 +349,7 @@ def run_scheduled(
             state["next_due"] = None
             write_state_atomic(state_path, state)
             break
-    return EXIT_OK
+    return last_code
 
 
 def build_launchd_plist(
