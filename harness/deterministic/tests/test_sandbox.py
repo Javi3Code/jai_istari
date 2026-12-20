@@ -22,9 +22,11 @@ from harness.deterministic.sandbox import (
     Sandbox,
     SandboxError,
     SandboxLimits,
+    _conservative_package_prefix_roots,
     apply_limits,
     build_profile_text,
     minimal_env,
+    resolve_runtime_read_roots,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -229,6 +231,177 @@ class TestSandboxProfile(SandboxFixture):
     def test_minimal_env_helper_matches_sandbox_env(self):
         sandbox = self.make_sandbox()
         self.assertEqual(minimal_env(sandbox.work), sandbox.env())
+
+
+@unittest.skipUnless(sys.platform == "darwin", "Seatbelt sandbox is macOS-only")
+class TestSandboxRuntimeReadRoots(SandboxFixture):
+    """S2 (audit A1): the package-prefix read roots are the concrete runtime
+    dependency closure when it can be resolved, and the conservative
+    whole-formula-tree grant only as a recorded fail-closed fallback.
+
+    The synthetic Cellar base keeps the resolution tests host-independent;
+    the run-through tests use the real runtime and skip when the host has no
+    Homebrew Cellar layout (nothing to narrow there).
+    """
+
+    SYNTHETIC_BASE = Path(
+        "/opt/homebrew/Cellar/python@3.9/3.9.18/Frameworks/Python.framework/Versions/3.9"
+    )
+    FORMULA_ROOT = "/opt/homebrew/Cellar/python@3.9"
+
+    def test_concrete_resolution_returns_linked_dependency_roots(self):
+        from harness.deterministic import sandbox as sandbox_module
+
+        # The uncovered dependency must exist on disk: a dependency that is
+        # not on disk is provided by the dyld shared cache and is covered
+        # (see test_shared_cache_dependency_is_covered_not_a_failure).
+        with tempfile.TemporaryDirectory() as tmp:
+            dependency = Path(tmp) / "libmpdec.3.dylib"
+            dependency.write_bytes(b"")
+            covered = self.SYNTHETIC_BASE / "Python"
+            with mock.patch.object(
+                sandbox_module,
+                "_otool_dependencies",
+                return_value=[
+                    Path("/usr/lib/libSystem.B.dylib"),
+                    covered,
+                    dependency,
+                ],
+            ):
+                resolution = sandbox_module.resolve_runtime_read_roots(
+                    self.SYNTHETIC_BASE, scratch=Path("/tmp/scratch-x")
+                )
+        self.assertEqual(resolution["mode"], "concrete")
+        self.assertIsNone(resolution["reason"])
+        self.assertEqual(resolution["roots"], [str(dependency.resolve())])
+
+    def test_shared_cache_dependency_is_covered_not_a_failure(self):
+        # System frameworks live in the dyld shared cache, not on disk:
+        # otool cannot inspect them and there is no file to read, so they
+        # are covered rather than a resolution failure (the real host hits
+        # this on every CoreFoundation/libSystem dependency).
+        from harness.deterministic import sandbox as sandbox_module
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dependency = Path(tmp) / "libfoo.dylib"
+            dependency.write_bytes(b"")
+            with mock.patch.object(
+                sandbox_module,
+                "_otool_dependencies",
+                return_value=[
+                    Path(
+                        "/System/Library/Frameworks/CoreFoundation.framework/"
+                        "Versions/A/CoreFoundation"
+                    ),
+                    dependency,
+                ],
+            ):
+                resolution = sandbox_module.resolve_runtime_read_roots(
+                    self.SYNTHETIC_BASE, scratch=Path("/tmp/scratch-x")
+                )
+        self.assertEqual(resolution["mode"], "concrete")
+        self.assertEqual(resolution["roots"], [str(dependency.resolve())])
+
+    def test_fallback_when_resolution_fails_records_reason(self):
+        from harness.deterministic import sandbox as sandbox_module
+
+        with mock.patch.object(
+            sandbox_module,
+            "_otool_dependencies",
+            side_effect=SandboxError("otool -L failed: tool not found"),
+        ):
+            resolution = sandbox_module.resolve_runtime_read_roots(
+                self.SYNTHETIC_BASE, scratch=Path("/tmp/scratch-x")
+            )
+        self.assertEqual(resolution["mode"], "fallback")
+        self.assertIn("otool", resolution["reason"])
+        self.assertEqual(resolution["roots"], [self.FORMULA_ROOT])
+
+    def test_not_applicable_without_cellar_base(self):
+        resolution = resolve_runtime_read_roots(
+            Path("/usr/local/Frameworks/Python.framework/Versions/3.11")
+        )
+        self.assertEqual(resolution["mode"], "not-applicable")
+        self.assertIsNone(resolution["reason"])
+        self.assertEqual(resolution["roots"], [])
+
+    def test_generated_profile_uses_concrete_roots_and_drops_formula_tree(self):
+        from harness.deterministic import sandbox as sandbox_module
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dependency = Path(tmp) / "libmpdec.3.dylib"
+            dependency.write_bytes(b"")
+            with mock.patch(
+                "harness.deterministic.sandbox.sys.base_prefix",
+                str(self.SYNTHETIC_BASE),
+            ), mock.patch.object(
+                sandbox_module,
+                "_otool_dependencies",
+                return_value=[dependency],
+            ):
+                sandbox = self.make_sandbox()
+        text = sandbox.profile_text
+        # The concrete dependency root is granted...
+        self.assertIn(
+            f'(allow file-read* (subpath "{dependency.resolve()}"))', text
+        )
+        # ...and the whole-formula-tree grant is gone for the resolvable case.
+        self.assertNotIn(
+            f'(allow file-read* (subpath "{self.FORMULA_ROOT}"))', text
+        )
+        self.assertIn("S2 read roots: concrete", text)
+        resolution = sandbox.to_dict()["read_root_resolution"]
+        self.assertEqual(resolution["mode"], "concrete")
+        self.assertEqual(resolution["roots"], [str(dependency.resolve())])
+
+    def test_fallback_profile_keeps_formula_tree_root_and_records_reason(self):
+        from harness.deterministic import sandbox as sandbox_module
+
+        with mock.patch(
+            "harness.deterministic.sandbox.sys.base_prefix",
+            str(self.SYNTHETIC_BASE),
+        ), mock.patch.object(
+            sandbox_module,
+            "_otool_dependencies",
+            side_effect=OSError("otool not found"),
+        ):
+            sandbox = self.make_sandbox()
+        text = sandbox.profile_text
+        # PRESERVE: with resolution unavailable the conservative grant is
+        # kept exactly as before...
+        self.assertIn(
+            f'(allow file-read* (subpath "{self.FORMULA_ROOT}"))', text
+        )
+        # ...and the reason is recorded in the policy output and the evidence.
+        self.assertIn("S2 read roots: conservative fallback", text)
+        self.assertIn("otool not found", text)
+        resolution = sandbox.to_dict()["read_root_resolution"]
+        self.assertEqual(resolution["mode"], "fallback")
+        self.assertIn("otool not found", resolution["reason"])
+
+    @unittest.skipUnless(
+        _conservative_package_prefix_roots(Path(sys.base_prefix).resolve()),
+        "requires a Homebrew Cellar layout to narrow",
+    )
+    def test_fallback_still_executes_child_on_real_runtime(self):
+        # PRESERVE differential: with resolution unavailable the sandbox
+        # behaves exactly as before — the conservative policy still launches
+        # the interpreter successfully.
+        from harness.deterministic import sandbox as sandbox_module
+
+        with mock.patch.object(
+            sandbox_module,
+            "_otool_dependencies",
+            side_effect=OSError("otool not found"),
+        ):
+            sandbox = self.make_sandbox()
+            resolution = sandbox.to_dict()["read_root_resolution"]
+            result = sandbox.run(
+                [sys.executable, "-c", "print('ok')"], timeout=30
+            )
+        self.assertEqual(resolution["mode"], "fallback")
+        self.assertEqual(result.exit_code, 0, msg=result.stderr)
+        self.assertIn("ok", result.stdout)
 
 
 class TestSandboxCommand(SandboxFixture):

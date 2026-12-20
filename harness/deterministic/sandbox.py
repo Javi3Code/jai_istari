@@ -10,6 +10,19 @@ disposable scratch, restricts execution to the concrete Python executables the
 pipeline runs, and the child gets CPU/RAM/file-size/process limits and a
 scrubbed environment with no credentials.
 
+Package-prefix read roots (S2, audit A1): the pre-S2 policy granted read over
+the whole Homebrew formula tree, exposing far more than the Python runtime
+needs (IDLE.app, launcher apps, headers, libexec, share, ...). The resolver
+derives the concrete roots from the runtime itself: the interpreter and the
+framework binaries plus their real linked dependency closure, inspected
+parent-side with ``otool -L``. When concrete resolution fails for any reason
+(otool missing, unreadable binary, ``@rpath``/``@loader_path`` dependency, ...),
+the conservative whole-formula-tree grant is kept as a fail-closed fallback and
+the reason is recorded both in the profile (a ``;`` comment, which
+``sandbox-exec`` accepts) and in the evidence (``Sandbox.to_dict``). A base
+prefix outside a Homebrew Cellar layout has no package-prefix grant to narrow
+and is reported ``not-applicable``, exactly as before.
+
 Profile-integrity invariant (F1 + S3): every launch uses a fresh, unique profile
 file created exclusively (O_EXCL) at mode 0444 in a parent-owned directory
 outside the child-writable scratch. The sandboxed child's own profile denies it
@@ -69,6 +82,13 @@ from pathlib import Path
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 DEFAULT_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 NPROC_LIMIT = 256
+
+# S2 (audit A1): concrete runtime read-root resolution. ``otool -L`` inspects
+# the trusted runtime parent-side (outside the sandbox); the dependency walk
+# is bounded and cycle-safe so a pathological link graph cannot hang the
+# parent.
+OTool = "/usr/bin/otool"
+DEPENDENCY_WALK_MAX_DEPTH = 8
 
 # F6 watcher cadence: the integrity watcher starts at the launch-window
 # interval and doubles each poll up to a cap, instead of re-reading and
@@ -289,9 +309,50 @@ def python_executable_literals() -> list[str]:
     return literals
 
 
-def _package_prefix_roots(base: Path) -> list[Path]:
+def python_runtime_search_paths() -> list[Path]:
+    """Resolved ancestor directories and symlink entries of the as-launched
+    interpreter.
+
+    The kernel walks the as-launched path component by component; a symlinked
+    component resolves elsewhere (e.g. ``/opt/homebrew/opt/python@3.15`` ->
+    the Cellar versioned root), so the directories the kernel actually
+    searches are the RESOLVED ancestors of the as-launched path. The literal
+    ancestor rules derived from the as-launched path do not match those
+    resolved targets, so they are granted explicitly as literals: search
+    permission on the directory itself, not on its entries.
+
+    The kernel also reads the final symlink entry itself at the path its
+    parent components resolve to (e.g. the Cellar ``bin/python3.15`` symlink
+    behind the opt symlink), not only its fully resolved target, so that
+    partially resolved entry is granted as a literal too.
+    """
+    paths: list[Path] = []
+    executable = Path(sys.executable)
+    for ancestor in _path_ancestors(executable):
+        resolved = ancestor.resolve()
+        if resolved not in paths:
+            paths.append(resolved)
+    entry = executable.parent.resolve() / executable.name
+    if entry not in paths:
+        paths.append(entry)
+    return paths
+
+
+def _flatten(text: str) -> str:
+    """Collapse all whitespace runs (including newlines) into single spaces.
+
+    Used for reason strings embedded in a single-line profile comment.
+    """
+    return " ".join(text.split())
+
+
+def _conservative_package_prefix_roots(base: Path) -> list[Path]:
     """Homebrew Cellar layout: the formula root whose whole tree the runtime
-    needs (symlink resolution reaches paths outside the versioned base)."""
+    needs (symlink resolution reaches paths outside the versioned base).
+
+    The pre-S2 conservative grant, kept as the fail-closed fallback when
+    concrete runtime resolution fails.
+    """
     parts = base.parts
     for index in range(len(parts) - 2):
         if parts[index] == "Cellar":
@@ -299,7 +360,187 @@ def _package_prefix_roots(base: Path) -> list[Path]:
     return []
 
 
-def _read_allow_rules(scratch: Path, python_paths: list[Path]) -> list[str]:
+def _otool_dependencies(binary: Path) -> list[Path]:
+    """Direct linked dependencies of ``binary``, inspected parent-side.
+
+    Runs ``otool -L`` outside the sandbox: the parent inspects its own
+    trusted runtime. Raises ``SandboxError`` when otool cannot inspect the
+    binary or reports a dependency the resolver cannot concretely resolve
+    (relative path, ``@rpath``/``@loader_path``), so callers fail closed to
+    the conservative fallback.
+    """
+    try:
+        completed = subprocess.run(
+            [OTool, "-L", str(binary)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SandboxError(f"otool -L failed for {binary}: {exc}") from exc
+    if completed.returncode != 0:
+        raise SandboxError(
+            f"otool -L exited {completed.returncode} for {binary}: "
+            f"{_flatten(completed.stderr)}"
+        )
+    dependencies: list[Path] = []
+    for line in completed.stdout.splitlines()[1:]:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        token = stripped.split()[0]
+        if token.startswith("@"):
+            raise SandboxError(
+                f"otool -L reported an unresolvable dependency for {binary}: "
+                f"{token}"
+            )
+        dependency = Path(token)
+        if not dependency.is_absolute():
+            raise SandboxError(
+                f"otool -L reported a non-absolute dependency for {binary}: "
+                f"{token}"
+            )
+        dependencies.append(dependency)
+    return dependencies
+
+
+def _is_covered_by_existing_rules(
+    path: Path, base: Path, scratch: Path | None
+) -> bool:
+    """True when ``path`` (resolved) is already readable through the rules
+    the policy grants independently of the package prefix: the runtime base
+    prefix, the standard system roots, or the disposable scratch."""
+    resolved = path.resolve()
+    for covered in (base, Path("/usr/lib"), Path("/System/Library")):
+        if _is_within(resolved, covered):
+            return True
+    if scratch is not None and _is_within(resolved, scratch):
+        return True
+    return False
+
+
+def _resolve_concrete_runtime_roots(
+    base: Path, scratch: Path | None
+) -> list[Path]:
+    """Concrete read roots the runtime actually links, beyond the existing
+    rules.
+
+    Walks the interpreter's and the framework binary's full linked dependency
+    closure (``otool -L``, bounded depth, cycle-safe) and returns the resolved
+    paths that are not already covered by the existing rules. Raises
+    ``SandboxError`` on any resolution failure so the caller fails closed.
+    """
+    binaries: list[Path] = []
+    executable = Path(sys.executable)
+    binaries.append(executable)
+    resolved_executable = executable.resolve()
+    if resolved_executable not in binaries:
+        binaries.append(resolved_executable)
+    framework_binary = base / "Resources/Python.app/Contents/MacOS/Python"
+    if framework_binary.exists() and framework_binary not in binaries:
+        binaries.append(framework_binary)
+    roots: list[Path] = []
+    seen: set[Path] = set()
+
+    def walk(binary: Path, depth: int) -> None:
+        if depth > DEPENDENCY_WALK_MAX_DEPTH or binary in seen:
+            return
+        seen.add(binary)
+        try:
+            dependencies = _otool_dependencies(binary)
+        except OSError as exc:
+            raise SandboxError(f"cannot inspect {binary}: {exc}") from exc
+        for dependency in dependencies:
+            resolved = dependency.resolve()
+            if not resolved.exists():
+                # Not on disk: provided by the dyld shared cache (system
+                # frameworks and libraries), which lives under the already-
+                # granted /System/Library tree; there is no file to read and
+                # otool cannot inspect it, so it is covered, not a failure.
+                continue
+            if not _is_covered_by_existing_rules(resolved, base, scratch):
+                if resolved not in seen:
+                    seen.add(resolved)
+                    roots.append(resolved)
+            walk(resolved, depth + 1)
+
+    for binary in binaries:
+        walk(binary, 0)
+    return roots
+
+
+def resolve_runtime_read_roots(base: Path, scratch: Path | None = None) -> dict:
+    """Evidence record of how the package-prefix read roots were resolved.
+
+    S2 (audit A1): the whole-formula-tree grant is replaced by the concrete
+    runtime dependency roots when they can be resolved; the conservative
+    grant is the fail-closed fallback. Returns ``{"mode": ..., "reason": ...,
+    "roots": [...]}``:
+
+    - ``"concrete"``: the runtime's real linked dependencies were resolved
+      (``otool -L`` over the interpreter and framework binaries); ``roots``
+      are the concrete dependency files outside the already-granted trees
+      (empty when the closure is fully covered). No formula-tree grant.
+    - ``"fallback"``: concrete resolution failed; ``roots`` is the
+      conservative whole-formula-tree grant and ``reason`` records why.
+    - ``"not-applicable"``: the base prefix is not a Homebrew Cellar formula
+      tree, so there is no package-prefix grant to narrow (as before).
+    """
+    conservative = _conservative_package_prefix_roots(base)
+    if not conservative:
+        return {"mode": "not-applicable", "reason": None, "roots": []}
+    try:
+        concrete = _resolve_concrete_runtime_roots(base, scratch)
+    except (SandboxError, OSError, ValueError) as exc:
+        return {
+            "mode": "fallback",
+            "reason": _flatten(str(exc)),
+            "roots": [str(root) for root in conservative],
+        }
+    return {
+        "mode": "concrete",
+        "reason": None,
+        "roots": [str(root) for root in concrete],
+    }
+
+
+def _package_prefix_roots(base: Path, scratch: Path | None = None) -> list[Path]:
+    """Read roots for the package prefix (S2/A1): the concrete runtime
+    dependency roots when resolvable, otherwise the conservative
+    whole-formula-tree fallback. Returns the list of Paths used to build the
+    read allow rules."""
+    resolution = resolve_runtime_read_roots(base, scratch)
+    return [Path(root) for root in resolution["roots"]]
+
+
+def _read_root_resolution_note(resolution: dict) -> str:
+    """Profile comment recording how the read roots were resolved (S2).
+
+    Seatbelt profiles are Scheme-based and ``;`` comments are accepted by
+    ``sandbox-exec``; the note keeps the fallback reason visible in the policy
+    output itself, next to the rules it produced.
+    """
+    mode = resolution.get("mode")
+    if mode == "fallback":
+        reason = _flatten(str(resolution.get("reason") or "unrecorded"))
+        return f"; S2 read roots: conservative fallback: {reason}"
+    if mode == "concrete":
+        return (
+            "; S2 read roots: concrete "
+            "(otool -L resolution of the runtime dependency closure)"
+        )
+    return (
+        "; S2 read roots: not applicable "
+        "(base prefix is not a Homebrew Cellar formula tree)"
+    )
+
+
+def _read_allow_rules(
+    scratch: Path,
+    python_paths: list[Path],
+    read_root_resolution: dict | None = None,
+) -> list[str]:
     """Explicit read allowlist: deny default stays, reads are path-filtered.
 
     Each tree is granted as a subpath plus a literal rule for every ancestor
@@ -337,8 +578,18 @@ def _read_allow_rules(scratch: Path, python_paths: list[Path]) -> list[str]:
     add_tree(scratch)
     for path in python_paths:
         add_tree(path)
+    # The kernel searches the RESOLVED ancestors of the as-launched
+    # interpreter (symlinked components resolve elsewhere, e.g. the Homebrew
+    # opt symlink into the Cellar); grant them as literals so the exec chain
+    # is searchable without a whole-tree grant.
+    for search_path in python_runtime_search_paths():
+        add(str(search_path), False)
     base = Path(sys.base_prefix).resolve()
-    for root in _package_prefix_roots(base):
+    if read_root_resolution is None:
+        roots = _package_prefix_roots(base, scratch)
+    else:
+        roots = [Path(root) for root in read_root_resolution["roots"]]
+    for root in roots:
         add(str(root), True)
     rules.append('(allow file-read* (subpath "/usr/lib"))')
     rules.append('(allow file-read* (subpath "/System/Library"))')
@@ -353,6 +604,7 @@ def build_profile_text(
     *,
     python_paths: list[Path] | None = None,
     exec_literals: list[str] | None = None,
+    read_root_resolution: dict | None = None,
 ) -> str:
     """Seatbelt profile: deny default, explicit read allowlist, no network
     rule, writes only to scratch, execution only of the concrete Python
@@ -361,9 +613,19 @@ def build_profile_text(
         python_paths = python_runtime_read_paths()
     if exec_literals is None:
         exec_literals = python_executable_literals()
+    if read_root_resolution is None:
+        read_root_resolution = resolve_runtime_read_roots(
+            Path(sys.base_prefix).resolve(), scratch
+        )
     escaped = _escape_profile_path(str(scratch))
-    lines = ["(version 1)", "(deny default)"]
-    lines.extend(_read_allow_rules(scratch, python_paths))
+    lines = [
+        "(version 1)",
+        "(deny default)",
+        _read_root_resolution_note(read_root_resolution),
+    ]
+    lines.extend(
+        _read_allow_rules(scratch, python_paths, read_root_resolution)
+    )
     lines.append("(deny file-write*)")
     lines.append(f'(allow file-write* (subpath "{escaped}"))')
     lines.append('(allow file-write* (literal "/dev/null"))')
@@ -485,7 +747,14 @@ class Sandbox:
             self.root = scratch / "repo"
             shutil.copytree(self.source_root, self.root, symlinks=True)
             _make_read_only(self.root)
-            self.profile_text = build_profile_text(scratch)
+            # S2: resolve the package-prefix read roots once; the same record
+            # feeds the profile (rules + comment) and the evidence (to_dict).
+            self._read_root_resolution = resolve_runtime_read_roots(
+                Path(sys.base_prefix).resolve(), scratch
+            )
+            self.profile_text = build_profile_text(
+                scratch, read_root_resolution=self._read_root_resolution
+            )
             self._profile_digest = _profile_digest(self.profile_text)
             # F5: the canonical ``sandbox.sb`` is an unused template — no
             # launch reads it (``run`` always creates and verifies a fresh
@@ -738,6 +1007,7 @@ file before building the argv).
             "profile_path": str(self.profile_path),
             "sandbox_exec": self.sandbox_exec,
             "limits": self.limits.to_dict(),
+            "read_root_resolution": dict(self._read_root_resolution),
         }
 
     def destroy(self) -> None:

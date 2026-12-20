@@ -30,6 +30,7 @@ from harness.deterministic.sandbox import (
     apply_limits,
     build_profile_text,
     minimal_env,
+    resolve_runtime_read_roots,
 )
 
 
@@ -206,6 +207,54 @@ class TestSandboxProfile(SandboxFixture):
     def test_minimal_env_helper_matches_sandbox_env(self):
         sandbox = self.make_sandbox()
         self.assertEqual(minimal_env(sandbox.work), sandbox.env())
+
+
+@unittest.skipUnless(sys.platform == "darwin", "Seatbelt sandbox is macOS-only")
+class TestSandboxReadRootResolution(SandboxFixture):
+    """S2 (audit A1): the read-root resolution is recorded in the evidence
+    (``Sandbox.to_dict``) and in the profile itself, and a failed concrete
+    resolution falls back to the conservative grant with the reason kept."""
+
+    def test_resolution_record_is_present_and_well_formed(self):
+        sandbox = self.make_sandbox()
+        resolution = sandbox.to_dict()["read_root_resolution"]
+        self.assertEqual(
+            set(resolution), {"mode", "reason", "roots"}
+        )
+        self.assertIn(resolution["mode"], {"concrete", "fallback", "not-applicable"})
+        self.assertIsInstance(resolution["roots"], list)
+        if resolution["mode"] == "fallback":
+            self.assertTrue(resolution["reason"])
+        else:
+            self.assertIsNone(resolution["reason"])
+
+    def test_failed_resolution_falls_back_with_reason_in_policy_and_evidence(self):
+        from harness.deterministic import sandbox as sandbox_module
+
+        with mock.patch.object(
+            sandbox_module,
+            "_otool_dependencies",
+            side_effect=OSError("otool not found"),
+        ):
+            sandbox = self.make_sandbox()
+        text = sandbox.profile_text
+        resolution = sandbox.to_dict()["read_root_resolution"]
+        self.assertEqual(resolution["mode"], "fallback")
+        self.assertIn("otool not found", resolution["reason"])
+        # The reason is visible in the policy output itself.
+        self.assertIn("S2 read roots: conservative fallback", text)
+        self.assertIn("otool not found", text)
+
+    def test_resolver_matches_the_package_prefix_roots_contract(self):
+        # The contract of _package_prefix_roots (the list of Paths used to
+        # build the read rules) is preserved: it returns exactly the roots
+        # the resolution record reports.
+        from harness.deterministic.sandbox import _package_prefix_roots
+
+        base = Path(sys.base_prefix).resolve()
+        resolution = resolve_runtime_read_roots(base)
+        roots = _package_prefix_roots(base)
+        self.assertEqual([str(root) for root in roots], resolution["roots"])
 
 
 class TestSandboxCommand(SandboxFixture):
