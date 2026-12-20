@@ -34,7 +34,12 @@ import sys
 import tarfile
 import tempfile
 import time
-import tomllib
+try:
+    import tomllib
+except ImportError:  # pragma: no cover - Python < 3.11 only
+    # TOML manifest parsing degrades to a recorded unparsed_manifest
+    # risk (see _toml_loads); the module stays importable.
+    tomllib = None  # type: ignore[assignment]
 import urllib.parse
 import urllib.request
 from collections.abc import Mapping
@@ -1052,10 +1057,24 @@ def _parse_requirements_txt(
         _add_requirement(manifest, line, declared, risks, scope)
 
 
+def _toml_loads(text: str) -> dict:
+    """Load TOML text, degrading clearly when tomllib is unavailable.
+
+    On Python 3.11+ this is a plain ``tomllib.loads`` call; on older
+    interpreters the ValueError is recorded by the manifest scanner as
+    an ``unparsed_manifest`` risk (fail closed).
+    """
+    if tomllib is None:
+        raise ValueError(
+            "TOML manifest parsing requires tomllib (Python 3.11+)"
+        )
+    return tomllib.loads(text)
+
+
 def _parse_pyproject(
     manifest: str, text: str, declared: list, risks: list
 ) -> None:
-    data = tomllib.loads(text)
+    data = _toml_loads(text)
     project = data.get("project") or {}
     if isinstance(project, dict):
         for raw in project.get("dependencies") or []:
@@ -1218,7 +1237,7 @@ def _parse_go_mod(manifest: str, text: str, declared: list, risks: list) -> None
 def _parse_cargo_toml(
     manifest: str, text: str, declared: list, risks: list
 ) -> None:
-    data = tomllib.loads(text)
+    data = _toml_loads(text)
     sections: list[tuple[str, dict]] = []
     for key in ("dependencies", "dev-dependencies", "build-dependencies"):
         if isinstance(data.get(key), dict):
@@ -1598,7 +1617,7 @@ def _parse_pnpm_lock(
 def _parse_cargo_lock(
     manifest: str, text: str, declared: list, risks: list
 ) -> None:
-    data = tomllib.loads(text)
+    data = _toml_loads(text)
     packages = data.get("package")
     if not isinstance(packages, list):
         raise ValueError("Cargo.lock has no [[package]] entries")
@@ -1709,7 +1728,7 @@ def _parse_go_sum(
 def _parse_poetry_lock(
     manifest: str, text: str, declared: list, risks: list
 ) -> None:
-    data = tomllib.loads(text)
+    data = _toml_loads(text)
     packages = data.get("package")
     if not isinstance(packages, list):
         raise ValueError("poetry.lock has no [[package]] entries")
@@ -1759,7 +1778,7 @@ def _parse_poetry_lock(
 def _parse_uv_lock(
     manifest: str, text: str, declared: list, risks: list
 ) -> None:
-    data = tomllib.loads(text)
+    data = _toml_loads(text)
     packages = data.get("package")
     if not isinstance(packages, list):
         raise ValueError("uv.lock has no [[package]] entries")

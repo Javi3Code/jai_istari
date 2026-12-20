@@ -115,6 +115,33 @@ class RequirementsParsingTests(CycloneDxTestCase):
         with self.assertRaises(CycloneDxError):
             self.build(timestamp=self.FIXED_TS)
 
+    def test_diamond_r_include_is_not_a_cycle(self):
+        # A -> B, A -> C, B -> D, C -> D: two branches reach d.txt.
+        # Per-branch tracking must not misreport this as circular.
+        self.write("requirements.txt", "-r b.txt\n-r c.txt\n")
+        self.write("b.txt", "-r d.txt\nb-pkg==1.0\n")
+        self.write("c.txt", "-r d.txt\nc-pkg==2.0\n")
+        self.write("d.txt", "d-pkg==3.0\n")
+        sbom = self.build(timestamp=self.FIXED_TS)
+        purls = [entry["purl"] for entry in sbom["components"]]
+        self.assertEqual(
+            purls,
+            [
+                "pkg:pypi/b-pkg@1.0",
+                "pkg:pypi/c-pkg@2.0",
+                "pkg:pypi/d-pkg@3.0",
+            ],
+        )
+
+    def test_cycle_error_message_names_the_reincluded_path(self):
+        self.write("requirements.txt", "-r loop.txt\n")
+        self.write("loop.txt", "-r requirements.txt\n")
+        from istari.saruman.cyclonedx import CycloneDxError
+
+        with self.assertRaises(CycloneDxError) as ctx:
+            self.build(timestamp=self.FIXED_TS)
+        self.assertIn("circular -r include detected", str(ctx.exception))
+
     def test_missing_r_include_target_is_rejected(self):
         self.write("requirements.txt", "-r absent.txt\n")
         from istari.saruman.cyclonedx import CycloneDxError
@@ -255,6 +282,42 @@ class ComponentShapeTests(CycloneDxTestCase):
         entry = sbom["components"][0]
         self.assertEqual(entry["name"], "zope-interface")
         self.assertEqual(entry["purl"], "pkg:pypi/zope-interface@5.0")
+
+    def test_pinned_and_unpinned_merge_into_one_component(self):
+        # One component per normalized name: the pinned version wins
+        # and the unpinned declaration is recorded in properties.
+        self.write("requirements.txt", "requests>=2.0\nrequests==2.31.0\n")
+        sbom = self.build(timestamp=self.FIXED_TS)
+        self.assertEqual(len(sbom["components"]), 1)
+        entry = sbom["components"][0]
+        self.assertEqual(entry["purl"], "pkg:pypi/requests@2.31.0")
+        self.assertEqual(entry["version"], "2.31.0")
+        self.assertEqual(
+            entry["properties"],
+            [
+                {
+                    "name": "istari:saruman:also-declared-unpinned",
+                    "value": "true",
+                }
+            ],
+        )
+
+    def test_distinct_pinned_versions_keep_one_component_each(self):
+        # Two distinct pinned versions are not a pinned/unpinned
+        # conflict: each keeps its own component (previous behavior).
+        self.write(
+            "requirements.txt", "requests==2.31.0\nrequests==2.32.0\n"
+        )
+        sbom = self.build(timestamp=self.FIXED_TS)
+        self.assertEqual(
+            [entry["purl"] for entry in sbom["components"]],
+            ["pkg:pypi/requests@2.31.0", "pkg:pypi/requests@2.32.0"],
+        )
+
+    def test_dead_versions_display_helper_is_removed(self):
+        from istari.saruman import cyclonedx
+
+        self.assertFalse(hasattr(cyclonedx, "_versions_display"))
 
 
 class DeterminismTests(CycloneDxTestCase):
@@ -408,6 +471,33 @@ class VerifyTests(CycloneDxTestCase):
         )
         self.assertEqual(report["changed"], [])
 
+    def test_verify_rejects_malformed_declared_components(self):
+        from istari.saruman.cyclonedx import CycloneDxError, verify_cyclonedx
+
+        self.write("requirements.txt", "six==1.16.0\n")
+        malformed = (
+            # missing name/purl entirely
+            {
+                "bomFormat": "CycloneDX",
+                "components": [{"type": "library"}],
+            },
+            # wrong types
+            {
+                "bomFormat": "CycloneDX",
+                "components": [
+                    {"name": 5, "purl": "pkg:pypi/six"}
+                ],
+            },
+            # component not an object
+            {
+                "bomFormat": "CycloneDX",
+                "components": ["not-an-object"],
+            },
+        )
+        for sbom in malformed:
+            with self.assertRaises(CycloneDxError):
+                verify_cyclonedx(self.target, sbom)
+
     def test_verify_never_modifies_the_target(self):
         from istari.saruman.cyclonedx import verify_cyclonedx
 
@@ -511,6 +601,26 @@ class CliTests(CycloneDxTestCase):
         self.assertIn("cyclonedx-verify failed", verified.stderr)
         self.assertIn("changed: requests 2.31.0 -> 2.32.0", verified.stderr)
 
+    def test_cli_cyclonedx_timestamp_option_is_byte_identical(self):
+        self.write("requirements.txt", "six==1.16.0\n")
+        first = self.tmp / "first.json"
+        second = self.tmp / "second.json"
+        for out in (first, second):
+            result = run_cli(
+                "cyclonedx",
+                str(self.target),
+                "-o",
+                str(out),
+                "--timestamp",
+                "2026-01-01T00:00:00Z",
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(first.read_bytes(), second.read_bytes())
+        data = json.loads(first.read_text(encoding="utf-8"))
+        self.assertEqual(
+            data["metadata"]["timestamp"], "2026-01-01T00:00:00Z"
+        )
+
     def test_cli_missing_target_is_rejected(self):
         result = run_cli(
             "cyclonedx", str(self.tmp / "nope"), "-o", str(self.out)
@@ -567,6 +677,184 @@ class NoExternalProcessTests(unittest.TestCase):
         joined = " ".join(info["notes"]).lower()
         self.assertIn("cyclonedx", joined)
         self.assertIn("offline", joined)
+
+
+class Pep508BranchTests(unittest.TestCase):
+    """Documented parse_pep508 branches (audit finding
+    R3-pep508-branches-untested)."""
+
+    def test_direct_url_reference_yields_no_version(self):
+        from istari.saruman.cyclonedx import parse_pep508
+
+        name, extras, version = parse_pep508(
+            "foo @ https://example.invalid/foo-1.0.tar.gz"
+        )
+        self.assertEqual((name, extras, version), ("foo", (), None))
+
+    def test_unterminated_extras_raise(self):
+        from istari.saruman.cyclonedx import CycloneDxError, parse_pep508
+
+        with self.assertRaises(CycloneDxError) as ctx:
+            parse_pep508("foo[bar")
+        self.assertIn("unterminated extras", str(ctx.exception))
+
+    def test_unparseable_specifier_raises(self):
+        from istari.saruman.cyclonedx import CycloneDxError, parse_pep508
+
+        with self.assertRaises(CycloneDxError) as ctx:
+            parse_pep508("foo bogus")
+        self.assertIn(
+            "cannot parse version specifier", str(ctx.exception)
+        )
+
+    def test_triple_equals_is_an_exact_pin(self):
+        from istari.saruman.cyclonedx import parse_pep508
+
+        self.assertEqual(parse_pep508("foo===1.0")[2], "1.0")
+
+    def test_not_equal_operator_is_not_an_exact_pin(self):
+        from istari.saruman.cyclonedx import parse_pep508
+
+        self.assertIsNone(parse_pep508("foo!=2.0")[2])
+        self.assertEqual(parse_pep508("foo==1.0,!=1.1")[2], "1.0")
+
+
+class TomllibImportFloorTests(unittest.TestCase):
+    """The cyclonedx module must import on interpreters without
+    tomllib (Python < 3.11); pyproject parsing then fails with a
+    clear CycloneDxError (audit finding R3-tomllib-import-floor).
+
+    The module is loaded standalone from its file so the pin targets
+    this module's own import floor: the package ``__init__`` chain also
+    pulls in ``harness.deterministic.adapters``, which carries a
+    pre-existing module-scope tomllib import (predates the CycloneDX
+    unit) outside this work unit's edit surface.
+    """
+
+    SCRIPT = "\n".join(
+        (
+            "import sys, tempfile, pathlib, importlib.util",
+            "class Blocker:",
+            "    def find_spec(self, name, path=None, target=None):",
+            "        if name == 'tomllib':",
+            "            raise ImportError('tomllib blocked by test')",
+            "        return None",
+            "sys.meta_path.insert(0, Blocker())",
+            "root = pathlib.Path(sys.argv[1])",
+            "spec = importlib.util.spec_from_file_location(",
+            "    'cyclonedx_probe',",
+            "    str(root / 'istari' / 'saruman' / 'cyclonedx.py'),",
+            ")",
+            "mod = importlib.util.module_from_spec(spec)",
+            "spec.loader.exec_module(mod)",
+            "build = mod.build_cyclonedx",
+            "CycloneDxError = mod.CycloneDxError",
+            "req_dir = pathlib.Path(tempfile.mkdtemp())",
+            "(req_dir / 'requirements.txt').write_text('six==1.16.0\\n')",
+            "sbom = build(req_dir, timestamp='2026-01-01T00:00:00Z')",
+            "assert [c['purl'] for c in sbom['components']] == ['pkg:pypi/six@1.16.0']",
+            "print('REQ-OK')",
+            "py_dir = pathlib.Path(tempfile.mkdtemp())",
+            "(py_dir / 'pyproject.toml').write_text(\"[project]\\ndependencies = ['x==1.0']\\n\")",
+            "try:",
+            "    build(py_dir)",
+            "except CycloneDxError as exc:",
+            "    assert 'tomllib' in str(exc), exc",
+            "    print('PYPROJECT-ERROR-OK')",
+            "else:",
+            "    print('PYPROJECT-NO-ERROR')",
+            "import shutil",
+            "shutil.rmtree(req_dir, ignore_errors=True)",
+            "shutil.rmtree(py_dir, ignore_errors=True)",
+        )
+    )
+
+    def test_module_imports_and_pyproject_fails_clearly_without_tomllib(self):
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(ROOT)
+        result = subprocess.run(
+            [sys.executable, "-c", self.SCRIPT, str(ROOT)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            cwd=str(ROOT),
+            env=env,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("REQ-OK", result.stdout)
+        self.assertIn("PYPROJECT-ERROR-OK", result.stdout)
+
+    PACKAGE_SCRIPT = "\n".join(
+        (
+            "import sys, tempfile, pathlib",
+            "class Blocker:",
+            "    def find_spec(self, name, path=None, target=None):",
+            "        if name == 'tomllib':",
+            "            raise ImportError('tomllib blocked by test')",
+            "        return None",
+            "sys.meta_path.insert(0, Blocker())",
+            "import istari.saruman",
+            "from istari.saruman.cyclonedx import (",
+            "    CycloneDxError, build_cyclonedx,",
+            ")",
+            "req_dir = pathlib.Path(tempfile.mkdtemp())",
+            "(req_dir / 'requirements.txt').write_text('six==1.16.0\\n')",
+            "sbom = build_cyclonedx(req_dir, timestamp='2026-01-01T00:00:00Z')",
+            "assert [c['purl'] for c in sbom['components']] == ['pkg:pypi/six@1.16.0']",
+            "print('REQ-OK')",
+            "py_dir = pathlib.Path(tempfile.mkdtemp())",
+            "(py_dir / 'pyproject.toml').write_text(\"[project]\\ndependencies = ['x==1.0']\\n\")",
+            "try:",
+            "    build_cyclonedx(py_dir)",
+            "except CycloneDxError as exc:",
+            "    assert 'tomllib' in str(exc), exc",
+            "    print('PYPROJECT-ERROR-OK')",
+            "else:",
+            "    print('PYPROJECT-NO-ERROR')",
+            "from harness.deterministic.adapters import review_dependencies",
+            "dep_dir = pathlib.Path(tempfile.mkdtemp())",
+            "(dep_dir / 'pyproject.toml').write_text(\"[project]\\ndependencies = ['x==1.0']\\n\")",
+            "result = review_dependencies(dep_dir, [{'path': 'pyproject.toml'}], {})",
+            "assert any(",
+            "    r['kind'] == 'unparsed_manifest' and 'tomllib' in r['detail']",
+            "    for r in result['risks']), result['risks']",
+            "print('ADAPTERS-DEGRADE-OK')",
+            "import shutil",
+            "shutil.rmtree(req_dir, ignore_errors=True)",
+            "shutil.rmtree(py_dir, ignore_errors=True)",
+            "shutil.rmtree(dep_dir, ignore_errors=True)",
+        )
+    )
+
+    def test_package_imports_and_pyproject_fails_clearly_without_tomllib(self):
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(ROOT)
+        result = subprocess.run(
+            [sys.executable, "-c", self.PACKAGE_SCRIPT],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            cwd=str(ROOT),
+            env=env,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("REQ-OK", result.stdout)
+        self.assertIn("PYPROJECT-ERROR-OK", result.stdout)
+        self.assertIn("ADAPTERS-DEGRADE-OK", result.stdout)
+
+
+class TrailingNewlineTests(unittest.TestCase):
+    """Audit findings R2-NO-TRAILING-NEWLINE / R3-missing-trailing-newline."""
+
+    def test_source_and_test_files_end_with_newline(self):
+        for rel in (
+            "istari/saruman/cyclonedx.py",
+            "tests/test_istari_saruman_cyclonedx.py",
+        ):
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            self.assertTrue(
+                text.endswith("\n"), f"{rel} lacks a trailing newline"
+            )
 
 
 class PublicApiTests(unittest.TestCase):

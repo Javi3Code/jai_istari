@@ -4,7 +4,7 @@ Usage:
 
     python3 -m istari.saruman sbom <directory> --out <manifest.json>
     python3 -m istari.saruman verify <directory> --manifest <manifest.json>
-    python3 -m istari.saruman cyclonedx <target-dir> [-o sbom.json]
+    python3 -m istari.saruman cyclonedx <target-dir> [-o sbom.json] [--timestamp TS]
     python3 -m istari.saruman cyclonedx-verify <target-dir> <sbom.json>
 
 The CLI is stdlib-only and offline: no external tool (cosign, Syft, GUAC)
@@ -71,9 +71,11 @@ def _cmd_verify(args: argparse.Namespace) -> int:
 def _cmd_cyclonedx(args: argparse.Namespace) -> int:
     try:
         if args.out is None:
-            sbom = _build_cyclonedx_to_stdout(args.target)
+            sbom = _build_cyclonedx_to_stdout(args.target, args.timestamp)
         else:
-            sbom = write_cyclonedx(args.target, args.out)
+            sbom = write_cyclonedx(
+                args.target, args.out, timestamp=args.timestamp
+            )
     except (CycloneDxError, OSError) as exc:
         print(f"cyclonedx error: {exc}", file=sys.stderr)
         return EXIT_USAGE
@@ -82,8 +84,10 @@ def _cmd_cyclonedx(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def _build_cyclonedx_to_stdout(target: str) -> dict[str, Any]:
-    sbom = build_cyclonedx(target)
+def _build_cyclonedx_to_stdout(
+    target: str, timestamp: str | None = None
+) -> dict[str, Any]:
+    sbom = build_cyclonedx(target, timestamp=timestamp)
     print(json.dumps(sbom, indent=2, sort_keys=True, ensure_ascii=False))
     return sbom
 
@@ -174,6 +178,12 @@ def main(argv: list[str] | None = None) -> int:
         dest="out",
         default=None,
         help="SBOM JSON output path (default: print to stdout)",
+    )
+    cyclonedx_parser.add_argument(
+        "--timestamp",
+        default=None,
+        help="fixed UTC timestamp for byte-identical reproducible "
+        "output (default: current UTC time)",
     )
     cyclonedx_parser.set_defaults(handler=_cmd_cyclonedx)
 

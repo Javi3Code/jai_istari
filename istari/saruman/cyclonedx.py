@@ -31,10 +31,14 @@ from __future__ import annotations
 import json
 import os
 import re
-import tomllib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+try:
+    import tomllib
+except ImportError:  # Python < 3.11: pyproject parsing degrades.
+    tomllib = None  # type: ignore[assignment]
 
 __all__ = [
     "CYCLONEDX_SPEC_VERSION",
@@ -190,21 +194,25 @@ def _make_component(name: str, version: str | None) -> dict[str, Any]:
 
 
 def _parse_requirements_file(
-    path: Path, seen: set[Path]
+    path: Path, chain: tuple[Path, ...]
 ) -> list[tuple[str, str | None]]:
     """Parse one requirements.txt into ``(name, version)`` pairs.
 
     Comments and blank lines are ignored; ``-r``/``--requirement``
     includes are resolved relative to the including file and parsed
-    recursively (cycles fail closed); other option lines (``-e``,
-    ``--index-url``, ...) are skipped.
+    recursively with per-branch tracking: only a true include cycle
+    (a file reached again inside its own include chain) fails closed,
+    while a diamond include — two branches reaching the same file —
+    is not a cycle. Other option lines (``-e``, ``--index-url``, ...)
+    are skipped.
     """
     resolved = Path(os.path.realpath(path))
-    if resolved in seen:
+    if resolved in chain:
         raise CycloneDxError(
-            f"circular -r include detected: {path}"
+            f"circular -r include detected: {path} appears again "
+            "inside its own -r include chain"
         )
-    seen.add(resolved)
+    chain = chain + (resolved,)
     requirements: list[tuple[str, str | None]] = []
     try:
         text = path.read_text(encoding="utf-8")
@@ -227,7 +235,7 @@ def _parse_requirements_file(
                     f"-r include target not found: {include_path}"
                 )
             requirements.extend(
-                _parse_requirements_file(include_path, seen)
+                _parse_requirements_file(include_path, chain)
             )
             continue
         if line.startswith("-"):
@@ -240,6 +248,11 @@ def _parse_requirements_file(
 
 def _parse_pyproject(path: Path) -> list[tuple[str, str | None]]:
     """Parse ``[project] dependencies`` and optional dependencies."""
+    if tomllib is None:
+        raise CycloneDxError(
+            f"cannot parse {path}: pyproject.toml parsing requires "
+            "tomllib (Python 3.11+)"
+        )
     try:
         data = tomllib.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
@@ -280,24 +293,56 @@ def _parse_pyproject(path: Path) -> list[tuple[str, str | None]]:
     return requirements
 
 
+#: CycloneDX property recording an extra unpinned declaration merged
+#: into a component whose pinned version won (one component per
+#: normalized name).
+_UNPINNED_PROPERTY_NAME = "istari:saruman:also-declared-unpinned"
+
+
+def _merge_declarations(
+    declarations: list[tuple[str, str | None]],
+) -> dict[str, dict[str, Any]]:
+    """Merge declarations into components keyed by purl.
+
+    When a distribution is declared both pinned and unpinned, the
+    pinned version wins and the unpinned declaration is recorded in
+    CycloneDX ``properties`` so one component per normalized name is
+    emitted. Distinct pinned versions keep one component each.
+    """
+    by_name: dict[str, list[str | None]] = {}
+    for name, version in declarations:
+        by_name.setdefault(_normalize_name(name), []).append(version)
+    components: dict[str, dict[str, Any]] = {}
+    for normalized, versions in by_name.items():
+        pinned = sorted({v for v in versions if v is not None})
+        has_unpinned = any(v is None for v in versions)
+        if len(pinned) == 1 and has_unpinned:
+            component = _make_component(normalized, pinned[0])
+            component["properties"] = [
+                {"name": _UNPINNED_PROPERTY_NAME, "value": "true"}
+            ]
+            components[component["purl"]] = component
+            continue
+        for version in dict.fromkeys(versions):
+            component = _make_component(normalized, version)
+            components[component["purl"]] = component
+    return components
+
+
 def _collect_components(target: Path) -> dict[str, dict[str, Any]]:
     """Collect the component set for ``target`` keyed by purl."""
     if not target.is_dir():
         raise CycloneDxError(f"not a directory: {target}")
-    components: dict[str, dict[str, Any]] = {}
+    declarations: list[tuple[str, str | None]] = []
     requirements_path = target / _REQUIREMENTS_FILENAME
     if requirements_path.is_file():
-        for name, version in _parse_requirements_file(
-            requirements_path, set()
-        ):
-            component = _make_component(name, version)
-            components[component["purl"]] = component
+        declarations.extend(
+            _parse_requirements_file(requirements_path, ())
+        )
     pyproject_path = target / _PYPROJECT_FILENAME
     if pyproject_path.is_file():
-        for name, version in _parse_pyproject(pyproject_path):
-            component = _make_component(name, version)
-            components[component["purl"]] = component
-    return components
+        declarations.extend(_parse_pyproject(pyproject_path))
+    return _merge_declarations(declarations)
 
 
 def build_cyclonedx(
@@ -421,29 +466,50 @@ def load_cyclonedx(path: str | os.PathLike[str]) -> dict[str, Any]:
     return data
 
 
-def _versions_display(versions: list[str]) -> str:
-    return ",".join(versions) if versions else "(none)"
-
-
 def verify_cyclonedx(
     target: str | os.PathLike[str], sbom: dict[str, Any]
 ) -> dict[str, Any]:
     """Recompute the component set from ``target`` and compare with ``sbom``.
 
-    Returns a report dict with ``ok`` plus sorted ``missing`` (purls in
-    the SBOM whose component name vanished from the manifests), ``extra``
-    (purls present in the manifests but absent from the SBOM) and
-    ``changed`` (component names present in both with different pinned
-    versions). Purely read-only.
+    Returns a report dict with ``ok`` plus sorted ``missing``, ``extra``
+    and ``changed``. ``missing``/``extra`` diff at the component *name*
+    level: a declared purl is ``missing`` when its component name is
+    absent from the recomputed manifests, and a recomputed purl is
+    ``extra`` when its component name is absent from the SBOM — a name
+    present on both sides never lands in ``missing``/``extra`` even
+    when the purls differ. ``changed`` holds one entry per component
+    name present on both sides whose sorted version lists differ
+    (``sbom_versions`` vs ``actual_versions``, ``"(none)"`` standing
+    for an unpinned declaration). Purely read-only.
     """
     if not isinstance(sbom, dict) or sbom.get("bomFormat") != _BOM_FORMAT:
         raise CycloneDxError(
             "verify_cyclonedx requires a loaded CycloneDX SBOM object"
         )
+    declared_components = sbom.get("components", [])
+    if not isinstance(declared_components, list):
+        raise CycloneDxError("SBOM components must be a list")
+    for index, entry in enumerate(declared_components):
+        if not isinstance(entry, dict):
+            raise CycloneDxError(
+                f"SBOM components[{index}] must be an object"
+            )
+        for field in ("name", "purl"):
+            value = entry.get(field)
+            if not isinstance(value, str) or not value:
+                raise CycloneDxError(
+                    f"SBOM components[{index}].{field} must be a "
+                    "non-empty string"
+                )
+        version = entry.get("version")
+        if version is not None and not isinstance(version, str):
+            raise CycloneDxError(
+                f"SBOM components[{index}].version must be a string"
+            )
     target_path = Path(target)
     actual = _collect_components(target_path)
     declared: dict[str, dict[str, list[str]]] = {}
-    for entry in sbom.get("components", []):
+    for entry in declared_components:
         name = entry["name"]
         bucket = declared.setdefault(name, {"purls": [], "versions": []})
         bucket["purls"].append(entry["purl"])
