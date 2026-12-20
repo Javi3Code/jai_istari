@@ -40,6 +40,21 @@ from harness.deterministic.sandbox import (
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
+def _fake_tier_for_probe(name):
+    """A detection-only fake tier with a pure probe (probe-cache tests)."""
+
+    def probe():
+        return ProbeResult(available=True, details={"fake": True})
+
+    return IsolationTier(
+        name=name,
+        strength=15,
+        description="test fake tier",
+        probe=probe,
+        adapter=None,
+    )
+
+
 class SandboxFixture(unittest.TestCase):
     def setUp(self):
         self._src_tmp = tempfile.TemporaryDirectory()
@@ -410,6 +425,86 @@ class TestSandboxRuntimeReadRoots(SandboxFixture):
         self.assertEqual(resolution["mode"], "fallback")
         self.assertEqual(result.exit_code, 0, msg=result.stderr)
         self.assertIn("ok", result.stdout)
+
+    @unittest.skipUnless(
+        _conservative_package_prefix_roots(Path(sys.base_prefix).resolve()),
+        "requires a Homebrew Cellar layout to narrow",
+    )
+    def test_concrete_mode_executes_child_end_to_end_on_real_runtime(self):
+        # T11/R3-concrete-mode-execution-unproved: end-to-end proof that the
+        # concrete resolution path actually executes the sandboxed child on
+        # this host — NO mocked otool: the real resolver runs, the
+        # formula-tree grant is dropped from the profile, and the child
+        # still executes (exit 0, expected stdout).
+        sandbox = self.make_sandbox()
+        resolution = sandbox.to_dict()["read_root_resolution"]
+        if resolution["mode"] != "concrete":
+            self.skipTest(
+                "concrete resolution not available on this host "
+                f"(mode={resolution['mode']})"
+            )
+        formula_root = _conservative_package_prefix_roots(
+            Path(sys.base_prefix).resolve()
+        )[0]
+        # The whole-formula-tree grant is dropped in the concrete mode...
+        self.assertNotIn(
+            f'(allow file-read* (subpath "{formula_root}"))',
+            sandbox.profile_text,
+        )
+        # ...and the sandboxed child still executes with the expected output.
+        result = sandbox.run(
+            [sys.executable, "-c", "print('concrete-ok')"], timeout=30
+        )
+        self.assertEqual(result.exit_code, 0, msg=result.stderr)
+        self.assertIn("concrete-ok", result.stdout)
+
+    def test_concrete_resolution_evidence_carries_named_residual_note(self):
+        # T11/R3-concrete-roots-are-files-not-directories: the otool -L
+        # closure does not cover dlopen'd libraries or non-linked data files
+        # outside the granted trees, and because resolution succeeds the
+        # fail-closed fallback is not triggered. The allow surface is NOT
+        # widened: the residual is documented honestly in the evidence as a
+        # named residual note.
+        from harness.deterministic import sandbox as sandbox_module
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dependency = Path(tmp) / "libmpdec.3.dylib"
+            dependency.write_bytes(b"")
+            with mock.patch.object(
+                sandbox_module,
+                "_otool_dependencies",
+                return_value=[dependency],
+            ):
+                resolution = sandbox_module.resolve_runtime_read_roots(
+                    self.SYNTHETIC_BASE, scratch=Path("/tmp/scratch-x")
+                )
+        self.assertEqual(resolution["mode"], "concrete")
+        residual = resolution.get("residual")
+        self.assertIsInstance(residual, str)
+        self.assertIn("R3-concrete-roots-are-files-not-directories", residual)
+        self.assertIn("dlopen", residual)
+
+    def test_non_concrete_modes_carry_no_residual_note(self):
+        # The residual note names the concrete-mode gap; the fallback and
+        # not-applicable records carry no residual (the conservative grant
+        # or the absence of a package-prefix grant is the whole story).
+        from harness.deterministic import sandbox as sandbox_module
+
+        with mock.patch.object(
+            sandbox_module,
+            "_otool_dependencies",
+            side_effect=OSError("otool not found"),
+        ):
+            fallback = sandbox_module.resolve_runtime_read_roots(
+                self.SYNTHETIC_BASE, scratch=Path("/tmp/scratch-x")
+            )
+        self.assertEqual(fallback["mode"], "fallback")
+        self.assertIsNone(fallback["residual"])
+        not_applicable = resolve_runtime_read_roots(
+            Path("/usr/local/Frameworks/Python.framework/Versions/3.11")
+        )
+        self.assertEqual(not_applicable["mode"], "not-applicable")
+        self.assertIsNone(not_applicable["residual"])
 
 
 class TestSandboxCommand(SandboxFixture):
@@ -1095,12 +1190,13 @@ class TestSandboxIntegrityWindow(SandboxFixture):
 
         integrity = result.integrity
         self.assertEqual(
-            set(integrity), {"pre_launch", "pre_exec", "post_run", "watcher"}
+            set(integrity),
+            {"pre_launch", "pre_exec", "post_run", "final_check", "watcher"},
         )
         canonical_digest = hashlib.sha256(
             sandbox.profile_text.encode("utf-8")
         ).hexdigest()
-        for key in ("pre_launch", "pre_exec", "post_run"):
+        for key in ("pre_launch", "pre_exec", "post_run", "final_check"):
             entry = integrity[key]
             self.assertIsInstance(entry["timestamp"], float)
             self.assertGreaterEqual(entry["timestamp"], before)
@@ -1109,6 +1205,11 @@ class TestSandboxIntegrityWindow(SandboxFixture):
         self.assertTrue(integrity["pre_exec"]["match"])
         self.assertEqual(integrity["post_run"]["digest"], canonical_digest)
         self.assertTrue(integrity["post_run"]["match"])
+        # T11/R3-final-check-snapshot: the decision point takes a FRESH read
+        # of the profile (the final_check anchor), not the post_run snapshot;
+        # the post_run anchor stays in the evidence.
+        self.assertEqual(integrity["final_check"]["digest"], canonical_digest)
+        self.assertTrue(integrity["final_check"]["match"])
         # The hashes bracket the spawn: the pre-exec hash is taken before
         # the child is launched and the post-run hash after it exits.
         self.assertLessEqual(
@@ -1124,6 +1225,10 @@ class TestSandboxIntegrityWindow(SandboxFixture):
         self.assertLessEqual(
             integrity["pre_exec"]["timestamp"],
             integrity["post_run"]["timestamp"],
+        )
+        self.assertLessEqual(
+            integrity["post_run"]["timestamp"],
+            integrity["final_check"]["timestamp"],
         )
         # The evidence dict exposes the same record.
         self.assertEqual(result.to_dict()["integrity"], integrity)
@@ -1252,6 +1357,149 @@ class TestSandboxIntegrityWindow(SandboxFixture):
                 sandbox.run([sys.executable, "-c", "pass"], timeout=30)
         self.assertIn("integrity", str(caught.exception))
         self.assertEqual(self._profile_files(sandbox), [])
+
+    def test_final_check_catches_poison_landing_after_the_post_run_anchor(self):
+        # T11/R3-final-check-snapshot: the final fail-closed check re-reads
+        # the profile at the decision point instead of trusting the post_run
+        # snapshot. A poison that lands AFTER the post-execution anchor and
+        # persists is caught by the fresh final read (the watcher is disabled
+        # here, so only the final check can catch it).
+        from harness.deterministic import sandbox as sandbox_module
+
+        sandbox = self.make_sandbox()
+        completed = subprocess.CompletedProcess(
+            args=["x"], returncode=0, stdout="", stderr=""
+        )
+        original_hash = sandbox._hash_launch_profile
+        hash_calls = {"count": 0}
+
+        def poison_on_final_read(self, launch_profile):
+            # Hash calls in order: pre_exec (1), post_run (2), final_check (3).
+            hash_calls["count"] += 1
+            if hash_calls["count"] == 3:
+                # The poison lands after the post_run anchor was taken.
+                os.chmod(launch_profile, 0o644)
+                launch_profile.write_text(
+                    "(version 1)\n(allow default)\n", encoding="utf-8"
+                )
+            return original_hash(launch_profile)
+
+        def no_watch(self, launch_profile, poisoned, stop_watch):
+            return None
+
+        with mock.patch(
+            "harness.deterministic.sandbox.subprocess.run",
+            return_value=completed,
+        ), mock.patch.object(
+            sandbox_module.Sandbox, "_watch_profile", no_watch
+        ), mock.patch.object(
+            sandbox_module.Sandbox, "_hash_launch_profile", poison_on_final_read
+        ):
+            with self.assertRaises(SandboxError) as caught:
+                sandbox.run([sys.executable, "-c", "pass"], timeout=30)
+        self.assertIn("integrity", str(caught.exception))
+        self.assertIn("modified", str(caught.exception))
+        self.assertEqual(self._profile_files(sandbox), [])
+
+    def test_timeout_path_records_the_integrity_anchors(self):
+        # T11/R3-timeout-integrity-untested: the TimeoutExpired path still
+        # records the full integrity evidence — the post-execution anchor is
+        # taken even when the child is gone (killed on timeout), and the
+        # decision point still takes the fresh final read.
+        sandbox = self.make_sandbox()
+        with mock.patch(
+            "harness.deterministic.sandbox.subprocess.run",
+            side_effect=subprocess.TimeoutExpired(cmd=["x"], timeout=3),
+        ):
+            result = sandbox.run([sys.executable, "-c", "pass"], timeout=3)
+        self.assertTrue(result.timed_out)
+        self.assertIsNone(result.exit_code)
+        integrity = result.integrity
+        self.assertEqual(
+            set(integrity),
+            {"pre_launch", "pre_exec", "post_run", "final_check", "watcher"},
+        )
+        canonical_digest = hashlib.sha256(
+            sandbox.profile_text.encode("utf-8")
+        ).hexdigest()
+        self.assertEqual(integrity["post_run"]["digest"], canonical_digest)
+        self.assertTrue(integrity["post_run"]["match"])
+        self.assertEqual(integrity["final_check"]["digest"], canonical_digest)
+        self.assertTrue(integrity["final_check"]["match"])
+        self.assertLessEqual(
+            integrity["post_run"]["timestamp"],
+            integrity["final_check"]["timestamp"],
+        )
+        self.assertEqual(self._profile_files(sandbox), [])
+
+    def test_timeout_with_persisting_poison_fails_closed(self):
+        # T11/R3-timeout-integrity-untested: a poison that persists through
+        # a timed-out run fails closed — the timeout result is discarded and
+        # the per-launch profile is cleaned up.
+        from harness.deterministic import sandbox as sandbox_module
+
+        sandbox = self.make_sandbox()
+
+        def poison_then_timeout(*args, **kwargs):
+            path = sandbox.profile_path
+            os.chmod(path, 0o644)
+            path.write_text("(version 1)\n(allow default)\n", encoding="utf-8")
+            raise subprocess.TimeoutExpired(cmd=["x"], timeout=3)
+
+        with mock.patch(
+            "harness.deterministic.sandbox.subprocess.run",
+            side_effect=poison_then_timeout,
+        ):
+            with self.assertRaises(SandboxError) as caught:
+                sandbox.run([sys.executable, "-c", "pass"], timeout=3)
+        self.assertIn("integrity", str(caught.exception))
+        self.assertIn("modified", str(caught.exception))
+        self.assertEqual(self._profile_files(sandbox), [])
+
+    def test_timeout_with_deleted_profile_reports_deleted_not_modified(self):
+        # T11/R4-001: the fail-closed message distinguishes "profile
+        # deleted/unreadable" from "modified during execution" — a profile
+        # that is GONE at the decision point is reported as deleted,
+        # never as modified (observability; still fail closed).
+        sandbox = self.make_sandbox()
+
+        def delete_then_timeout(*args, **kwargs):
+            sandbox.profile_path.unlink()
+            raise subprocess.TimeoutExpired(cmd=["x"], timeout=3)
+
+        with mock.patch(
+            "harness.deterministic.sandbox.subprocess.run",
+            side_effect=delete_then_timeout,
+        ):
+            with self.assertRaises(SandboxError) as caught:
+                sandbox.run([sys.executable, "-c", "pass"], timeout=3)
+        message = str(caught.exception)
+        self.assertIn("integrity", message)
+        self.assertIn("deleted or unreadable", message)
+        self.assertNotIn("modified", message)
+
+    def test_timeout_with_modified_profile_reports_modified(self):
+        # T11/R4-001: the other side of the distinction — a profile that
+        # still exists but no longer matches the canonical text is reported
+        # as modified during execution.
+        sandbox = self.make_sandbox()
+
+        def modify_then_timeout(*args, **kwargs):
+            path = sandbox.profile_path
+            os.chmod(path, 0o644)
+            path.write_text("(version 1)\n(allow default)\n", encoding="utf-8")
+            raise subprocess.TimeoutExpired(cmd=["x"], timeout=3)
+
+        with mock.patch(
+            "harness.deterministic.sandbox.subprocess.run",
+            side_effect=modify_then_timeout,
+        ):
+            with self.assertRaises(SandboxError) as caught:
+                sandbox.run([sys.executable, "-c", "pass"], timeout=3)
+        message = str(caught.exception)
+        self.assertIn("integrity", message)
+        self.assertIn("modified", message)
+        self.assertNotIn("deleted or unreadable", message)
 
 
 @unittest.skipUnless(sys.platform == "darwin", "Seatbelt sandbox is macOS-only")
@@ -1430,12 +1678,25 @@ class TestSandboxIsolationTiers(SandboxFixture):
                 profile.stat().st_mode
             )
             # The adapter honours the outcomes contract: it writes the limit
-            # outcomes file the parent reads after the launch.
+            # outcomes file the parent reads after the launch, covering the
+            # requested limits spec (T11/R1-DELEGATED-UNENFORCED: the parent
+            # verifies the outcomes file exists and covers the requested
+            # limits before trusting the delegated launch).
             if request.outcomes_path:
                 Path(request.outcomes_path).write_text(
                     json.dumps(
                         {
                             "cpu": {"applied": True, "status": "applied", "value": 30},
+                            "address_space": {
+                                "applied": False,
+                                "status": "NOT applied",
+                                "value": 4 * 1024 * 1024 * 1024,
+                            },
+                            "file_size": {
+                                "applied": True,
+                                "status": "applied",
+                                "value": 64 * 1024 * 1024,
+                            },
                         }
                     ),
                     encoding="utf-8",
@@ -1479,7 +1740,26 @@ class TestSandboxIsolationTiers(SandboxFixture):
         # Limit outcomes flow through the outcomes-file contract.
         self.assertEqual(
             result.limit_outcomes,
-            {"cpu": {"applied": True, "status": "applied", "value": 30}},
+            {
+                "cpu": {"applied": True, "status": "applied", "value": 30},
+                "address_space": {
+                    "applied": False,
+                    "status": "NOT applied",
+                    "value": 4 * 1024 * 1024 * 1024,
+                },
+                "file_size": {
+                    "applied": True,
+                    "status": "applied",
+                    "value": 64 * 1024 * 1024,
+                },
+            },
+        )
+        # T11/R3-delegated-path-result-argv: the delegated path records the
+        # RAW CHILD argv in the CommandResult (the sandbox-exec wrapper
+        # belongs to the Seatbelt native path only) — deliberate decision,
+        # not a regression.
+        self.assertEqual(
+            result.argv, [sys.executable, "-c", "print('x')"]
         )
         # F5 hygiene preserved on the delegated path too.
         self.assertEqual(self._profile_files(sandbox), [])
@@ -1532,6 +1812,278 @@ class TestSandboxIsolationTiers(SandboxFixture):
         self.assertTrue(evidence["probe"]["available"])
         self.assertIsNone(evidence["effective"])
         self.assertEqual(self._profile_files(sandbox), [])
+
+    def test_unhashable_isolation_tier_fails_closed_with_sandbox_error(self):
+        # T11/R1-UNHASHABLE-TIER: an unhashable isolation_tier must fail
+        # closed with SandboxError('unknown isolation tier'), never leak a
+        # TypeError from the registry dict lookup.
+        sandbox = self.make_sandbox()
+        with mock.patch(
+            "harness.deterministic.sandbox.subprocess.run",
+            side_effect=AssertionError("must not launch"),
+        ):
+            with self.assertRaises(SandboxError) as caught:
+                sandbox.run(
+                    [sys.executable, "-c", "pass"],
+                    isolation_tier=["unhashable"],
+                )
+        self.assertIn("unknown isolation tier", str(caught.exception))
+        evidence = sandbox.to_dict()["isolation"]
+        self.assertEqual(evidence["status"], "refused")
+        self.assertIsNone(evidence["effective"])
+        self.assertEqual(self._profile_files(sandbox), [])
+
+    def test_delegated_launch_without_outcomes_file_fails_closed(self):
+        # T11/R1-DELEGATED-UNENFORCED: the parent verifies post-launch that
+        # the adapter actually enforced the contract — the outcomes file must
+        # exist. An adapter that returns a result without writing it fails
+        # closed with recorded evidence; the launch is never trusted.
+        sandbox = self.make_sandbox()
+
+        def adapter(request: LaunchRequest) -> LaunchResult:
+            # Deliberately does NOT write the outcomes file.
+            return LaunchResult(exit_code=0, stdout="delegated")
+
+        self._register_fake_tier("fake-no-outcomes", adapter)
+        with mock.patch(
+            "harness.deterministic.sandbox.subprocess.run",
+            side_effect=AssertionError("native path must not be used"),
+        ):
+            with self.assertRaises(SandboxError) as caught:
+                sandbox.run(
+                    [sys.executable, "-c", "pass"],
+                    timeout=7,
+                    isolation_tier="fake-no-outcomes",
+                )
+        self.assertIn("fake-no-outcomes", str(caught.exception))
+        self.assertIn("outcomes", str(caught.exception))
+        evidence = sandbox.to_dict()["isolation"]
+        # The evidence must NOT record status "ok" for a failed launch.
+        self.assertEqual(evidence["status"], "refused")
+        self.assertIsNone(evidence["effective"])
+        self.assertIn("outcomes", evidence["reason"])
+        self.assertEqual(self._profile_files(sandbox), [])
+
+    def test_delegated_launch_with_partial_outcomes_fails_closed(self):
+        # T11/R1-DELEGATED-UNENFORCED: the outcomes file must match the
+        # requested limits spec — an outcomes file that does not cover every
+        # requested limit fails closed with recorded evidence.
+        sandbox = self.make_sandbox()
+
+        def adapter(request: LaunchRequest) -> LaunchResult:
+            if request.outcomes_path:
+                Path(request.outcomes_path).write_text(
+                    json.dumps(
+                        {"cpu": {"applied": True, "status": "applied", "value": 30}}
+                    ),
+                    encoding="utf-8",
+                )
+            return LaunchResult(exit_code=0, stdout="delegated")
+
+        self._register_fake_tier("fake-partial-outcomes", adapter)
+        with mock.patch(
+            "harness.deterministic.sandbox.subprocess.run",
+            side_effect=AssertionError("native path must not be used"),
+        ):
+            with self.assertRaises(SandboxError) as caught:
+                sandbox.run(
+                    [sys.executable, "-c", "pass"],
+                    timeout=7,
+                    isolation_tier="fake-partial-outcomes",
+                )
+        self.assertIn("fake-partial-outcomes", str(caught.exception))
+        evidence = sandbox.to_dict()["isolation"]
+        self.assertEqual(evidence["status"], "refused")
+        self.assertIsNone(evidence["effective"])
+        self.assertEqual(self._profile_files(sandbox), [])
+
+    def test_delegated_launch_with_non_launchresult_result_fails_closed(self):
+        # T11/R3-adapter-result-type-unvalidated: the adapter's returned
+        # object is validated against the LaunchResult contract; anything
+        # else fails closed with SandboxError, and the isolation evidence
+        # must NOT record status "ok" for a failed launch.
+        sandbox = self.make_sandbox()
+
+        def adapter(request: LaunchRequest):
+            # Returns a dict instead of a LaunchResult.
+            return {"exit_code": 0, "stdout": "delegated"}
+
+        self._register_fake_tier("fake-bad-type", adapter)
+        with mock.patch(
+            "harness.deterministic.sandbox.subprocess.run",
+            side_effect=AssertionError("native path must not be used"),
+        ):
+            with self.assertRaises(SandboxError) as caught:
+                sandbox.run(
+                    [sys.executable, "-c", "pass"],
+                    timeout=7,
+                    isolation_tier="fake-bad-type",
+                )
+        self.assertIn("fake-bad-type", str(caught.exception))
+        self.assertIn("LaunchResult", str(caught.exception))
+        evidence = sandbox.to_dict()["isolation"]
+        self.assertEqual(evidence["status"], "refused")
+        self.assertIsNone(evidence["effective"])
+        self.assertEqual(self._profile_files(sandbox), [])
+
+    def test_delegated_launch_with_malformed_launchresult_fails_closed(self):
+        # T11/R3-adapter-result-type-unvalidated: a LaunchResult whose shape
+        # violates the contract (non-int exit code) fails closed.
+        sandbox = self.make_sandbox()
+
+        def adapter(request: LaunchRequest) -> LaunchResult:
+            if request.outcomes_path:
+                Path(request.outcomes_path).write_text(
+                    json.dumps(
+                        {
+                            "cpu": {"applied": True, "status": "applied", "value": 30},
+                            "address_space": {
+                                "applied": False,
+                                "status": "NOT applied",
+                                "value": 4 * 1024 * 1024 * 1024,
+                            },
+                            "file_size": {
+                                "applied": True,
+                                "status": "applied",
+                                "value": 64 * 1024 * 1024,
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            return LaunchResult(exit_code="0")  # shape violation: str
+
+        self._register_fake_tier("fake-bad-shape", adapter)
+        with mock.patch(
+            "harness.deterministic.sandbox.subprocess.run",
+            side_effect=AssertionError("native path must not be used"),
+        ):
+            with self.assertRaises(SandboxError) as caught:
+                sandbox.run(
+                    [sys.executable, "-c", "pass"],
+                    timeout=7,
+                    isolation_tier="fake-bad-shape",
+                )
+        self.assertIn("fake-bad-shape", str(caught.exception))
+        evidence = sandbox.to_dict()["isolation"]
+        self.assertEqual(evidence["status"], "refused")
+        self.assertIsNone(evidence["effective"])
+        self.assertEqual(self._profile_files(sandbox), [])
+
+    def test_delegated_adapter_hang_fails_closed(self):
+        # T11/R4-delegated-launch-timeout: the parent enforces a timeout on
+        # the adapter call (the request timeout plus a documented grace);
+        # a hung adapter fails closed with recorded evidence.
+        from harness.deterministic import sandbox as sandbox_module
+
+        sandbox = self.make_sandbox()
+
+        def adapter(request: LaunchRequest) -> LaunchResult:
+            time.sleep(30)  # hangs far beyond timeout + grace
+            return LaunchResult(exit_code=0)
+
+        self._register_fake_tier("fake-hanging", adapter)
+        with mock.patch.object(
+            sandbox_module, "ADAPTER_LAUNCH_GRACE_SECONDS", 0.2
+        ), mock.patch(
+            "harness.deterministic.sandbox.subprocess.run",
+            side_effect=AssertionError("native path must not be used"),
+        ):
+            with self.assertRaises(SandboxError) as caught:
+                sandbox.run(
+                    [sys.executable, "-c", "pass"],
+                    timeout=1,
+                    isolation_tier="fake-hanging",
+                )
+        self.assertIn("fake-hanging", str(caught.exception))
+        self.assertIn("timeout", str(caught.exception).lower())
+        evidence = sandbox.to_dict()["isolation"]
+        self.assertEqual(evidence["status"], "refused")
+        self.assertIsNone(evidence["effective"])
+        self.assertEqual(self._profile_files(sandbox), [])
+
+    def test_probe_is_memoized_per_sandbox_instance(self):
+        # T11/R4-probe-not-cached: the availability probe is memoized per
+        # Sandbox instance — a second launch with the same requested tier
+        # does not re-probe (the probe stays pure detection; only its result
+        # is cached).
+        sandbox = self.make_sandbox()
+        probe_calls = {"count": 0}
+
+        def adapter(request: LaunchRequest) -> LaunchResult:
+            if request.outcomes_path:
+                Path(request.outcomes_path).write_text(
+                    json.dumps(
+                        {
+                            "cpu": {"applied": True, "status": "applied", "value": 30},
+                            "address_space": {
+                                "applied": False,
+                                "status": "NOT applied",
+                                "value": 4 * 1024 * 1024 * 1024,
+                            },
+                            "file_size": {
+                                "applied": True,
+                                "status": "applied",
+                                "value": 64 * 1024 * 1024,
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            return LaunchResult(exit_code=0, stdout="delegated")
+
+        def counting_probe():
+            probe_calls["count"] += 1
+            return ProbeResult(available=True, details={"fake": True})
+
+        isolation_module.register_tier(
+            IsolationTier(
+                name="fake-cached-probe",
+                strength=15,
+                description="test fake tier",
+                probe=counting_probe,
+                adapter=adapter,
+            )
+        )
+        self.addCleanup(isolation_module.unregister_tier, "fake-cached-probe")
+        completed = subprocess.CompletedProcess(
+            args=["x"], returncode=0, stdout="", stderr=""
+        )
+        with mock.patch(
+            "harness.deterministic.sandbox.subprocess.run",
+            side_effect=AssertionError("native path must not be used"),
+        ):
+            sandbox.run(
+                [sys.executable, "-c", "pass"],
+                timeout=7,
+                isolation_tier="fake-cached-probe",
+            )
+            first = probe_calls["count"]
+            sandbox.run(
+                [sys.executable, "-c", "pass"],
+                timeout=7,
+                isolation_tier="fake-cached-probe",
+            )
+        self.assertEqual(first, 1)
+        self.assertEqual(probe_calls["count"], 1)
+
+    def test_probe_cache_is_bounded(self):
+        # T11/R4-probe-not-cached: the per-instance probe cache is bounded —
+        # probing more tiers than the cap evicts the oldest entries instead
+        # of growing without limit.
+        from harness.deterministic import sandbox as sandbox_module
+
+        sandbox = self.make_sandbox()
+        cap = sandbox_module.PROBE_CACHE_MAX_ENTRIES
+        self.assertGreater(cap, 0)
+        for index in range(cap + 8):
+            name = f"bounded-probe-{index}"
+            isolation_module.register_tier(_fake_tier_for_probe(name))
+            self.addCleanup(isolation_module.unregister_tier, name)
+            sandbox._probe_tier_cached(name)
+        self.assertLessEqual(len(sandbox._probe_cache), cap)
+        # The most recently probed tier is still cached.
+        self.assertIn(f"bounded-probe-{cap + 7}", sandbox._probe_cache)
 
 
 class TestRlaunchLauncher(unittest.TestCase):

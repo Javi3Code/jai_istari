@@ -3277,15 +3277,12 @@ class GovulncheckLimitPolicyTests(unittest.TestCase):
         return {"PATH": os.environ.get("PATH", ""), "HOME": str(self.base)}
 
     def test_runner_persists_optional_limit_refusal_in_result(self):
-        import resource
-
-        def fake_setrlimit(limit, values):
-            if limit == resource.RLIMIT_AS:
-                raise ValueError("current limit exceeds maximum limit")
-            return None
-
+        # A3/S5 (T11/A3-remainder): the launcher applies the limits in the
+        # child's own process; an optional limit the kernel refuses (here: a
+        # negative address-space value, which setrlimit rejects with its own
+        # error) is recorded as NOT applied in the result and never blocks.
         with mock.patch.object(
-            adapters.resource, "setrlimit", side_effect=fake_setrlimit
+            adapters, "SCANNER_ADDRESS_SPACE_BYTES", -1
         ):
             outcome = adapters._run_govulncheck_subprocess(
                 [sys.executable, "-c", "print('x')"],
@@ -3302,43 +3299,102 @@ class GovulncheckLimitPolicyTests(unittest.TestCase):
         self.assertIs(outcomes["file_size"]["applied"], True)
 
     def test_runner_mandatory_refusal_raises_with_evidence_attached(self):
-        import resource
-
-        def fake_setrlimit(limit, values):
-            if limit == resource.RLIMIT_CPU:
-                raise ValueError("refused")
-            return None
-
-        with mock.patch.object(
-            adapters.resource, "setrlimit", side_effect=fake_setrlimit
-        ):
+        # A3/S5 (T11/A3-remainder): a mandatory limit the kernel refuses
+        # (here: a negative CPU value, which setrlimit rejects) fails the
+        # launch closed BEFORE the scanner starts: the refusal is raised as
+        # an OSError carrying the limit evidence, and the scanner never runs.
+        marker = self.base / "child-ran.txt"
+        binary = self.base / "bin" / "govulncheck-marker"
+        binary.write_text(
+            f"#!/bin/sh\ntouch '{marker}'\nexit 0\n", encoding="utf-8"
+        )
+        binary.chmod(0o755)
+        with mock.patch.object(adapters, "SCANNER_CPU_SECONDS", -1):
             with self.assertRaises(OSError) as ctx:
                 adapters._run_govulncheck_subprocess(
-                    [sys.executable, "-c", "print('x')"],
+                    [str(binary)],
                     env=self._runner_env(),
                     cwd=str(self.root),
                     timeout=30,
                 )
+        # Fail closed: the scanner never ran and the refusal is evidence.
+        self.assertFalse(marker.exists())
         outcomes = getattr(ctx.exception, "limit_outcomes", {})
         self.assertIs(outcomes["cpu"]["applied"], False)
         self.assertEqual(outcomes["cpu"]["status"], "NOT applied")
 
-    def test_advisory_evidence_records_not_applied_optional_limit(self):
-        import resource
+    def test_launch_path_has_no_preexec_fn(self):
+        # T11/A3-remainder: the govulncheck bridge launch path is spawn-safe
+        # — no preexec_fn anywhere; the rlaunch launcher applies the limits
+        # in the child's own process before exec (same mechanism as
+        # harness/gate/scanners.py and the sandbox child launch).
+        import ast
 
+        source = (
+            Path(adapters.__file__).resolve()
+        ).read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.keyword) and node.arg == "preexec_fn":
+                self.fail(
+                    f"adapters.py still uses preexec_fn at line {node.lineno}"
+                )
+
+    def test_runner_launches_through_the_rlaunch_launcher(self):
+        # T11/A3-remainder: the default runner launches the scanner through
+        # the rlaunch launcher (python -m harness.deterministic.rlaunch
+        # <spec> -- <argv>), not through a preexec hook.
+        captured = {}
+
+        class FakeCompleted:
+            pid = 424242
+            returncode = 0
+
+            def communicate(self, timeout=None):
+                return "", ""
+
+        def fake_popen(argv, **kwargs):
+            captured["argv"] = list(argv)
+            captured["kwargs"] = kwargs
+            return FakeCompleted()
+
+        with mock.patch.object(
+            adapters.subprocess, "Popen", side_effect=fake_popen
+        ):
+            outcome = adapters._run_govulncheck_subprocess(
+                [sys.executable, "-c", "print('x')"],
+                env=self._runner_env(),
+                cwd=str(self.root),
+                timeout=30,
+            )
+        argv = captured["argv"]
+        self.assertEqual(argv[0], sys.executable)
+        self.assertEqual(argv[1], "-m")
+        self.assertEqual(argv[2], "harness.deterministic.rlaunch")
+        spec = json.loads(argv[3])
+        self.assertEqual(argv[4], "--")
+        self.assertEqual(argv[5:], [sys.executable, "-c", "print('x')"])
+        self.assertEqual(
+            set(spec["limits"]), {"cpu", "address_space", "file_size"}
+        )
+        self.assertEqual(set(spec["mandatory"]), {"cpu", "file_size"})
+        self.assertTrue(spec["outcomes_path"])
+        self.assertTrue(spec["status_path"])
+        self.assertIn("PYTHONPATH", spec["pop_env"])
+        self.assertNotIn("preexec_fn", captured["kwargs"])
+        self.assertEqual(outcome.exit_code, 0)
+
+    def test_advisory_evidence_records_not_applied_optional_limit(self):
+        # A3/S5 (T11/A3-remainder): the optional-limit refusal is recorded
+        # in the advisory evidence exactly as the preexec era recorded it.
         stream_file = self.base / "stream.json"
         stream_file.write_text(GOVULNCHECK_STREAM, encoding="utf-8")
         binary = self.base / "bin" / "govulncheck-stream"
         binary.write_text(f"#!/bin/sh\ncat '{stream_file}'\n", encoding="utf-8")
         binary.chmod(0o755)
 
-        def fake_setrlimit(limit, values):
-            if limit == resource.RLIMIT_AS:
-                raise ValueError("current limit exceeds maximum limit")
-            return None
-
         with mock.patch.object(
-            adapters.resource, "setrlimit", side_effect=fake_setrlimit
+            adapters, "SCANNER_ADDRESS_SPACE_BYTES", -1
         ):
             result = adapters.govulncheck_advisory(
                 self.root, binary=str(binary), db_dir=str(self.db)

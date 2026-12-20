@@ -13,12 +13,18 @@ and it never changes an allow/deny verdict. The binary is operator-configured vi
 the home directory, and unconfigured or invalid values degrade to an explicit
 skip.
 
-Threading boundary (F3/R4-A3): the scanner bridges apply resource limits through
-a ``preexec_fn`` hook, which per the Python subprocess documentation is not safe
-in multithreaded contexts — the fork can deadlock in the child between fork and
-exec. These bridges must therefore be called from the single-threaded pipeline;
-if scanners are ever invoked from threads, a spawn-safe mechanism must replace
-``preexec_fn`` before threading arrives.
+Threading boundary (F3/R4-A3, completed by the A3 remainder / T11): the
+scanner bridges used to apply resource limits through a ``preexec_fn`` hook,
+which per the Python subprocess documentation is not safe in multithreaded
+contexts — the fork can deadlock in the child between fork and exec. The
+govulncheck bridge now applies its limits through the spawn-safe
+``harness/deterministic/rlaunch.py`` launcher (the same mechanism as
+``harness/gate/scanners.py`` and the sandbox child launch): the parent uses a
+plain ``subprocess.Popen`` (no ``preexec_fn`` anywhere) and the launcher
+applies the limits in its own single-threaded process before ``os.execv`` of
+the scanner. ``_apply_scanner_limits`` remains as the in-process applier for
+the platform-degradation path (no ``resource`` module: every limit recorded
+NOT applied, scanner launches directly).
 """
 
 from __future__ import annotations
@@ -66,6 +72,11 @@ from harness.evidence_contract import (
 from .models import Candidate, PhaseResult, PipelineContext, json_safe
 from .phases import PHASES
 from .pipeline import PhaseAdapters, scrub_approval_token
+from .rlaunch import (
+    STATE_EXEC_FAILED,
+    STATE_REFUSED,
+    STATE_USAGE_ERROR,
+)
 from .sandbox import (
     DEFAULT_LIMIT_POLICY,
     CommandResult,
@@ -2012,16 +2023,22 @@ _DB_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*:")
 # Analyzer-process hardening (A3/S3): scanner processes are attack surface.
 #
 # Every scanner subprocess the bridge spawns gets, on top of the wall-clock
-# timeout: resource limits (CPU, address space, file size) via a preexec hook,
-# a dedicated process session so a timeout can kill the whole process group,
-# and result provenance (which exact binary produced which result). A hung,
-# killed, crashed or malformed scanner is always recorded as a failure or
-# absence, never as a clean result.
+# timeout: resource limits (CPU, address space, file size) applied by the
+# spawn-safe rlaunch launcher in the child's own process before exec
+# (A3/S5 — no preexec hook), a dedicated process session so a timeout can
+# kill the whole process group, and result provenance (which exact binary
+# produced which result). A hung, killed, crashed or malformed scanner is
+# always recorded as a failure or absence, never as a clean result.
 # ---------------------------------------------------------------------------
 
 SCANNER_CPU_SECONDS = 120
 SCANNER_ADDRESS_SPACE_BYTES = 4 * 1024 * 1024 * 1024
 SCANNER_FILE_SIZE_BYTES = 64 * 1024 * 1024
+# A3/S5 (T11/A3-remainder): the repository root, so the launcher module
+# resolves as ``python3 -m harness.deterministic.rlaunch`` regardless of the
+# caller's cwd (same mechanism as harness/gate/scanners.py and the sandbox
+# child launch).
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
 # Bounded capture of the scanner's own self-reported identity (the govulncheck
 # ``config`` stream message): at most this many keys, string values clipped.
 SCANNER_MAX_CONFIG_KEYS = 8
@@ -2076,7 +2093,14 @@ def _unlink_quietly(path: Path) -> None:
 def _apply_scanner_limits(
     outcomes_path: str | os.PathLike | None = None,
 ) -> dict:
-    """preexec hook: bound a scanner child's CPU, address space and file size.
+    """Apply the scanner limits in-process; record the per-limit outcome map.
+
+    A3/S5 (T11/A3-remainder): the normal launch path applies these limits in
+    the rlaunch launcher's own process (spawn-safe, no ``preexec_fn``);
+    this in-process applier remains for the platform-degradation path —
+    when the ``resource`` module is unavailable there is no limit mechanism
+    to delegate, so the degradation is recorded here and the scanner
+    launches directly.
 
     S3 policy (shared ``DEFAULT_LIMIT_POLICY`` from harness/deterministic/
     sandbox.py): ``cpu`` and ``file_size`` are mandatory — a refusal raises
@@ -2093,16 +2117,7 @@ def _apply_scanner_limits(
 
     When ``outcomes_path`` is supplied, the outcome map is written there (a
     parent-owned file outside the child's write scope) so the parent can
-    surface it after the preexec child is gone — subprocess discards the
-    hook's return value. When the platform has no ``resource`` module (F4),
-    every limit is recorded as NOT applied and the run degrades gracefully
-    (no refusal: the platform has no limit mechanism at all).
-
-    Threading boundary (F3/R4-A3): ``preexec_fn`` is not safe in
-    multithreaded contexts — the fork can deadlock in the child between
-    fork and exec. This bridge must be called from the single-threaded
-    pipeline; if scanners are ever invoked from threads, a spawn-safe
-    mechanism must replace ``preexec_fn`` first.
+    surface it after the child is gone.
     """
     if resource is None:
         outcomes = {
@@ -2157,11 +2172,99 @@ def _apply_scanner_limits(
     return outcomes
 
 
-def _scanner_limits_preexec(
-    outcomes_path: str | os.PathLike | None = None,
-) -> Callable[[], None]:
-    """Resource-limits hook for a scanner child process (see above)."""
-    return functools.partial(_apply_scanner_limits, outcomes_path=outcomes_path)
+def _scanner_limits_spec(
+    outcomes_path: str, status_path: str, pop_env: list[str]
+) -> dict:
+    """The rlaunch limits spec for one govulncheck child (S3 policy mirror).
+
+    Each target is capped at the kernel hard limit exactly as the old preexec
+    hook capped it; the launcher applies the pair in the child's own process
+    before exec. ``mandatory`` mirrors ``DEFAULT_LIMIT_POLICY`` (cpu and
+    file_size mandatory; address_space optional).
+    """
+    limits: dict = {}
+    for name, limit, value in (
+        ("cpu", resource.RLIMIT_CPU, SCANNER_CPU_SECONDS),
+        ("address_space", resource.RLIMIT_AS, SCANNER_ADDRESS_SPACE_BYTES),
+        ("file_size", resource.RLIMIT_FSIZE, SCANNER_FILE_SIZE_BYTES),
+    ):
+        _soft, hard = resource.getrlimit(limit)
+        target = value if hard == resource.RLIM_INFINITY else min(value, hard)
+        limits[name] = {"soft": target, "hard": target}
+    return {
+        "limits": limits,
+        "mandatory": sorted(
+            name for name in limits if DEFAULT_LIMIT_POLICY.is_mandatory(name)
+        ),
+        "outcomes_path": outcomes_path,
+        "status_path": status_path,
+        "pop_env": pop_env,
+    }
+
+
+def _launcher_env(env: Mapping[str, str]) -> tuple[dict[str, str], list[str]]:
+    """Environment for the rlaunch launcher: the scrubbed scanner env plus
+    the variables the launcher needs for its own import.
+
+    ``PYTHONPATH`` points at the repository root so ``python3 -m
+    harness.deterministic.rlaunch`` resolves the harness package; the spec's
+    ``pop_env`` lists it (plus ``PYTHONDONTWRITEBYTECODE`` when this function
+    had to add it) so the launcher removes them before exec: the scanner sees
+    exactly ``env``.
+    """
+    launcher_env = dict(env)
+    pop_env = ["PYTHONPATH"]
+    launcher_env["PYTHONPATH"] = _REPO_ROOT
+    if "PYTHONDONTWRITEBYTECODE" not in launcher_env:
+        launcher_env["PYTHONDONTWRITEBYTECODE"] = "1"
+        pop_env.append("PYTHONDONTWRITEBYTECODE")
+    return launcher_env, pop_env
+
+
+def _read_launcher_status(status_path: Path) -> dict | None:
+    """Validated read of the launcher protocol status file; None when absent.
+
+    The status file is the launcher's own report (``launched`` / ``refused`` /
+    ``exec_failed`` / ``usage_error``); it lets the parent tell "the scanner
+    ran and exited with code N" from "the launcher itself failed before the
+    scanner started" — a scanner's own exit code is never confused with a
+    launcher failure.
+    """
+    try:
+        data = json.loads(status_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("state"), str):
+        return None
+    return data
+
+
+def _raise_govulncheck_launcher_failure(
+    outcomes_path: Path, status_path: Path
+) -> None:
+    """Fail closed on positive evidence that the launcher did not reach the scanner.
+
+    A3/S5 (T11/A3-remainder): a refused MANDATORY limit (recognised through
+    the outcomes file, the same contract the preexec hook had, with the
+    launcher status as a belt-and-braces check) or a positive launcher-side
+    failure state (usage error, exec failure) is raised as an OSError
+    carrying the limit evidence, which callers record as a failure, never as
+    a clean result. A ``launched`` status — or a missing status, when the
+    launcher died before reporting — means the scanner's exit code, stdout
+    and stderr flow through unchanged.
+    """
+    outcomes = _read_limit_outcomes_file(outcomes_path)
+    status = _read_launcher_status(status_path)
+    state = status.get("state") if status is not None else None
+    if _refused_mandatory_limit(outcomes) or state == STATE_REFUSED:
+        refusal = OSError(
+            "mandatory scanner resource limit refused before launch"
+        )
+        refusal.limit_outcomes = outcomes
+        raise refusal
+    if state in (STATE_USAGE_ERROR, STATE_EXEC_FAILED):
+        detail = (status or {}).get("error") or state
+        raise OSError(f"scanner launcher failed before launch: {detail}")
 
 
 def govulncheck_binary_identity(binary: Path | str) -> dict:
@@ -2536,16 +2639,24 @@ def _run_govulncheck_subprocess(
     """Default runner: shell=False, scrubbed env, bounded timeout, no network.
 
     Analyzer-process hardening (A3/S3): the child also gets resource limits
-    via a preexec hook and runs in its own process session, so a wall-clock
-    timeout kills the whole process group. A hung or runaway scanner is
-    reaped and reported as ``timed_out`` — a failure, never a clean result.
+    and runs in its own process session, so a wall-clock timeout kills the
+    whole process group. A hung or runaway scanner is reaped and reported as
+    ``timed_out`` — a failure, never a clean result.
 
-    S3: the preexec hook writes its per-limit outcome map to a parent-owned
-    temp file (subprocess discards the hook's return value), and the map is
-    attached to the returned ``CommandResult`` as ``limit_outcomes``. A
-    refused MANDATORY limit means the child never started: the refusal is
-    re-raised as an OSError carrying the evidence, which the advisory bridge
-    records as a failure, never a clean result.
+    A3/S5 (T11/A3-remainder, spawn-safe launch): the resource limits are
+    applied by the ``harness.deterministic.rlaunch`` launcher in the child's
+    own process before it execs the scanner — no ``preexec_fn`` is used
+    anywhere, so the launch is safe from threads. The launcher writes its
+    per-limit outcome map to a parent-owned temp file and a protocol status
+    to a second one; the map is attached to the returned ``CommandResult`` as
+    ``limit_outcomes``. A refused MANDATORY limit means the child never
+    started: the refusal is re-raised as an OSError carrying the evidence,
+    which the advisory bridge records as a failure, never a clean result.
+
+    Platform degradation (F4): when the ``resource`` module is unavailable
+    there is no limit mechanism to delegate — every limit is recorded as NOT
+    applied (exactly as the preexec hook recorded it) and the scanner
+    launches directly, without the launcher.
     """
     outcomes_fd, outcomes_name = tempfile.mkstemp(
         prefix="gandalf-scanner-limit-outcomes-", suffix=".json"
@@ -2553,25 +2664,53 @@ def _run_govulncheck_subprocess(
     os.close(outcomes_fd)
     os.chmod(outcomes_name, 0o600)
     outcomes_path = Path(outcomes_name)
+    status_fd, status_name = tempfile.mkstemp(
+        prefix="gandalf-scanner-launcher-status-", suffix=".json"
+    )
+    os.close(status_fd)
+    os.chmod(status_name, 0o600)
+    status_path = Path(status_name)
     try:
+        if resource is None:
+            # Platform without the resource module (F4): record the
+            # degradation exactly as the preexec hook did (every limit NOT
+            # applied, never a refusal) and launch the scanner directly —
+            # there are no limits to delegate.
+            _apply_scanner_limits(outcomes_path=str(outcomes_path))
+            launch_argv = list(argv)
+            launch_env = dict(env)
+        else:
+            launcher_env, pop_env = _launcher_env(env)
+            spec = _scanner_limits_spec(
+                outcomes_path=str(outcomes_path),
+                status_path=str(status_path),
+                pop_env=pop_env,
+            )
+            launch_argv = [
+                sys.executable,
+                "-m",
+                "harness.deterministic.rlaunch",
+                json.dumps(spec),
+                "--",
+                *argv,
+            ]
+            launch_env = launcher_env
         try:
             process = subprocess.Popen(
-                argv,
+                launch_argv,
                 shell=False,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
-                env=env,
+                env=launch_env,
                 cwd=cwd,
-                preexec_fn=_scanner_limits_preexec(str(outcomes_path)),
                 start_new_session=True,
             )
         except Exception as error:
-            # A preexec failure means the child never exec'd. When the
-            # outcomes file records a refused mandatory limit, surface the
-            # S3 fail-closed refusal as an OSError with the evidence attached
-            # (the exception type itself does not survive the subprocess
-            # error pipe).
+            # A launch failure means the child never exec'd. When the
+            # outcomes file records a refused mandatory limit (the launcher
+            # wrote it before exiting), surface the S3 fail-closed refusal
+            # as an OSError with the evidence attached.
             outcomes = _read_limit_outcomes_file(outcomes_path)
             if _refused_mandatory_limit(outcomes):
                 refusal = OSError(
@@ -2605,6 +2744,11 @@ def _run_govulncheck_subprocess(
             # dict built by govulncheck_advisory carries it into evidence).
             outcome.reaped = reaped
             return outcome
+        # A3/S5: fail closed on positive evidence that the launcher did not
+        # reach the scanner (mandatory-limit refusal, exec failure, usage
+        # error); a ``launched`` status (or a missing one) means the child
+        # ran and its exit code/stdout/stderr flow through unchanged.
+        _raise_govulncheck_launcher_failure(outcomes_path, status_path)
         return CommandResult(
             argv=list(argv),
             exit_code=process.returncode,
@@ -2615,6 +2759,7 @@ def _run_govulncheck_subprocess(
         )
     finally:
         _unlink_quietly(outcomes_path)
+        _unlink_quietly(status_path)
 
 
 def govulncheck_advisory(

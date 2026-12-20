@@ -23,6 +23,15 @@ the reason is recorded both in the profile (a ``;`` comment, which
 prefix outside a Homebrew Cellar layout has no package-prefix grant to narrow
 and is reported ``not-applicable``, exactly as before.
 
+Residual of concrete resolution (T11/R3-concrete-roots-are-files-not-
+directories): the ``otool -L`` closure covers LINKED dependencies only.
+Libraries loaded at runtime via ``dlopen`` and non-linked data files outside
+the granted roots are not covered, and because concrete resolution succeeds
+the fail-closed fallback is not triggered for them. The allow surface is
+deliberately NOT widened: the residual is recorded as a named note in the
+``read_root_resolution`` evidence (the ``residual`` key, concrete mode only)
+so it stays visible and auditable.
+
 Profile-integrity invariant (F1 + S3, tightened by audit A4): every launch
 uses a fresh, unique profile file created exclusively (O_EXCL) at mode 0444
 in a parent-owned directory outside the child-writable scratch. The sandboxed
@@ -31,12 +40,18 @@ creation-window race the earlier design documented is closed, not merely
 detected. Verification is now anchored on the execution window itself: the
 profile is hashed before launch, hashed again immediately before exec (same
 critical section as the spawn, no intervening work between the hash and the
-child launch), and hashed again immediately after the child exits, before any
-cleanup or result handling. Every hash is recorded in the launch evidence
+child launch), hashed again immediately after the child exits, before any
+cleanup or result handling, and re-read once more at the decision point (a
+fresh final read, ``final_check`` — T11/R3-final-check-snapshot: the
+fail-closed check does not trust the post-execution snapshot, so a poison
+that lands after the anchor and persists is caught; the post-execution
+anchor stays in the evidence). Every hash is recorded in the launch evidence
 (``CommandResult.integrity``) with the wall-clock timestamp at which it was
 taken, together with the watcher cadence used, so the residual window is
 auditable rather than assumed. Any observed mismatch fails closed with
-SandboxError and is never a silent allow.
+SandboxError and is never a silent allow; the failure message distinguishes
+a profile that is deleted/unreadable at the decision point from one that was
+modified during execution (T11/R4-001, observability — still fail closed).
 
 The integrity watcher remains as defense in depth during execution, with an
 adaptive cadence (F6 + A4): it holds the tight launch-window interval
@@ -102,6 +117,19 @@ outcome and the effective tier are recorded in ``Sandbox.to_dict()`` and in
 the ``CommandResult`` (``isolation``). The registry lives in
 ``harness/deterministic/isolation.py`` (detection only; no new hard
 dependency, no auto-install).
+
+The delegated path is verified parent-side (T11 hardening): the per-launch
+profile must be 0444 at launch time (the adapter contract); the adapter's
+returned object is validated against the LaunchResult contract (type and
+shape); the adapter call is bounded by the request timeout plus a documented
+grace (``ADAPTER_LAUNCH_GRACE_SECONDS``); and the limit-outcomes file must
+exist and cover the requested limits spec. Any verification failure fails
+closed with recorded evidence, and the isolation evidence never records
+status "ok" for a failed launch. The delegated ``CommandResult.argv``
+carries the RAW CHILD argv (the sandbox-exec wrapper belongs to the Seatbelt
+native path only — a deliberate decision, not a regression). Availability
+probes are memoized per Sandbox instance (bounded cache,
+``PROBE_CACHE_MAX_ENTRIES``); the probes themselves stay pure detection.
 """
 
 from __future__ import annotations
@@ -119,6 +147,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -150,6 +179,32 @@ WATCH_POLL_INTERVAL_MAX = 0.25
 # undetected window stays bounded by one poll interval (see the module
 # docstring); the tight window only shrinks it during the launch window.
 WATCH_TIGHT_WINDOW_POLLS = 100
+
+# T11/R4-probe-not-cached: the per-instance tier-probe cache is bounded —
+# the oldest entry is evicted first, so a pathological caller cannot grow
+# the cache without limit. The probes themselves stay pure detection.
+PROBE_CACHE_MAX_ENTRIES = 16
+
+# T11/R4-delegated-launch-timeout: the parent bounds the delegated adapter
+# call with the request timeout plus this documented grace. A synchronous
+# adapter cannot be interrupted mid-call; the parent joins a daemon worker
+# with this deadline and fails closed on expiry (the abandoned worker is a
+# daemon thread and cannot outlive the process).
+ADAPTER_LAUNCH_GRACE_SECONDS = 5.0
+
+# T11/R3-concrete-roots-are-files-not-directories: the named residual note
+# recorded in the read_root_resolution evidence (concrete mode only). The
+# otool -L closure covers linked dependencies only; dlopen'd libraries and
+# non-linked data files outside the granted roots are not covered, and the
+# allow surface is deliberately not widened to chase them.
+CONCRETE_ROOTS_RESIDUAL_NOTE = (
+    "R3-concrete-roots-are-files-not-directories: the otool -L closure "
+    "covers linked dependencies only; libraries loaded at runtime via "
+    "dlopen and non-linked data files outside the granted roots are not "
+    "covered, and because concrete resolution succeeds the fail-closed "
+    "fallback is not triggered for them. The allow surface is deliberately "
+    "not widened; the residual is recorded here so it stays auditable."
+)
 
 
 class SandboxError(RuntimeError):
@@ -281,6 +336,15 @@ def _read_launcher_status(status_path: Path) -> dict | None:
 
 @dataclass
 class CommandResult:
+    """The outcome of one sandboxed launch.
+
+    ``argv`` records the launch argv. The Seatbelt native path records the
+    sandbox-exec wrapper argv (``sandbox-exec -f <profile> <child...>``);
+    the delegated isolation-tier path records the RAW CHILD argv — the
+    wrapper belongs to the Seatbelt path only (T11/R3-delegated-path-result-
+    argv: a deliberate decision, not a regression).
+    """
+
     argv: list
     exit_code: int | None
     stdout: str
@@ -622,7 +686,11 @@ def resolve_runtime_read_roots(base: Path, scratch: Path | None = None) -> dict:
     - ``"concrete"``: the runtime's real linked dependencies were resolved
       (``otool -L`` over the interpreter and framework binaries); ``roots``
       are the concrete dependency files outside the already-granted trees
-      (empty when the closure is fully covered). No formula-tree grant.
+      (empty when the closure is fully covered). No formula-tree grant. The
+      record carries the named residual note (``residual``,
+      T11/R3-concrete-roots-are-files-not-directories): the closure covers
+      linked dependencies only; dlopen'd libraries and non-linked data
+      files outside the granted roots are not covered.
     - ``"fallback"``: concrete resolution failed; ``roots`` is the
       conservative whole-formula-tree grant and ``reason`` records why.
     - ``"not-applicable"``: the base prefix is not a Homebrew Cellar formula
@@ -630,7 +698,12 @@ def resolve_runtime_read_roots(base: Path, scratch: Path | None = None) -> dict:
     """
     conservative = _conservative_package_prefix_roots(base)
     if not conservative:
-        return {"mode": "not-applicable", "reason": None, "roots": []}
+        return {
+            "mode": "not-applicable",
+            "reason": None,
+            "roots": [],
+            "residual": None,
+        }
     try:
         concrete = _resolve_concrete_runtime_roots(base, scratch)
     except (SandboxError, OSError, ValueError) as exc:
@@ -638,11 +711,13 @@ def resolve_runtime_read_roots(base: Path, scratch: Path | None = None) -> dict:
             "mode": "fallback",
             "reason": _flatten(str(exc)),
             "roots": [str(root) for root in conservative],
+            "residual": None,
         }
     return {
         "mode": "concrete",
         "reason": None,
         "roots": [str(root) for root in concrete],
+        "residual": CONCRETE_ROOTS_RESIDUAL_NOTE,
     }
 
 
@@ -869,6 +944,9 @@ class Sandbox:
         self.limits = limits or SandboxLimits()
         self.sandbox_exec = sandbox_exec
         self._destroyed = False
+        # T11/R4-probe-not-cached: per-instance memoization of the tier
+        # availability probes (bounded; the probes stay pure detection).
+        self._probe_cache: OrderedDict = OrderedDict()
         scratch = Path(tempfile.mkdtemp(prefix="gandalf-sandbox-")).resolve()
         self.scratch = scratch
         # S3: profile resources live in a parent-owned directory outside the
@@ -908,7 +986,7 @@ class Sandbox:
             # recorded, never gating the default behavior.
             self._isolation_evidence = {
                 "requested": None,
-                "probe": isolation.probe_tier("seatbelt").to_dict(),
+                "probe": self._probe_tier_cached("seatbelt").to_dict(),
                 "effective": "seatbelt",
                 "status": "ok",
                 "reason": None,
@@ -1046,6 +1124,23 @@ file before building the argv).
             },
         }
 
+    def _probe_tier_cached(self, name: str):
+        """Memoized availability probe for one tier (T11/R4-probe-not-cached).
+
+        The probe itself stays pure detection (read-only); only its RESULT
+        is memoized per Sandbox instance, in a cache bounded to
+        ``PROBE_CACHE_MAX_ENTRIES`` (oldest entry evicted first), so a
+        pathological caller cannot grow the cache without limit.
+        """
+        cached = self._probe_cache.get(name)
+        if cached is not None:
+            return cached
+        result = isolation.probe_tier(name)
+        self._probe_cache[name] = result
+        while len(self._probe_cache) > PROBE_CACHE_MAX_ENTRIES:
+            self._probe_cache.popitem(last=False)
+        return result
+
     def _resolve_isolation(self, requested):
         """Resolve the requested isolation tier (S4, audit A5).
 
@@ -1063,7 +1158,7 @@ file before building the argv).
             return (
                 {
                     "requested": requested,
-                    "probe": isolation.probe_tier("seatbelt").to_dict(),
+                    "probe": self._probe_tier_cached("seatbelt").to_dict(),
                     "effective": "seatbelt",
                     "status": "ok",
                     "reason": None,
@@ -1080,7 +1175,7 @@ file before building the argv).
                 "reason": f"unknown isolation tier: {requested}",
             }
             raise SandboxError(f"unknown isolation tier: {requested}")
-        probe = tier.probe()
+        probe = self._probe_tier_cached(requested)
         probe_dict = probe.to_dict()
         if not probe.available:
             self._isolation_evidence = {
@@ -1123,6 +1218,92 @@ file before building the argv).
             tier,
         )
 
+    def _refuse_delegated_launch(self, evidence: dict, reason: str) -> None:
+        """Record a refused delegated launch and fail closed (T11).
+
+        The isolation evidence records the failure (status "refused",
+        effective None) — it never records status "ok" for a failed launch —
+        and SandboxError is raised: the launch is never trusted and never
+        silently downgraded.
+        """
+        evidence["effective"] = None
+        evidence["status"] = "refused"
+        evidence["reason"] = reason
+        self._isolation_evidence = evidence
+        raise SandboxError(f"{reason}; refusing to launch")
+
+    @staticmethod
+    def _launch_result_shape_ok(launch) -> bool:
+        """True when a LaunchResult carries a valid contract shape (T11).
+
+        ``exit_code`` is an int or None (never a bool), ``stdout``/``stderr``
+        are strings, ``timed_out`` is a bool, and ``limit_outcomes`` /
+        ``evidence`` are dicts.
+        """
+        exit_code = launch.exit_code
+        if exit_code is not None and (
+            isinstance(exit_code, bool) or not isinstance(exit_code, int)
+        ):
+            return False
+        if not isinstance(launch.stdout, str) or not isinstance(
+            launch.stderr, str
+        ):
+            return False
+        if not isinstance(launch.timed_out, bool):
+            return False
+        if not isinstance(launch.limit_outcomes, dict) or not isinstance(
+            launch.evidence, dict
+        ):
+            return False
+        return True
+
+    def _delegated_expected_limit_names(self) -> set:
+        """The limit names the delegated launch must report (T11).
+
+        Mirrors the native launcher's outcomes keys for the limits this
+        Sandbox requests: ``cpu_seconds`` -> ``cpu``,
+        ``address_space_bytes`` -> ``address_space``, ``file_size_bytes`` ->
+        ``file_size``.
+        """
+        limits = self.limits.to_dict()
+        names = set()
+        if "cpu_seconds" in limits:
+            names.add("cpu")
+        if "address_space_bytes" in limits:
+            names.add("address_space")
+        if "file_size_bytes" in limits:
+            names.add("file_size")
+        return names
+
+    def _verify_delegated_enforcement(
+        self, tier, evidence: dict, outcomes_path: Path
+    ) -> dict:
+        """Parent-side verification that the adapter enforced the contract.
+
+        T11/R1-DELEGATED-UNENFORCED: the limit-outcomes file must exist and
+        cover every limit the request asked for. An adapter whose outcomes
+        are missing or partial has NOT verifiably enforced the launch
+        contract: fail closed with recorded evidence, never trust the
+        adapter's word alone. Returns the validated outcomes map.
+        """
+        outcomes = self._read_limit_outcomes(outcomes_path)
+        if not outcomes:
+            self._refuse_delegated_launch(
+                evidence,
+                f"isolation tier '{tier.name}' did not write the limit "
+                "outcomes file: the delegated launch cannot be verified as "
+                "enforced",
+            )
+        missing = sorted(self._delegated_expected_limit_names() - set(outcomes))
+        if missing:
+            self._refuse_delegated_launch(
+                evidence,
+                f"isolation tier '{tier.name}' limit outcomes do not cover "
+                f"the requested limits spec (missing: {', '.join(missing)}): "
+                "the delegated launch cannot be verified as enforced",
+            )
+        return outcomes
+
     def _delegate_to_adapter(
         self,
         tier,
@@ -1140,7 +1321,39 @@ file before building the argv).
         Any adapter failure fails closed: the evidence records the failure
         and SandboxError is raised — the child result is never trusted and
         the launch is never silently downgraded.
+
+        T11 hardening (delegated path):
+
+        - R1-DELEGATED-UNENFORCED (pre-launch): the per-launch profile must
+          be at 0444 at launch time (the adapter contract); verified
+          parent-side before delegating.
+        - R4-delegated-launch-timeout: the adapter call runs in a worker
+          thread joined with a bounded deadline — the request timeout plus
+          the documented ``ADAPTER_LAUNCH_GRACE_SECONDS`` grace. A hung
+          adapter fails closed (the daemon worker cannot be interrupted;
+          it is abandoned and the launch is refused).
+        - R3-adapter-result-type-unvalidated: the returned object is
+          validated against the LaunchResult contract (type and shape);
+          anything else fails closed, and the isolation evidence never
+          records status "ok" for a failed launch.
         """
+        # R1-DELEGATED-UNENFORCED: the per-launch profile must be at 0444
+        # at launch time. The parent created it O_EXCL/0444; anything else
+        # means the file was touched between creation and delegation.
+        try:
+            profile_mode = stat.S_IMODE(launch_profile.stat().st_mode)
+        except OSError as exc:
+            self._refuse_delegated_launch(
+                evidence,
+                f"per-launch profile unreadable at launch time: {exc}",
+            )
+        if profile_mode != 0o444:
+            self._refuse_delegated_launch(
+                evidence,
+                "per-launch profile is not 0444 at launch time "
+                f"(mode {oct(profile_mode)}); the adapter contract requires "
+                "a read-only profile",
+            )
         request = isolation.LaunchRequest(
             argv=argv,
             env=self.env(),
@@ -1151,20 +1364,58 @@ file before building the argv).
             profile_path=str(launch_profile),
             outcomes_path=str(outcomes_path),
         )
-        try:
-            return tier.adapter(request)
-        except Exception as exc:
-            evidence["effective"] = None
-            evidence["status"] = "refused"
-            evidence["reason"] = (
-                f"isolation tier '{tier.name}' adapter failed: "
-                f"{type(exc).__name__}: {exc}"
+        # R4-delegated-launch-timeout: bounded adapter call. The adapter is
+        # a synchronous callable; the parent joins a daemon worker thread
+        # with a deadline of the request timeout plus the documented grace.
+        box: dict = {}
+
+        def _call_adapter() -> None:
+            try:
+                box["result"] = tier.adapter(request)
+            except BaseException as exc:  # fail closed on ANY adapter failure
+                box["error"] = exc
+
+        worker = threading.Thread(
+            target=_call_adapter,
+            name="isolation-adapter-launch",
+            daemon=True,
+        )
+        worker.start()
+        worker.join(timeout=wall + ADAPTER_LAUNCH_GRACE_SECONDS)
+        if worker.is_alive():
+            self._refuse_delegated_launch(
+                evidence,
+                f"isolation tier '{tier.name}' adapter did not return within "
+                f"the request timeout plus the "
+                f"{ADAPTER_LAUNCH_GRACE_SECONDS}s grace; the adapter thread "
+                "is a daemon and cannot be interrupted — it is abandoned",
             )
-            self._isolation_evidence = evidence
-            raise SandboxError(
+        if "error" in box:
+            exc = box["error"]
+            self._refuse_delegated_launch(
+                evidence,
                 f"isolation tier '{tier.name}' adapter failed: "
-                f"{type(exc).__name__}: {exc}; refusing to launch"
-            ) from exc
+                f"{type(exc).__name__}: {exc}",
+            )
+        launch = box["result"]
+        # R3-adapter-result-type-unvalidated: validate the returned object
+        # against the LaunchResult contract before trusting it.
+        if not isinstance(launch, isolation.LaunchResult):
+            self._refuse_delegated_launch(
+                evidence,
+                f"isolation tier '{tier.name}' adapter returned "
+                f"{type(launch).__name__}, not a LaunchResult; the launch "
+                "result cannot be validated",
+            )
+        if not self._launch_result_shape_ok(launch):
+            self._refuse_delegated_launch(
+                evidence,
+                f"isolation tier '{tier.name}' adapter returned a "
+                "LaunchResult with an invalid shape (exit_code must be an "
+                "int or None, stdout/stderr strings, timed_out bool, "
+                "limit_outcomes/evidence dicts)",
+            )
+        return launch
 
     def run(
         self,
@@ -1361,12 +1612,14 @@ file before building the argv).
                 # S3/A4: hash immediately after the delegated child exits,
                 # before any other work: the post-execution anchor.
                 post_run = self._hash_launch_profile(launch_profile)
-                limit_outcomes = self._read_limit_outcomes(outcomes_path)
-                if not limit_outcomes:
-                    # The adapter contract: limit outcomes are written to the
-                    # outcomes file (as the native launcher does); an
-                    # adapter that reports them in its result is also accepted.
-                    limit_outcomes = launch.limit_outcomes
+                # T11/R1-DELEGATED-UNENFORCED: parent-side verification that
+                # the adapter actually enforced the launch contract — the
+                # outcomes file must exist and cover the requested limits
+                # spec. Any failure fails closed with recorded evidence; the
+                # launch is never trusted on the adapter's word alone.
+                limit_outcomes = self._verify_delegated_enforcement(
+                    isolation_backend, isolation_evidence, outcomes_path
+                )
                 result = CommandResult(
                     argv=child_argv,
                     exit_code=launch.exit_code,
@@ -1379,14 +1632,37 @@ file before building the argv).
                     ),
                     isolation=isolation_evidence,
                 )
+            # T11/R3-final-check-snapshot: the decision point takes a FRESH
+            # read of the profile instead of trusting the post_run snapshot —
+            # a poison that lands after the post-execution anchor and
+            # persists is caught here. The post_run anchor stays in the
+            # evidence; the fresh read is recorded as ``final_check``.
+            final_check = self._hash_launch_profile(launch_profile)
+            result.integrity["final_check"] = final_check
             # Fail closed on any integrity violation: the result is not
             # trusted and is discarded rather than silently allowed.
-            if poisoned_during_run.is_set() or not post_run["match"]:
+            if (
+                poisoned_during_run.is_set()
+                or not post_run["match"]
+                or not final_check["match"]
+            ):
+                # T11/R4-001: distinguish "profile deleted/unreadable" from
+                # "modified during execution" in the message
+                # (observability; still fail closed). A profile that is gone
+                # at the decision point is reported as deleted, never as
+                # modified — the watcher can flag a missing file the same
+                # way it flags a changed one.
+                if final_check.get("digest") is None:
+                    detail = (
+                        "deleted or unreadable at the decision point "
+                        f"({launch_profile})"
+                    )
+                else:
+                    detail = f"modified during execution ({launch_profile})"
                 raise SandboxError(
-                    "sandbox profile integrity violation: the profile file used "
-                    f"by this launch was modified during execution "
-                    f"({launch_profile}); the result is not trusted and is "
-                    "discarded"
+                    "sandbox profile integrity violation: the profile file "
+                    f"used by this launch was {detail}; the result is not "
+                    "trusted and is discarded"
                 )
             return result
         finally:

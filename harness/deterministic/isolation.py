@@ -37,7 +37,7 @@ the per-launch profile path, and the parent-owned limit-outcomes file path):
 a stronger tier must not weaken the Seatbelt guarantees (per-launch
 O_EXCL/0444 profiles, SHA-256 integrity window, deny rules, resource
 limits). An adapter that writes limit outcomes to ``outcomes_path`` (as the
-native ``preexec_fn`` does) has them surfaced in the launch evidence; an
+native rlaunch launcher does) has them surfaced in the launch evidence; an
 adapter that cannot enforce the contract must fail, and the caller fails
 closed — never silently allows an unenforced launch.
 """
@@ -202,32 +202,42 @@ def probe_seatbelt() -> ProbeResult:
 def _probe_backends(binaries: tuple[str, ...]) -> ProbeResult:
     """Detection for a backend tier: shutil.which + read-only version probe.
 
-    A backend found on PATH but whose version probe fails (non-zero exit or
-    an exec error) is treated as UNAVAILABLE: a backend that cannot report
-    its own version is not trusted for delegation.
+    Every candidate binary is tried before the tier is declared unavailable
+    (T11/R3-backend-probe-early-return): a backend found on PATH whose
+    version probe fails does not hide the remaining candidates. A backend
+    found on PATH but whose version probe fails (non-zero exit or an exec
+    error) is still treated as UNAVAILABLE for that backend: a backend that
+    cannot report its own version is not trusted for delegation.
     """
     found: list[dict] = []
+    failed: list[dict] = []
     for binary in binaries:
         path = shutil.which(binary)
         if path is None:
             continue
         probe = _version_probe(path)
         if probe["version_probe"] != "ok":
-            return ProbeResult(
-                available=False,
-                reason=(
-                    f"version probe failed for {binary} ({path}): "
-                    f"{probe['version_probe']}"
-                ),
-                details={"backends": found + [probe]},
-            )
+            failed.append(probe)
+            continue
         found.append(probe)
-    if not found:
+    if found:
+        return ProbeResult(available=True, reason=None, details={"backends": found})
+    if failed:
         return ProbeResult(
             available=False,
-            reason=f"none of {', '.join(binaries)} found on PATH",
+            reason=(
+                "version probe failed for every backend found on PATH: "
+                + "; ".join(
+                    f"{item['binary']} ({item['version_probe']})"
+                    for item in failed
+                )
+            ),
+            details={"backends": found + failed},
         )
-    return ProbeResult(available=True, reason=None, details={"backends": found})
+    return ProbeResult(
+        available=False,
+        reason=f"none of {', '.join(binaries)} found on PATH",
+    )
 
 
 def probe_container() -> ProbeResult:
@@ -309,8 +319,16 @@ def unregister_tier(name: str) -> IsolationTier:
 
 
 def get_tier(name: str) -> IsolationTier | None:
-    """The registered tier with this name, or None when unknown."""
-    return _TIER_REGISTRY.get(name)
+    """The registered tier with this name, or None when unknown.
+
+    An unhashable name is unknown, not an error (T11/R1-UNHASHABLE-TIER):
+    the registry lookup is guarded so callers fail closed with their own
+    error type instead of a TypeError leaking from the dict lookup.
+    """
+    try:
+        return _TIER_REGISTRY.get(name)
+    except TypeError:
+        return None
 
 
 def tier_names() -> list[str]:
@@ -323,8 +341,14 @@ def probe_tier(name: str) -> ProbeResult:
 
     The probe is pure detection and never raises on missing backends: an
     unavailable tier returns ``ProbeResult(available=False, reason=...)``.
+    An unhashable name is unknown (T11/R1-UNHASHABLE-TIER): the registry
+    lookup is guarded, so the caller gets the registry's own IsolationError
+    instead of a TypeError from the dict lookup.
     """
-    tier = _TIER_REGISTRY.get(name)
+    try:
+        tier = _TIER_REGISTRY.get(name)
+    except TypeError:
+        tier = None
     if tier is None:
         raise IsolationError(f"unknown isolation tier: {name}")
     return tier.probe()

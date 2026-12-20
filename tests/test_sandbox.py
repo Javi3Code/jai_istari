@@ -221,7 +221,7 @@ class TestSandboxReadRootResolution(SandboxFixture):
         sandbox = self.make_sandbox()
         resolution = sandbox.to_dict()["read_root_resolution"]
         self.assertEqual(
-            set(resolution), {"mode", "reason", "roots"}
+            set(resolution), {"mode", "reason", "roots", "residual"}
         )
         self.assertIn(resolution["mode"], {"concrete", "fallback", "not-applicable"})
         self.assertIsInstance(resolution["roots"], list)
@@ -229,6 +229,18 @@ class TestSandboxReadRootResolution(SandboxFixture):
             self.assertTrue(resolution["reason"])
         else:
             self.assertIsNone(resolution["reason"])
+        # T11/R3-concrete-roots-are-files-not-directories: the concrete mode
+        # carries a named residual note (the otool -L closure does not cover
+        # dlopen'd libraries or non-linked data files outside the granted
+        # trees); the other modes carry no residual.
+        if resolution["mode"] == "concrete":
+            self.assertIsInstance(resolution["residual"], str)
+            self.assertIn(
+                "R3-concrete-roots-are-files-not-directories",
+                resolution["residual"],
+            )
+        else:
+            self.assertIsNone(resolution["residual"])
 
     def test_failed_resolution_falls_back_with_reason_in_policy_and_evidence(self):
         from harness.deterministic import sandbox as sandbox_module

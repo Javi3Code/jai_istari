@@ -74,6 +74,20 @@ class TestTierRegistry(unittest.TestCase):
             probe_tier("no-such-tier")
         self.assertIn("no-such-tier", str(caught.exception))
 
+    def test_get_tier_unhashable_name_returns_none(self):
+        # T11/R1-UNHASHABLE-TIER: an unhashable tier name is unknown, not a
+        # TypeError leaking from the dict lookup — the registry lookup is
+        # guarded so callers fail closed with their own error type.
+        self.assertIsNone(get_tier(["unhashable"]))
+        self.assertIsNone(get_tier({"dict": True}))
+
+    def test_probe_tier_unhashable_name_raises_isolation_error(self):
+        # The same guard on the probe lookup: an unhashable name raises the
+        # registry's own IsolationError, never a TypeError.
+        with self.assertRaises(IsolationError) as caught:
+            probe_tier(["unhashable"])
+        self.assertIn("unknown isolation tier", str(caught.exception))
+
     def test_register_and_unregister_a_tier(self):
         tier = _fake_tier(name="registry-fake")
         register_tier(tier)
@@ -186,6 +200,55 @@ class TestBackendProbe(unittest.TestCase):
             result = probe_tier("container")
         self.assertFalse(result.available)
         self.assertIn("version probe", result.reason)
+
+    def test_backend_probe_tries_remaining_candidates_before_declaring_unavailable(self):
+        # T11/R3-backend-probe-early-return: a backend found on PATH whose
+        # version probe fails must not hide the remaining candidates — the
+        # probe tries every candidate before declaring the tier unavailable.
+        # Here docker's version probe fails but podman's succeeds: the tier
+        # is AVAILABLE through podman.
+        def fake_which(binary):
+            return {"docker": "/usr/local/bin/docker",
+                    "podman": "/opt/homebrew/bin/podman"}.get(binary)
+
+        def fake_run(args, **kwargs):
+            if args[0] == "/usr/local/bin/docker":
+                return subprocess.CompletedProcess(
+                    args=args, returncode=1, stdout="", stderr="boom\n"
+                )
+            return subprocess.CompletedProcess(
+                args=args, returncode=0,
+                stdout="podman version 5.3.0\n", stderr="",
+            )
+
+        with mock.patch.object(
+            isolation.shutil, "which", side_effect=fake_which
+        ), mock.patch.object(isolation.subprocess, "run", side_effect=fake_run):
+            result = probe_tier("container")
+        self.assertTrue(result.available)
+        backends = result.details["backends"]
+        self.assertEqual([item["binary"] for item in backends],
+                         ["/opt/homebrew/bin/podman"])
+        self.assertIn("podman version 5.3.0", backends[0]["version"])
+
+    def test_backend_probe_unavailable_when_every_candidate_version_probe_fails(self):
+        # Every candidate found on PATH fails its version probe: the tier is
+        # unavailable and the failure evidence names the failed backends.
+        def fake_which(binary):
+            return {"docker": "/usr/local/bin/docker",
+                    "podman": "/opt/homebrew/bin/podman"}.get(binary)
+
+        completed = subprocess.CompletedProcess(
+            args=["x"], returncode=1, stdout="", stderr="boom\n"
+        )
+        with mock.patch.object(
+            isolation.shutil, "which", side_effect=fake_which
+        ), mock.patch.object(isolation.subprocess, "run", return_value=completed):
+            result = probe_tier("container")
+        self.assertFalse(result.available)
+        self.assertIn("version probe", result.reason)
+        self.assertIn("docker", result.reason)
+        self.assertIn("podman", result.reason)
 
     def test_backend_probe_unavailable_when_version_probe_raises(self):
         with mock.patch.object(
