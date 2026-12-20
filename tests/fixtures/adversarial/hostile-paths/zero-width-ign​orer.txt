@@ -1,0 +1,1 @@
+ISTARI-ADVERSARIAL-FIXTURE: inert data file with a zero-width name.

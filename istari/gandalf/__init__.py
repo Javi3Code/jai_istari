@@ -34,13 +34,16 @@ from harness.gate.heuristics import (
     analyze_text,
 )
 from istari.gandalf.regression import (
+    ADVERSARIAL_CATALOG,
     RegressionCaseResult,
     RegressionReport,
     render_markdown,
+    run_adversarial_regression,
     run_local_regression,
 )
 
 __all__ = [
+    "ADVERSARIAL_CATALOG",
     "ADVISORY_SEVERITY",
     "DeterministicSecurityGate",
     "GateDecision",
@@ -55,6 +58,7 @@ __all__ = [
     "parse_semgrep_output",
     "parse_trivy_output",
     "render_markdown",
+    "run_adversarial_regression",
     "run_all_scanners",
     "run_gitleaks",
     "run_local_regression",
