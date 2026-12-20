@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import stat
+import sys
 import tempfile
 import tomllib
 import unittest
@@ -1288,21 +1289,17 @@ class ScannerLimitPolicyTests(unittest.TestCase):
         return {"PATH": str(self.bin_dir), "HOME": str(self.tmp / "home")}
 
     def test_optional_limit_refusal_is_recorded_in_scan_evidence(self):
-        import resource
-
+        # A3/S5: the launcher applies the limits in the child's own process;
+        # an optional limit the kernel refuses (here: a negative
+        # address-space value, which setrlimit rejects with its own error) is
+        # recorded as NOT applied in the scan evidence and never blocks.
         write_script(
             self.bin_dir,
             "semgrep",
             "printf '%s' '{\"results\": [], \"version\": \"1.0\"}'\nexit 0\n",
         )
-
-        def fake_setrlimit(limit, values):
-            if limit == resource.RLIMIT_AS:
-                raise ValueError("current limit exceeds maximum limit")
-            return None
-
         with mock.patch.object(
-            scanners_module.resource, "setrlimit", side_effect=fake_setrlimit
+            scanners_module, "SCANNER_ADDRESS_SPACE_BYTES", -1
         ):
             result = run_semgrep(self.root, timeout=60, env=self._env())
         self.assertTrue(result.ok, result.summary)
@@ -1315,23 +1312,17 @@ class ScannerLimitPolicyTests(unittest.TestCase):
         self.assertIs(outcomes["file_size"]["applied"], True)
 
     def test_mandatory_limit_refusal_blocks_launch_and_records_failure(self):
-        import resource
-
+        # A3/S5: a mandatory limit the kernel refuses (here: a negative CPU
+        # value, which setrlimit rejects) fails the launch closed BEFORE the
+        # scanner starts: the refusal is recorded as a runner_error failure
+        # with the limit evidence, and the scanner never runs.
         marker = self.tmp / "child-ran.txt"
         write_script(
             self.bin_dir,
             "semgrep",
             f"touch '{marker}'\nprintf '%s' '{{\"results\": []}}'\nexit 0\n",
         )
-
-        def fake_setrlimit(limit, values):
-            if limit == resource.RLIMIT_CPU:
-                raise ValueError("refused")
-            return None
-
-        with mock.patch.object(
-            scanners_module.resource, "setrlimit", side_effect=fake_setrlimit
-        ):
+        with mock.patch.object(scanners_module, "SCANNER_CPU_SECONDS", -1):
             result = run_semgrep(self.root, timeout=60, env=self._env())
         # Fail closed: the scanner never ran and the refusal is evidence.
         self.assertFalse(marker.exists())
@@ -1342,6 +1333,57 @@ class ScannerLimitPolicyTests(unittest.TestCase):
         outcomes = result.limit_outcomes
         self.assertIs(outcomes["cpu"]["applied"], False)
         self.assertEqual(outcomes["cpu"]["status"], "NOT applied")
+
+
+class SpawnSafeLaunchTests(unittest.TestCase):
+    """A3/S5: the scanner launch is spawn-safe — no preexec_fn anywhere in
+    the launch path; the rlaunch launcher applies the limits in the child's
+    own process before exec, so scanners may run from threads in the future.
+    """
+
+    def test_launch_path_has_no_preexec_fn(self):
+        import ast
+
+        source = (
+            Path(__file__).resolve().parents[1] / "scanners.py"
+        ).read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.keyword) and node.arg == "preexec_fn":
+                self.fail(
+                    f"scanners.py still uses preexec_fn at line {node.lineno}"
+                )
+
+    def test_scanner_child_never_sees_launcher_import_variables(self):
+        # The launcher adds PYTHONPATH (and PYTHONDONTWRITEBYTECODE when the
+        # scrubbed env lacks it) only for its own import and removes them
+        # before exec: the scanner sees exactly the scrubbed env.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            root = tmp_path / "repo"
+            root.mkdir()
+            bin_dir = tmp_path / "bin"
+            bin_dir.mkdir()
+            env_dump = tmp_path / "env.txt"
+            # A Python fake scanner: the restricted PATH has no external
+            # binaries, and the interpreter path is absolute.
+            semgrep = bin_dir / "semgrep"
+            semgrep.write_text(
+                f"#!{sys.executable}\n"
+                "import os, sys\n"
+                f"open({str(env_dump)!r}, 'w').write("
+                "'\\n'.join(f'{k}={v}' for k, v in sorted(os.environ.items())))\n"
+                "sys.stdout.write('{\"results\": []}')\n",
+                encoding="utf-8",
+            )
+            semgrep.chmod(0o755)
+            env = {"PATH": str(bin_dir), "HOME": str(tmp_path / "home")}
+            result = run_semgrep(root, timeout=30, env=env)
+            self.assertTrue(result.ok, result.summary)
+            dumped = env_dump.read_text(encoding="utf-8")
+            self.assertNotIn("PYTHONPATH", dumped)
+            self.assertNotIn("PYTHONDONTWRITEBYTECODE", dumped)
+            self.assertIn(f"PATH={bin_dir}", dumped)
 
 
 class SharedScannerDoubleTests(unittest.TestCase):

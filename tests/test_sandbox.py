@@ -33,6 +33,8 @@ from harness.deterministic.sandbox import (
     resolve_runtime_read_roots,
 )
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
 
 class SandboxFixture(unittest.TestCase):
     def setUp(self):
@@ -306,14 +308,37 @@ class TestSandboxCommand(SandboxFixture):
         ) as runner:
             result = sandbox.run([sys.executable, "-m", "unittest"], timeout=7)
         args, kwargs = runner.call_args
-        argv = args[0]
+        launcher_argv = args[0]
+        # A3/S5: the launch goes through the rlaunch launcher (spawn-safe,
+        # no preexec_fn anywhere); the launcher execs the sandbox-exec
+        # wrapper argv, so the Seatbelt path keeps its wrapping.
+        self.assertEqual(launcher_argv[0], sys.executable)
+        self.assertEqual(launcher_argv[1], "-m")
+        self.assertEqual(launcher_argv[2], "harness.deterministic.rlaunch")
+        spec = json.loads(launcher_argv[3])
+        self.assertEqual(launcher_argv[4], "--")
+        argv = launcher_argv[5:]
         self.assertEqual(argv[:3], [SANDBOX_EXEC, "-f", str(used_state["path"])])
         self.assertEqual(argv[3:], [sys.executable, "-m", "unittest"])
+        # The spec carries the S3 limit policy and the launcher protocol.
+        self.assertEqual(
+            set(spec["limits"]), {"cpu", "address_space", "file_size", "nproc"}
+        )
+        self.assertEqual(set(spec["mandatory"]), {"cpu", "file_size", "nproc"})
+        self.assertTrue(spec["outcomes_path"])
+        self.assertTrue(spec["status_path"])
+        self.assertIn("PYTHONPATH", spec["pop_env"])
         self.assertFalse(kwargs.get("shell", False))
-        self.assertEqual(kwargs["env"], sandbox.env())
+        # A3/S5: no preexec_fn; the launcher env is the scrubbed env plus
+        # only the launcher's own import variable (the launcher removes it
+        # before exec, so the sandboxed child sees exactly sandbox.env()).
+        self.assertNotIn("preexec_fn", kwargs)
+        self.assertEqual(
+            kwargs["env"],
+            {**sandbox.env(), "PYTHONPATH": str(REPO_ROOT)},
+        )
         self.assertEqual(kwargs["timeout"], 7)
         self.assertEqual(kwargs["cwd"], str(sandbox.work))
-        self.assertTrue(callable(kwargs["preexec_fn"]))
         self.assertNotIn("GITHUB_TOKEN", kwargs["env"])
         self.assertIsInstance(result, CommandResult)
         self.assertEqual(result.exit_code, 0)
@@ -534,21 +559,15 @@ class TestLimitPolicy(SandboxFixture):
 
     @unittest.skipUnless(sys.platform == "darwin", "Seatbelt sandbox is macOS-only")
     def test_sandbox_run_refuses_launch_when_mandatory_limit_refused(self):
-        sandbox = self.make_sandbox()
+        # A3/S5: the launcher applies the limits in the child's own process;
+        # a mandatory limit the kernel refuses (here: a negative CPU limit,
+        # which setrlimit rejects with its own error) fails the launch closed
+        # BEFORE the child starts — the child never runs.
+        sandbox = self.make_sandbox(limits=SandboxLimits(cpu_seconds=-1))
         marker = sandbox.work / "child-ran.txt"
         script = f"open({str(marker)!r}, 'w').write('x')"
-
-        def fake_setrlimit(limit, values):
-            if limit == resource.RLIMIT_CPU:
-                raise ValueError("refused")
-            return None
-
-        with mock.patch(
-            "harness.deterministic.sandbox.resource.setrlimit",
-            side_effect=fake_setrlimit,
-        ):
-            with self.assertRaises((SandboxError, subprocess.SubprocessError)):
-                sandbox.run([sys.executable, "-c", script], timeout=30)
+        with self.assertRaises((SandboxError, subprocess.SubprocessError)):
+            sandbox.run([sys.executable, "-c", script], timeout=30)
         # The child never started: no mandatory limit, no execution.
         self.assertFalse(marker.exists())
 

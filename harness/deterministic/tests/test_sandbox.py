@@ -460,16 +460,39 @@ class TestSandboxCommand(SandboxFixture):
         ) as runner:
             result = sandbox.run([sys.executable, "-m", "unittest"], timeout=7)
         args, kwargs = runner.call_args
-        argv = args[0]
+        launcher_argv = args[0]
+        # A3/S5: the launch goes through the rlaunch launcher (spawn-safe,
+        # no preexec_fn anywhere); the launcher execs the sandbox-exec
+        # wrapper argv, so the Seatbelt path keeps its wrapping.
+        self.assertEqual(launcher_argv[0], sys.executable)
+        self.assertEqual(launcher_argv[1], "-m")
+        self.assertEqual(launcher_argv[2], "harness.deterministic.rlaunch")
+        spec = json.loads(launcher_argv[3])
+        self.assertEqual(launcher_argv[4], "--")
+        argv = launcher_argv[5:]
         self.assertEqual(
             argv[:3], [SANDBOX_EXEC, "-f", str(used_state["path"])]
         )
         self.assertEqual(argv[3:], [sys.executable, "-m", "unittest"])
+        # The spec carries the S3 limit policy and the launcher protocol.
+        self.assertEqual(
+            set(spec["limits"]), {"cpu", "address_space", "file_size", "nproc"}
+        )
+        self.assertEqual(set(spec["mandatory"]), {"cpu", "file_size", "nproc"})
+        self.assertTrue(spec["outcomes_path"])
+        self.assertTrue(spec["status_path"])
+        self.assertIn("PYTHONPATH", spec["pop_env"])
         self.assertFalse(kwargs.get("shell", False))
-        self.assertEqual(kwargs["env"], sandbox.env())
+        # A3/S5: no preexec_fn; the launcher env is the scrubbed env plus
+        # only the launcher's own import variable (the launcher removes it
+        # before exec, so the sandboxed child sees exactly sandbox.env()).
+        self.assertNotIn("preexec_fn", kwargs)
+        self.assertEqual(
+            kwargs["env"],
+            {**sandbox.env(), "PYTHONPATH": str(REPO_ROOT)},
+        )
         self.assertEqual(kwargs["timeout"], 7)
         self.assertEqual(kwargs["cwd"], str(sandbox.work))
-        self.assertTrue(callable(kwargs["preexec_fn"]))
         self.assertNotIn("GITHUB_TOKEN", kwargs["env"])
         self.assertIsInstance(result, CommandResult)
         self.assertEqual(result.exit_code, 0)
@@ -1278,8 +1301,11 @@ class TestSandboxIsolationTiers(SandboxFixture):
         ) as runner:
             result = sandbox.run([sys.executable, "-c", "print('ok')"], timeout=7)
         argv = runner.call_args.args[0]
-        self.assertEqual(argv[0], SANDBOX_EXEC)
-        self.assertEqual(argv[1], "-f")
+        # A3/S5: the launch goes through the rlaunch launcher, which execs
+        # the sandbox-exec wrapper: the Seatbelt path keeps its wrapping.
+        self.assertEqual(argv[2], "harness.deterministic.rlaunch")
+        self.assertEqual(argv[5], SANDBOX_EXEC)
+        self.assertEqual(argv[6], "-f")
         self.assertEqual(result.exit_code, 0)
         self.assertEqual(result.stdout, "out")
         evidence = result.isolation
@@ -1311,8 +1337,10 @@ class TestSandboxIsolationTiers(SandboxFixture):
                 isolation_tier="seatbelt",
             )
             explicit_argv = runner.call_args.args[0]
-        self.assertEqual(default_argv[:1], [SANDBOX_EXEC])
-        self.assertEqual(explicit_argv[:1], [SANDBOX_EXEC])
+        # A3/S5: both launches go through the rlaunch launcher, which execs
+        # the sandbox-exec wrapper at argv[5:].
+        self.assertEqual(default_argv[5:7], [SANDBOX_EXEC, "-f"])
+        self.assertEqual(explicit_argv[5:7], [SANDBOX_EXEC, "-f"])
         self.assertEqual(default.exit_code, explicit.exit_code)
         self.assertEqual(default.stdout, explicit.stdout)
         self.assertEqual(default.stderr, explicit.stderr)
@@ -1504,6 +1532,207 @@ class TestSandboxIsolationTiers(SandboxFixture):
         self.assertTrue(evidence["probe"]["available"])
         self.assertIsNone(evidence["effective"])
         self.assertEqual(self._profile_files(sandbox), [])
+
+
+class TestRlaunchLauncher(unittest.TestCase):
+    """A3/S5: the rlaunch launcher protocol, exercised through its CLI.
+
+    The launcher is the spawn-safe replacement for the preexec_fn hooks: it
+    applies the resource limits in its own single-threaded process before
+    ``os.execv`` of the target, so the parent never needs a fork-time hook.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+
+    def _run_launcher(self, spec, *target):
+        """Run the launcher CLI; returns (completed, outcomes, status)."""
+        from harness.deterministic import rlaunch
+
+        outcomes_path = self.tmp / "outcomes.json"
+        status_path = self.tmp / "status.json"
+        if isinstance(spec, dict):
+            spec = dict(spec)
+            spec["outcomes_path"] = str(outcomes_path)
+            spec["status_path"] = str(status_path)
+            raw = json.dumps(spec)
+        else:
+            raw = spec
+        completed = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "harness.deterministic.rlaunch",
+                raw,
+                "--",
+                *target,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env={"PYTHONPATH": str(REPO_ROOT)},
+            cwd=str(self.tmp),
+        )
+        outcomes = (
+            json.loads(outcomes_path.read_text(encoding="utf-8"))
+            if outcomes_path.exists()
+            else None
+        )
+        status = (
+            json.loads(status_path.read_text(encoding="utf-8"))
+            if status_path.exists()
+            else None
+        )
+        return completed, outcomes, status, rlaunch
+
+    def test_execs_target_and_preserves_exit_code_and_streams(self):
+        completed, outcomes, status, rlaunch = self._run_launcher(
+            {"limits": {}, "mandatory": []},
+            "/bin/sh",
+            "-c",
+            "echo out; echo err >&2; exit 42",
+        )
+        # The exec'd target's exit code, stdout and stderr flow through.
+        self.assertEqual(completed.returncode, 42)
+        self.assertEqual(completed.stdout, "out\n")
+        self.assertEqual(completed.stderr, "err\n")
+        self.assertEqual(status["state"], rlaunch.STATE_LAUNCHED)
+        self.assertEqual(outcomes, {})
+
+    def test_mandatory_refusal_fails_closed_without_exec(self):
+        marker = self.tmp / "child-ran.txt"
+        completed, outcomes, status, rlaunch = self._run_launcher(
+            {"limits": {"cpu": {"soft": -1, "hard": -1}}, "mandatory": ["cpu"]},
+            "/bin/sh",
+            "-c",
+            f"touch '{marker}'",
+        )
+        # Fail closed: the reserved refusal exit code, the target never ran,
+        # and the refusal is recorded in both protocol files.
+        self.assertEqual(completed.returncode, rlaunch.REFUSAL_EXIT_CODE)
+        self.assertFalse(marker.exists())
+        self.assertEqual(status["state"], rlaunch.STATE_REFUSED)
+        self.assertEqual(status["refused"], ["cpu"])
+        self.assertIs(outcomes["cpu"]["applied"], False)
+        self.assertEqual(outcomes["cpu"]["status"], "NOT applied")
+        self.assertIn("error", outcomes["cpu"])
+        self.assertTrue(outcomes["cpu"]["mandatory"])
+
+    def test_optional_refusal_is_recorded_and_launch_continues(self):
+        completed, outcomes, status, rlaunch = self._run_launcher(
+            {
+                "limits": {"address_space": {"soft": -1, "hard": -1}},
+                "mandatory": [],
+            },
+            "/bin/sh",
+            "-c",
+            "echo ran",
+        )
+        # An optional refusal never blocks: the target ran and the refusal is
+        # recorded as NOT applied with the kernel's own error.
+        self.assertEqual(completed.returncode, 0)
+        self.assertEqual(completed.stdout, "ran\n")
+        self.assertEqual(status["state"], rlaunch.STATE_LAUNCHED)
+        self.assertIs(outcomes["address_space"]["applied"], False)
+        self.assertEqual(outcomes["address_space"]["status"], "NOT applied")
+        self.assertIn("error", outcomes["address_space"])
+
+    def test_exec_failure_is_recorded_as_launcher_failure(self):
+        bad = self.tmp / "bad-interpreter"
+        bad.write_text("#!/nonexistent/interpreter\n", encoding="utf-8")
+        bad.chmod(0o755)
+        completed, _outcomes, status, rlaunch = self._run_launcher(
+            {"limits": {}, "mandatory": []}, str(bad)
+        )
+        # The target never started: the reserved exec-failure exit code and a
+        # positive launcher-failure status (never the target's exit code).
+        self.assertEqual(completed.returncode, rlaunch.EXEC_FAILURE_EXIT_CODE)
+        self.assertEqual(status["state"], rlaunch.STATE_EXEC_FAILED)
+        self.assertIn("error", status)
+
+    def test_malformed_spec_is_a_usage_error(self):
+        # Unparseable JSON: the reserved usage exit code, the target never ran.
+        completed, _outcomes, _status, rlaunch = self._run_launcher(
+            "not-json", "/usr/bin/true"
+        )
+        self.assertEqual(completed.returncode, rlaunch.USAGE_EXIT_CODE)
+        # A spec that parses but is invalid records a usage_error status.
+        completed, _outcomes, status, rlaunch = self._run_launcher(
+            {"limits": "not-an-object", "mandatory": []}, "/usr/bin/true"
+        )
+        self.assertEqual(completed.returncode, rlaunch.USAGE_EXIT_CODE)
+        self.assertEqual(status["state"], rlaunch.STATE_USAGE_ERROR)
+
+    def test_pop_env_removes_launcher_import_variables_before_exec(self):
+        completed, _outcomes, _status, _rlaunch = self._run_launcher(
+            {"limits": {}, "mandatory": [], "pop_env": ["PYTHONPATH"]},
+            "/bin/sh",
+            "-c",
+            "echo [${PYTHONPATH-unset}]",
+        )
+        # The launcher removes the variables the parent added for its own
+        # import before exec: the target sees exactly the parent's env.
+        self.assertEqual(completed.returncode, 0)
+        self.assertEqual(completed.stdout.strip(), "[unset]")
+
+
+class TestSpawnSafeLaunch(SandboxFixture):
+    """A3/S5: the sandbox launch is spawn-safe — no preexec_fn anywhere in
+    the launch path; the rlaunch launcher applies the limits in the child's
+    own process before exec, and the sandboxed child sees exactly the
+    scrubbed minimal env.
+    """
+
+    def test_launch_path_has_no_preexec_fn(self):
+        import ast
+
+        source = (
+            REPO_ROOT / "harness" / "deterministic" / "sandbox.py"
+        ).read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.keyword) and node.arg == "preexec_fn":
+                self.fail(
+                    f"sandbox.py still uses preexec_fn at line {node.lineno}"
+                )
+
+    @unittest.skipUnless(sys.platform == "darwin", "Seatbelt sandbox is macOS-only")
+    def test_launcher_applies_limits_in_the_child(self):
+        # The limits the launcher applied in its own process are inherited
+        # by the sandboxed child through the exec chain.
+        sandbox = self.make_sandbox()
+        script = (
+            "import json, resource;"
+            "print(json.dumps({"
+            "'cpu': resource.getrlimit(resource.RLIMIT_CPU)[0],"
+            "'file_size': resource.getrlimit(resource.RLIMIT_FSIZE)[0],"
+            "'nproc': resource.getrlimit(resource.RLIMIT_NPROC)[0]}))"
+        )
+        result = sandbox.run([sys.executable, "-c", script], timeout=30)
+        self.assertEqual(result.exit_code, 0, msg=result.stderr)
+        observed = json.loads(result.stdout.strip().splitlines()[-1])
+        self.assertEqual(observed["cpu"], sandbox.limits.cpu_seconds)
+        self.assertEqual(observed["file_size"], sandbox.limits.file_size_bytes)
+        self.assertEqual(observed["nproc"], NPROC_LIMIT)
+
+    @unittest.skipUnless(sys.platform == "darwin", "Seatbelt sandbox is macOS-only")
+    def test_sandboxed_child_env_has_no_launcher_import_variables(self):
+        # The launcher removes its own import variables before exec: the
+        # sandboxed child sees exactly the scrubbed minimal env.
+        sandbox = self.make_sandbox()
+        script = "import json, os; print(json.dumps(sorted(os.environ)))"
+        result = sandbox.run([sys.executable, "-c", script], timeout=30)
+        self.assertEqual(result.exit_code, 0, msg=result.stderr)
+        keys = set(json.loads(result.stdout.strip().splitlines()[-1]))
+        # The launcher removes its own import variables (and the macOS
+        # CoreFoundation variable its runtime injects at startup) before
+        # exec: the sandboxed child sees exactly the scrubbed minimal env.
+        self.assertEqual(
+            keys,
+            {"PATH", "HOME", "LANG", "TMPDIR", "PYTHONDONTWRITEBYTECODE"},
+        )
 
 
 if __name__ == "__main__":

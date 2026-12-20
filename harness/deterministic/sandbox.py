@@ -76,6 +76,18 @@ removing the fork grant would break legitimate tests that spawn helper
 processes through ``subprocess`` (observed: subprocess execution fails with
 EPERM without it).
 
+Spawn-safe launch (A3/S5, audit A3): the child launch applies the resource
+limits through ``harness/deterministic/rlaunch.py`` — the parent launches the
+launcher with a plain ``subprocess.run`` (no ``preexec_fn`` anywhere) and the
+launcher applies the limits in its own single-threaded process before
+``os.execv`` of the ``sandbox-exec`` wrapper, so the limits are inherited by
+the sandboxed child and the launch is safe from threads. The pre-exec
+integrity hash stays in the same critical section as the spawn (the spawn is
+now the launcher launch), and the launcher's protocol status file keeps the
+child's own exit code distinct from a launcher-side failure. ``apply_limits``
+remains as the in-process applier (public API); the launch path no longer
+uses it as a ``preexec_fn``.
+
 Isolation tiers (S4, audit A5): the launch path accepts an optional isolation
 tier (``run(..., isolation_tier=...)``). The default — no tier requested —
 stays exactly the current Seatbelt path. A requested stronger tier is used
@@ -94,7 +106,6 @@ dependency, no auto-install).
 
 from __future__ import annotations
 
-import functools
 import hashlib
 import json
 import os
@@ -191,6 +202,82 @@ class LimitPolicy:
 
 DEFAULT_LIMIT_POLICY = LimitPolicy()
 
+# A3/S5: the rlaunch launcher protocol. The canonical definition lives in
+# harness/deterministic/rlaunch.py (the module this launch path uses); the
+# status states are module constants here so the launch path and its tests
+# read the same strings.
+_RLAUNCH_STATE_REFUSED = "refused"
+_RLAUNCH_STATE_USAGE_ERROR = "usage_error"
+_RLAUNCH_STATE_EXEC_FAILED = "exec_failed"
+
+# The repository root, so the launcher module resolves as
+# ``python3 -m harness.deterministic.rlaunch`` regardless of the caller's cwd.
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+
+
+def _refused_mandatory_limit(outcomes: dict, policy: LimitPolicy) -> bool:
+    """True when a mandatory limit is recorded as not applied (S3)."""
+    return any(
+        policy.is_mandatory(name)
+        and outcome.get("applied") is not True
+        for name, outcome in outcomes.items()
+        if isinstance(outcome, dict)
+    )
+
+
+def _launcher_limits_spec(
+    limits: SandboxLimits,
+    policy: LimitPolicy,
+    *,
+    outcomes_path: str,
+    status_path: str,
+    pop_env: list[str],
+) -> dict:
+    """The rlaunch limits spec for one sandbox child (S3 policy mirror).
+
+    Each target is capped at the kernel hard limit exactly as ``apply_limits``
+    caps it in-process; the launcher applies the pair in the child's own
+    process before exec. ``mandatory`` mirrors the policy classification.
+    """
+    targets = (
+        ("cpu", resource.RLIMIT_CPU, int(limits.cpu_seconds)),
+        ("address_space", resource.RLIMIT_AS, int(limits.address_space_bytes)),
+        ("file_size", resource.RLIMIT_FSIZE, int(limits.file_size_bytes)),
+        ("nproc", resource.RLIMIT_NPROC, int(NPROC_LIMIT)),
+    )
+    spec_limits: dict = {}
+    for name, limit, value in targets:
+        _soft, hard = resource.getrlimit(limit)
+        target = value if hard == resource.RLIM_INFINITY else min(value, hard)
+        spec_limits[name] = {"soft": target, "hard": target}
+    return {
+        "limits": spec_limits,
+        "mandatory": sorted(
+            name for name in spec_limits if policy.is_mandatory(name)
+        ),
+        "outcomes_path": outcomes_path,
+        "status_path": status_path,
+        "pop_env": pop_env,
+    }
+
+
+def _read_launcher_status(status_path: Path) -> dict | None:
+    """Validated read of the launcher protocol status file; None when absent.
+
+    The status file is the launcher's own report (``launched`` / ``refused`` /
+    ``exec_failed`` / ``usage_error``); it lets the launch path tell "the child
+    ran and exited with code N" from "the launcher itself failed before the
+    child started" — a child's own exit code is never confused with a launcher
+    failure.
+    """
+    try:
+        data = json.loads(status_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("state"), str):
+        return None
+    return data
+
 
 @dataclass
 class CommandResult:
@@ -240,7 +327,11 @@ def apply_limits(
     outcomes_path: str | os.PathLike | None = None,
     policy: LimitPolicy | None = None,
 ) -> dict:
-    """Apply resource limits; used as the child's preexec_fn.
+    """Apply resource limits in-process (public API).
+
+    A3/S5: the spawn-safe launch path delegates the limits to the rlaunch
+    launcher (applied in the child's own process before exec); this function
+    remains the in-process applier and is no longer used as a ``preexec_fn``.
 
     Returns a per-limit outcome map. S3 policy: a MANDATORY limit the host
     kernel refuses raises SandboxError even when ``strict`` is False — the
@@ -1137,6 +1228,17 @@ file before building the argv).
         os.close(outcomes_fd)
         os.chmod(outcomes_name, 0o600)
         outcomes_path = Path(outcomes_name)
+        # A3/S5: the launcher's protocol status file — the launcher's own
+        # report of whether the child started (``launched``) or the launcher
+        # failed before the child (``refused`` / ``exec_failed`` /
+        # ``usage_error``), so a child's exit code is never confused with a
+        # launcher failure.
+        status_fd, status_name = tempfile.mkstemp(
+            prefix="gandalf-launcher-status-", suffix=".json"
+        )
+        os.close(status_fd)
+        os.chmod(status_name, 0o600)
+        status_path = Path(status_name)
         # Integrity verification during execution: a background watcher
         # re-verifies the launch profile while the child runs (F6 + A4:
         # adaptive cadence — tight for the first WATCH_TIGHT_WINDOW_POLLS
@@ -1163,6 +1265,13 @@ file before building the argv).
         )
         watcher.start()
         try:
+            if isolation_backend is None:
+                # A3/S5: build the spawn-safe launcher argv/env BEFORE the
+                # pre-exec hash, so the critical section between the hash and
+                # the spawn is the spawn itself.
+                launcher_argv, launcher_env = self._launcher_command(
+                    argv, outcomes_path, status_path
+                )
             # S3/A4: hash immediately before exec — same critical section as
             # the launch, no intervening work between this hash and the
             # spawn. A mismatch here means the profile was poisoned after
@@ -1177,20 +1286,19 @@ file before building the argv).
                     "refusing to launch"
                 )
             if isolation_backend is None:
-                # Default Seatbelt path: unchanged child launch.
+                # Default Seatbelt path: the spawn-safe launcher child launch
+                # (A3/S5). The rlaunch launcher applies the resource limits in
+                # its own process before exec'ing the sandbox-exec wrapper —
+                # no preexec_fn anywhere, so the launch is safe from threads;
+                # the Seatbelt native path keeps the sandbox-exec wrapping.
                 try:
                     completed = subprocess.run(
-                        argv,
+                        launcher_argv,
                         capture_output=True,
                         text=True,
                         timeout=wall,
-                        env=self.env(),
+                        env=launcher_env,
                         cwd=str(cwd_path),
-                        preexec_fn=functools.partial(
-                            apply_limits,
-                            self.limits,
-                            outcomes_path=str(outcomes_path),
-                        ),
                         shell=False,
                         check=False,
                     )
@@ -1217,6 +1325,12 @@ file before building the argv).
                 except OSError as exc:
                     raise SandboxError(f"failed to launch sandbox: {exc}") from exc
                 else:
+                    # A3/S5: fail closed on positive evidence that the
+                    # launcher did not reach the child (mandatory-limit
+                    # refusal, exec failure, usage error); a ``launched``
+                    # status (or a missing one) means the child ran and its
+                    # exit code/stdout/stderr flow through unchanged.
+                    self._raise_launcher_failure(outcomes_path, status_path)
                     result = CommandResult(
                         argv=argv,
                         exit_code=completed.returncode,
@@ -1250,7 +1364,7 @@ file before building the argv).
                 limit_outcomes = self._read_limit_outcomes(outcomes_path)
                 if not limit_outcomes:
                     # The adapter contract: limit outcomes are written to the
-                    # outcomes file (as the native preexec_fn does); an
+                    # outcomes file (as the native launcher does); an
                     # adapter that reports them in its result is also accepted.
                     limit_outcomes = launch.limit_outcomes
                 result = CommandResult(
@@ -1279,6 +1393,7 @@ file before building the argv).
             stop_watch.set()
             watcher.join(timeout=5)
             _unlink_quietly(outcomes_path)
+            _unlink_quietly(status_path)
             _unlink_quietly(legacy_outcomes)
             # F5: the per-launch profile file is removed once the launch is
             # verified (or refused), on every path — success, timeout, launch
@@ -1291,6 +1406,73 @@ file before building the argv).
             # evidence (the argv in the CommandResult) still names the
             # per-launch file that was actually used.
             self.profile_path = self.profile_dir / "sandbox.sb"
+
+    def _launcher_command(
+        self, argv: list, outcomes_path: Path, status_path: Path
+    ) -> tuple[list, dict]:
+        """The rlaunch launcher argv/env for the native Seatbelt launch.
+
+        A3/S5 (spawn-safe): the launcher applies this sandbox's resource
+        limits in its own process (no ``preexec_fn`` anywhere) and then
+        ``execv``s the ``sandbox-exec`` wrapper argv, so the Seatbelt
+        guarantees remain the floor and the launch is safe from threads.
+        ``PYTHONPATH`` (repository root) and ``PYTHONDONTWRITEBYTECODE`` are
+        added only for the launcher's own import and listed in ``pop_env`` so
+        the launcher removes them before exec: the sandboxed child sees
+        exactly ``self.env()``.
+        """
+        pop_env = ["PYTHONPATH"]
+        launcher_env = dict(self.env())
+        launcher_env["PYTHONPATH"] = _REPO_ROOT
+        if "PYTHONDONTWRITEBYTECODE" not in launcher_env:
+            launcher_env["PYTHONDONTWRITEBYTECODE"] = "1"
+            pop_env.append("PYTHONDONTWRITEBYTECODE")
+        spec = _launcher_limits_spec(
+            self.limits,
+            DEFAULT_LIMIT_POLICY,
+            outcomes_path=str(outcomes_path),
+            status_path=str(status_path),
+            pop_env=pop_env,
+        )
+        launcher_argv = [
+            sys.executable,
+            "-m",
+            "harness.deterministic.rlaunch",
+            json.dumps(spec),
+            "--",
+            *argv,
+        ]
+        return launcher_argv, launcher_env
+
+    def _raise_launcher_failure(
+        self, outcomes_path: Path, status_path: Path
+    ) -> None:
+        """Fail closed on positive evidence that the launcher did not reach the child.
+
+        A refused MANDATORY limit (recognised through the outcomes file, with
+        the launcher status as a belt-and-braces check) or a positive
+        launcher-side failure state (usage error, exec failure) raises
+        SandboxError — the child result is never trusted and the launch is
+        never silently allowed. A ``launched`` status — or a missing status,
+        when the launcher died before reporting — means the child's exit code,
+        stdout and stderr flow through unchanged: a launcher that died on its
+        own surfaces as the child's own non-zero or negative exit code (with
+        its error text on stderr), never as a clean success.
+        """
+        outcomes = self._read_limit_outcomes(outcomes_path)
+        status = _read_launcher_status(status_path)
+        state = status.get("state") if status is not None else None
+        if (
+            _refused_mandatory_limit(outcomes, DEFAULT_LIMIT_POLICY)
+            or state == _RLAUNCH_STATE_REFUSED
+        ):
+            raise SandboxError(
+                "failed to launch sandbox: mandatory resource limit(s) "
+                "refused before launch"
+            )
+        if state in (_RLAUNCH_STATE_USAGE_ERROR, _RLAUNCH_STATE_EXEC_FAILED):
+            detail = (status or {}).get("error") or state
+            raise SandboxError(f"failed to launch sandbox: {detail}")
 
     @staticmethod
     def _read_limit_outcomes(outcomes_path: Path) -> dict:
