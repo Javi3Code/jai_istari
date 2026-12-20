@@ -5,6 +5,7 @@ capability check can only add blocking reasons. With no policy or no request,
 phase-5 outcome and evidence stay byte-identical to the unwired adapter.
 """
 
+import json
 import sys
 import tempfile
 import types
@@ -382,6 +383,71 @@ class TestCapabilityAdapter(unittest.TestCase):
         self.assertFalse(result.evidence["capability"]["allow"])
         self.assertTrue(result.evidence["capability"]["reasons"])
         self.assertIn("capability:", result.evidence["capability"]["reasons"][0])
+
+    # -- (5) R1: the approval token value never reaches durable evidence ----
+
+    def test_checker_exception_embedding_token_never_leaks_into_evidence(self):
+        """A capability check failure whose exception message embeds the
+        rejected approval token must not persist the token: phase-5 evidence
+        is serialized into the durable report."""
+        token = "super-secret-token-abc123"
+        calls = {}
+        decision = SimpleNamespace(allow=True, reasons=("all clear",))
+        modules = self._fake_modules(decision, calls)
+
+        def exploding_check(evaluator, wizard, tool, *, resource=None,
+                            approval_token=None):
+            raise RuntimeError(f"rejected approval token {token}")
+
+        modules["harness.gate.capability_check"].check_capability = exploding_check
+        policy = _RecordingPolicy(SimpleNamespace(allowed=True, reason="granted"))
+        request = CapabilityRequest(
+            wizard="gandalf", tool="static_scan", approval_token=token
+        )
+        with mock.patch.dict(sys.modules, modules):
+            result = adapters.adapter_static_scan(
+                self._ctx(policy=policy, request=request)
+            )
+        self.assertFalse(result.passed)
+        capability = result.evidence["capability"]
+        self.assertFalse(capability["allow"])
+        self.assertTrue(capability["reasons"])
+        # The exception type name is recorded; the message is not.
+        self.assertIn("RuntimeError", " ".join(capability["reasons"]))
+        for reason in capability["reasons"]:
+            self.assertNotIn(token, reason)
+        for reason in result.evidence["gate"]["reasons"]:
+            self.assertNotIn(token, reason)
+        self.assertNotIn(token, json.dumps(result.evidence))
+
+    def test_token_value_in_evaluator_reason_is_redacted(self):
+        """Defense in depth: any occurrence of the approval token value in a
+        recorded reason is replaced with ``[REDACTED]`` before it reaches
+        evidence."""
+        token = "super-secret-token-abc123"
+        calls = {}
+        decision = SimpleNamespace(allow=True, reasons=("all clear",))
+        policy = _RecordingPolicy(
+            SimpleNamespace(allowed=False, reason=f"approval token {token} rejected")
+        )
+        request = CapabilityRequest(
+            wizard="gandalf", tool="static_scan", approval_token=token
+        )
+        with mock.patch.dict(sys.modules, self._fake_modules(decision, calls)):
+            result = adapters.adapter_static_scan(
+                self._ctx(policy=policy, request=request)
+            )
+        self.assertFalse(result.passed)
+        capability = result.evidence["capability"]
+        self.assertFalse(capability["allow"])
+        self.assertTrue(
+            any("[REDACTED]" in reason for reason in capability["reasons"])
+        )
+        for reason in capability["reasons"]:
+            self.assertNotIn(token, reason)
+        for reason in result.evidence["gate"]["reasons"]:
+            self.assertNotIn(token, reason)
+        self.assertNotIn(token, json.dumps(result.evidence))
 
 
 if __name__ == "__main__":

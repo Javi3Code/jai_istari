@@ -745,6 +745,7 @@ def _capability_outcome(ctx: PipelineContext) -> tuple[bool, list] | None:
     request = getattr(ctx, "capability_request", None)
     if policy is None or request is None:
         return None
+    token = getattr(request, "approval_token", None)
     try:
         from harness.gate.capability_check import check_capability
 
@@ -762,11 +763,24 @@ def _capability_outcome(ctx: PipelineContext) -> tuple[bool, list] | None:
         ]
     except Exception as exc:  # noqa: BLE001 - fail closed on any check failure
         capability_allow = False
+        # Never record str(exc) here: the exception text may embed the
+        # rejected approval token, and evidence is serialized into the
+        # durable report. Record only the exception type name plus a
+        # fixed generic message (parity with the pipeline governance fix).
         capability_reasons = [
-            f"capability: check failed: {type(exc).__name__}: {exc}"
+            f"capability: check failed: {type(exc).__name__} (message withheld)"
         ]
     if not capability_allow and not capability_reasons:
         capability_reasons = ["capability: denied without reason"]
+    # Defense in depth: scrub any occurrence of the approval token value
+    # from the recorded reasons before they reach durable evidence.
+    if isinstance(token, str) and token:
+        capability_reasons = [
+            reason.replace(token, "[REDACTED]")
+            if isinstance(reason, str)
+            else reason
+            for reason in capability_reasons
+        ]
     return (capability_allow, capability_reasons)
 
 
