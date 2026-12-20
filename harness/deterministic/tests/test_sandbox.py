@@ -2229,6 +2229,377 @@ class TestRlaunchLauncher(unittest.TestCase):
         self.assertEqual(completed.returncode, 0)
         self.assertEqual(completed.stdout.strip(), "[unset]")
 
+    def test_empty_argv_elements_are_passed_through_to_execv(self):
+        # R4-EMPTY-ARG-REFUSAL: an empty argv element is baseline-legal
+        # (execv passes it through unchanged); the launcher must not turn it
+        # into a launch refusal.
+        completed, _outcomes, status, _rlaunch = self._run_launcher(
+            {"limits": {}, "mandatory": []},
+            sys.executable,
+            "-c",
+            "import sys; print(repr(sys.argv[1:]))",
+            "",
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(completed.stdout.strip(), "['']")
+        self.assertEqual(status["state"], "launched")
+
+    def test_missing_separator_is_still_a_usage_error(self):
+        # R4-EMPTY-ARG-REFUSAL: the rest of the argv validation is kept —
+        # without the "--" separator the launcher is a usage error.
+        completed = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "harness.deterministic.rlaunch",
+                json.dumps({"limits": {}, "mandatory": []}),
+                "/usr/bin/true",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env={"PYTHONPATH": str(REPO_ROOT)},
+            cwd=str(self.tmp),
+        )
+        self.assertEqual(completed.returncode, 64)
+
+    def test_refusal_with_unwritable_status_file_uses_reserved_unverifiable_code(self):
+        # R4-STATUS-WRITE-BEST-EFFORT: if the refusal status write fails
+        # (here: the status path is a directory, so the write cannot land),
+        # the launcher retries once and then exits with the distinct reserved
+        # code the parents classify as launch-refusal-unverifiable, and marks
+        # the outcomes file — fail closed, never a bare non-zero exit.
+        from harness.deterministic import rlaunch
+
+        bad_status = self.tmp / "status-dir"
+        bad_status.mkdir()
+        outcomes_path = self.tmp / "outcomes.json"
+        spec = {
+            "limits": {"cpu": {"soft": -1, "hard": -1}},
+            "mandatory": ["cpu"],
+            "outcomes_path": str(outcomes_path),
+            "status_path": str(bad_status),  # a directory: writes fail
+        }
+        completed = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "harness.deterministic.rlaunch",
+                json.dumps(spec),
+                "--",
+                "/bin/sh",
+                "-c",
+                "echo ran",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env={"PYTHONPATH": str(REPO_ROOT)},
+            cwd=str(self.tmp),
+        )
+        # The target never ran; the distinct reserved code marks the refusal
+        # as unverifiable (never the plain refusal code, never 0).
+        self.assertEqual(
+            completed.returncode, rlaunch.REFUSAL_UNVERIFIABLE_EXIT_CODE
+        )
+        self.assertNotEqual(completed.returncode, rlaunch.REFUSAL_EXIT_CODE)
+        # The outcomes file still records the refusal, marked unverifiable.
+        outcomes = json.loads(outcomes_path.read_text(encoding="utf-8"))
+        self.assertIs(outcomes["cpu"]["applied"], False)
+        self.assertTrue(outcomes["cpu"]["refusal_unverifiable"])
+        self.assertFalse(bad_status.is_file())
+
+    def test_startup_marker_is_a_protocol_state(self):
+        # R3-launcher-death-surfaced-as-child-exit: the launcher writes a
+        # startup marker first (best effort), so a launcher that dies
+        # mid-protocol leaves a non-final protocol state the parents fail
+        # closed on; the final state overwrites the marker.
+        from harness.deterministic import rlaunch
+
+        self.assertEqual(rlaunch.STATE_STARTUP, "startup")
+        _completed, _outcomes, status, _rlaunch = self._run_launcher(
+            {"limits": {}, "mandatory": []},
+            "/bin/sh",
+            "-c",
+            "echo ran",
+        )
+        # The final state overwrites the marker: the parent sees "launched".
+        self.assertEqual(status["state"], rlaunch.STATE_LAUNCHED)
+
+
+class OtoolDependencyParsingTests(unittest.TestCase):
+    """R3-otool-path-with-spaces (carried from the T2 review): the tab-
+    delimited otool field is parsed robustly so a dependency path containing
+    whitespace is not truncated by ``split()[0]``; only a genuine parse
+    failure fails closed to the conservative fallback."""
+
+    def test_dependency_path_with_whitespace_is_not_truncated(self):
+        from harness.deterministic import sandbox as sandbox_module
+
+        completed = subprocess.CompletedProcess(
+            args=["otool"],
+            returncode=0,
+            stdout=(
+                "/bin/ls:\n"
+                "\t/usr/lib/lib foo.dylib\t(compatibility version 1.0.0, "
+                "current version 1.0.0)\n"
+                "\t/System/Library/Foo.framework/Versions/A/Foo"
+                "\t(compatibility version 1.0.0, current version 1.0.0)\n"
+            ),
+            stderr="",
+        )
+        with mock.patch.object(
+            sandbox_module.subprocess, "run", return_value=completed
+        ):
+            dependencies = sandbox_module._otool_dependencies(Path("/bin/ls"))
+        self.assertEqual(
+            dependencies,
+            [
+                Path("/usr/lib/lib foo.dylib"),
+                Path("/System/Library/Foo.framework/Versions/A/Foo"),
+            ],
+        )
+
+    def test_unparseable_dependency_line_fails_closed(self):
+        # A line without the tab-delimited otool field layout is a genuine
+        # parse failure: fail closed (callers keep the conservative
+        # fallback), never guess a truncated path.
+        from harness.deterministic import sandbox as sandbox_module
+
+        completed = subprocess.CompletedProcess(
+            args=["otool"],
+            returncode=0,
+            stdout=(
+                "/bin/ls:\n"
+                "\t/usr/lib/libfoo.dylib (compatibility version 1.0.0)\n"
+            ),
+            stderr="",
+        )
+        with mock.patch.object(
+            sandbox_module.subprocess, "run", return_value=completed
+        ):
+            with self.assertRaises(sandbox_module.SandboxError):
+                sandbox_module._otool_dependencies(Path("/bin/ls"))
+
+    def test_rpath_dependency_still_fails_closed(self):
+        # The existing @rpath/@loader_path contract is kept: an unresolvable
+        # dependency still fails closed.
+        from harness.deterministic import sandbox as sandbox_module
+
+        completed = subprocess.CompletedProcess(
+            args=["otool"],
+            returncode=0,
+            stdout=(
+                "/bin/ls:\n"
+                "\t@rpath/libfoo.dylib\t(compatibility version 1.0.0)\n"
+            ),
+            stderr="",
+        )
+        with mock.patch.object(
+            sandbox_module.subprocess, "run", return_value=completed
+        ):
+            with self.assertRaises(sandbox_module.SandboxError):
+                sandbox_module._otool_dependencies(Path("/bin/ls"))
+
+
+class LauncherFailureClassificationTests(SandboxFixture):
+    """T16 advisory findings on the sandbox native launch path: a launcher
+    that dies before reporting a final protocol state fails closed instead
+    of surfacing as the child's exit code
+    (R3-launcher-death-surfaced-as-child-exit), the resource-None degradation
+    launches without limits (R3-missing-resource-degradation-in-launcher-
+    spec), and the exec-failure / usage-error / refusal-unverifiable
+    classifications are pinned end to end."""
+
+    @staticmethod
+    def _fake_run(returncode, stdout="", stderr="", protocol=None):
+        """A subprocess.run double whose child writes the given protocol files."""
+
+        def fake(*args, **kwargs):
+            if protocol is not None:
+                spec = json.loads(args[0][3])
+                for key, payload in protocol.items():
+                    Path(spec[f"{key}_path"]).write_text(
+                        json.dumps(payload), encoding="utf-8"
+                    )
+            return subprocess.CompletedProcess(
+                args=["x"], returncode=returncode, stdout=stdout, stderr=stderr
+            )
+
+        return fake
+
+    @unittest.skipUnless(sys.platform == "darwin", "Seatbelt sandbox is macOS-only")
+    def test_launcher_death_without_protocol_files_fails_closed(self):
+        # R3-launcher-death-surfaced-as-child-exit: the launcher died before
+        # writing any protocol file — its exit code is the launcher's own,
+        # never the child's: fail closed with a clear message.
+        sandbox = self.make_sandbox()
+        with mock.patch(
+            "harness.deterministic.sandbox.subprocess.run",
+            side_effect=self._fake_run(9, stderr="launcher boom"),
+        ):
+            with self.assertRaises(SandboxError) as caught:
+                sandbox.run([sys.executable, "-c", "pass"], timeout=30)
+        self.assertIn("launcher died", str(caught.exception))
+
+    @unittest.skipUnless(sys.platform == "darwin", "Seatbelt sandbox is macOS-only")
+    def test_launcher_death_mid_protocol_fails_closed(self):
+        # The launcher wrote the startup marker but died before the final
+        # protocol state: also launcher death, never the child's exit code.
+        sandbox = self.make_sandbox()
+        with mock.patch(
+            "harness.deterministic.sandbox.subprocess.run",
+            side_effect=self._fake_run(
+                1, protocol={"status": {"state": "startup"}}
+            ),
+        ):
+            with self.assertRaises(SandboxError) as caught:
+                sandbox.run([sys.executable, "-c", "pass"], timeout=30)
+        self.assertIn("launcher died", str(caught.exception))
+
+    @unittest.skipUnless(sys.platform == "darwin", "Seatbelt sandbox is macOS-only")
+    def test_exit_code_zero_without_protocol_state_is_the_childs_own(self):
+        # The launcher has no path that exits 0 except os.execv (the process
+        # image becomes the target), so exit code 0 is positive evidence the
+        # child ran: a missing or non-final protocol state at exit code 0 is
+        # a best-effort protocol-write gap, never launcher death — the
+        # child's exit code, stdout and stderr flow through unchanged.
+        sandbox = self.make_sandbox()
+        with mock.patch(
+            "harness.deterministic.sandbox.subprocess.run",
+            side_effect=self._fake_run(0, stdout="out"),
+        ):
+            result = sandbox.run([sys.executable, "-c", "pass"], timeout=30)
+        self.assertEqual(result.exit_code, 0)
+        self.assertEqual(result.stdout, "out")
+
+    @unittest.skipUnless(sys.platform == "darwin", "Seatbelt sandbox is macOS-only")
+    def test_launched_status_passes_the_child_exit_code_through(self):
+        # Positive control: a genuine child exit (status "launched") still
+        # flows through unchanged — the launcher-death check must not
+        # swallow it.
+        sandbox = self.make_sandbox()
+        outcomes = {
+            "cpu": {"applied": True, "status": "applied", "value": 30,
+                    "mandatory": True},
+            "file_size": {"applied": True, "status": "applied", "value": 1,
+                          "mandatory": True},
+            "nproc": {"applied": True, "status": "applied", "value": 256,
+                      "mandatory": True},
+            "address_space": {"applied": False, "status": "NOT applied",
+                              "value": 1, "error": "refused",
+                              "mandatory": False},
+        }
+        with mock.patch(
+            "harness.deterministic.sandbox.subprocess.run",
+            side_effect=self._fake_run(
+                7,
+                stdout="out",
+                protocol={"status": {"state": "launched"},
+                          "outcomes": outcomes},
+            ),
+        ):
+            result = sandbox.run([sys.executable, "-c", "pass"], timeout=30)
+        self.assertEqual(result.exit_code, 7)
+        self.assertEqual(result.stdout, "out")
+
+    @unittest.skipUnless(sys.platform == "darwin", "Seatbelt sandbox is macOS-only")
+    def test_exec_failed_status_is_classified_as_launch_failure(self):
+        # R3-untested-exec-failure-classification-in-parents (sandbox
+        # parent): the exec_failed launcher status fails the launch closed.
+        sandbox = self.make_sandbox()
+        with mock.patch(
+            "harness.deterministic.sandbox.subprocess.run",
+            side_effect=self._fake_run(
+                73,
+                protocol={"status": {"state": "exec_failed",
+                                     "error": "exec failed: boom"}},
+            ),
+        ):
+            with self.assertRaises(SandboxError) as caught:
+                sandbox.run([sys.executable, "-c", "pass"], timeout=30)
+        self.assertIn("exec failed: boom", str(caught.exception))
+
+    @unittest.skipUnless(sys.platform == "darwin", "Seatbelt sandbox is macOS-only")
+    def test_usage_error_status_is_classified_as_launch_failure(self):
+        # R3-untested-exec-failure-classification-in-parents (sandbox
+        # parent): the usage_error launcher status fails the launch closed.
+        sandbox = self.make_sandbox()
+        with mock.patch(
+            "harness.deterministic.sandbox.subprocess.run",
+            side_effect=self._fake_run(
+                64,
+                protocol={"status": {"state": "usage_error",
+                                     "error": "invalid limits spec: bad"}},
+            ),
+        ):
+            with self.assertRaises(SandboxError) as caught:
+                sandbox.run([sys.executable, "-c", "pass"], timeout=30)
+        self.assertIn("invalid limits spec: bad", str(caught.exception))
+
+    @unittest.skipUnless(sys.platform == "darwin", "Seatbelt sandbox is macOS-only")
+    def test_refusal_unverifiable_fails_closed(self):
+        # R4-STATUS-WRITE-BEST-EFFORT (parent side): the reserved
+        # launch-refusal-unverifiable exit code (and the outcomes marker)
+        # fail closed as a refusal, never as the child's exit code.
+        sandbox = self.make_sandbox()
+        outcomes = {
+            "cpu": {"applied": False, "status": "NOT applied", "value": -1,
+                    "error": "ValueError: refused", "mandatory": True,
+                    "refusal_unverifiable": True},
+        }
+        with mock.patch(
+            "harness.deterministic.sandbox.subprocess.run",
+            side_effect=self._fake_run(78, protocol={"outcomes": outcomes}),
+        ):
+            with self.assertRaises(SandboxError) as caught:
+                sandbox.run([sys.executable, "-c", "pass"], timeout=30)
+        self.assertIn("could not be verified", str(caught.exception))
+
+    @unittest.skipUnless(sys.platform == "darwin", "Seatbelt sandbox is macOS-only")
+    def test_resource_none_degradation_launches_without_limits(self):
+        # R3-missing-resource-degradation-in-launcher-spec: on a platform
+        # without the resource module the sandbox records every limit as NOT
+        # applied and launches directly (no launcher), exactly as the gate
+        # scanners path degrades — never a refusal, never a crash.
+        from harness.deterministic import sandbox as sandbox_module
+
+        sandbox = self.make_sandbox()
+        with mock.patch.object(sandbox_module, "resource", None):
+            result = sandbox.run([sys.executable, "-c", "print('ok')"], timeout=30)
+        self.assertEqual(result.exit_code, 0, msg=result.stderr)
+        self.assertIn("ok", result.stdout)
+        outcomes = result.limit_outcomes
+        self.assertEqual(
+            set(outcomes), {"cpu", "address_space", "file_size", "nproc"}
+        )
+        for outcome in outcomes.values():
+            self.assertFalse(outcome["applied"])
+            self.assertEqual(outcome["status"], "NOT applied")
+            self.assertIn("resource module", outcome["error"])
+
+    def test_launcher_limits_spec_degrades_without_resource_module(self):
+        # R3-missing-resource-degradation-in-launcher-spec: the spec builder
+        # does not dereference the resource module unconditionally; without
+        # it the desired values pass through uncapped (the launcher records
+        # them as NOT applied with the platform reason).
+        from harness.deterministic import sandbox as sandbox_module
+
+        with mock.patch.object(sandbox_module, "resource", None):
+            spec = sandbox_module._launcher_limits_spec(
+                SandboxLimits(),
+                sandbox_module.DEFAULT_LIMIT_POLICY,
+                outcomes_path="/tmp/o.json",
+                status_path="/tmp/s.json",
+                pop_env=[],
+            )
+        self.assertEqual(
+            set(spec["limits"]), {"cpu", "address_space", "file_size", "nproc"}
+        )
+        for value in spec["limits"].values():
+            self.assertIsInstance(value["soft"], int)
+            self.assertIsInstance(value["hard"], int)
+
 
 class TestSpawnSafeLaunch(SandboxFixture):
     """A3/S5: the sandbox launch is spawn-safe — no preexec_fn anywhere in

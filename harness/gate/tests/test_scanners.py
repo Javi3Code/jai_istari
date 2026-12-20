@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import tomllib
@@ -1384,6 +1385,298 @@ class SpawnSafeLaunchTests(unittest.TestCase):
             self.assertNotIn("PYTHONPATH", dumped)
             self.assertNotIn("PYTHONDONTWRITEBYTECODE", dumped)
             self.assertIn(f"PATH={bin_dir}", dumped)
+
+
+class LauncherFailureClassificationTests(unittest.TestCase):
+    """T16 advisory findings on the spawn-safe launcher parents: the
+    resource-None degradation must not regress into a launcher failure
+    (R1-resource-none-failclosed), a launcher that dies before writing any
+    protocol file must fail closed instead of surfacing as the scanner's own
+    exit code (R3-launcher-death-surfaced-as-child-exit), the exec-failure
+    and usage-error classifications are pinned end to end
+    (R3-untested-exec-failure-classification-in-parents), and a caller-
+    supplied PYTHONPATH is preserved when safe
+    (R4-SCRUBBED-ENV-PYTHONPATH-DROPPED)."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        self.root = self.tmp / "repo"
+        self.root.mkdir()
+        (self.root / "hello.py").write_text("print('hello')\n", encoding="utf-8")
+        self.bin_dir = self.tmp / "bin"
+        self.bin_dir.mkdir()
+
+    def _env(self):
+        return {"PATH": str(self.bin_dir), "HOME": str(self.tmp / "home")}
+
+    def _fake_semgrep(self, body="printf '%s' '{\"results\": []}'\n"):
+        write_script(self.bin_dir, "semgrep", body)
+
+    def _fake_popen(self, returncode, stdout="", stderr="", protocol=None):
+        """A Popen double whose child writes the given protocol files."""
+
+        def fake(*args, **kwargs):
+            if protocol is not None:
+                spec = json.loads(args[0][3])
+                for key, payload in protocol.items():
+                    Path(spec[f"{key}_path"]).write_text(
+                        json.dumps(payload), encoding="utf-8"
+                    )
+            process = mock.Mock()
+            process.communicate.return_value = (stdout, stderr)
+            process.returncode = returncode
+            return process
+
+        return fake
+
+    # R1-resource-none-failclosed: on a platform without the resource module
+    # the scanner launches directly and the degradation is recorded; the
+    # unconditional post-launch refusal classification must NOT turn it into
+    # a runner_error (the baseline graceful degradation is the contract).
+    def test_resource_none_path_degrades_gracefully_without_launcher_failure(self):
+        self._fake_semgrep()
+        with mock.patch.object(scanners_module, "resource", None):
+            result = run_semgrep(self.root, timeout=60, env=self._env())
+        self.assertTrue(result.ok, result.summary)
+        self.assertIsNone(result.failure)
+        outcomes = result.limit_outcomes
+        self.assertEqual(
+            sorted(outcomes), ["address_space", "cpu", "file_size"]
+        )
+        for outcome in outcomes.values():
+            self.assertFalse(outcome["applied"])
+            self.assertEqual(outcome["status"], "NOT applied")
+            self.assertIn("resource module", outcome["error"])
+
+    # R3-launcher-death-surfaced-as-child-exit: a launcher that dies before
+    # writing any protocol file must fail closed with a clear message; its
+    # exit code is the launcher's own, never the scanner's.
+    def test_launcher_death_without_protocol_files_fails_closed(self):
+        self._fake_semgrep("echo scanner-ran\n")
+        with mock.patch(
+            "subprocess.Popen",
+            side_effect=self._fake_popen(9, stderr="launcher boom"),
+        ):
+            result = run_semgrep(self.root, timeout=60, env=self._env())
+        self.assertFalse(result.ok)
+        self.assertEqual(result.failure["kind"], "runner_error")
+        self.assertIn("launcher died", result.failure["detail"])
+
+    def test_launcher_death_mid_protocol_fails_closed(self):
+        # The launcher wrote the startup marker but died before the final
+        # protocol state: also launcher death, never the child's exit code.
+        self._fake_semgrep()
+        with mock.patch(
+            "subprocess.Popen",
+            side_effect=self._fake_popen(
+                1,
+                protocol={"status": {"state": "startup"}},
+            ),
+        ):
+            result = run_semgrep(self.root, timeout=60, env=self._env())
+        self.assertFalse(result.ok)
+        self.assertEqual(result.failure["kind"], "runner_error")
+        self.assertIn("launcher died", result.failure["detail"])
+
+    def test_launched_status_passes_the_child_exit_code_through(self):
+        # Positive control: a genuine child exit (status "launched") still
+        # flows through unchanged — the launcher-death check must not
+        # swallow it.
+        self._fake_semgrep()
+        outcomes = {
+            "cpu": {"applied": True, "status": "applied", "value": 120,
+                    "mandatory": True},
+            "file_size": {"applied": True, "status": "applied", "value": 1,
+                          "mandatory": True},
+            "address_space": {"applied": False, "status": "NOT applied",
+                              "value": 1, "error": "refused",
+                              "mandatory": False},
+        }
+        with mock.patch(
+            "subprocess.Popen",
+            side_effect=self._fake_popen(
+                7,
+                protocol={"status": {"state": "launched"},
+                          "outcomes": outcomes},
+            ),
+        ):
+            result = run_semgrep(self.root, timeout=60, env=self._env())
+        self.assertFalse(result.ok)
+        self.assertEqual(result.failure["kind"], "crash")
+        self.assertEqual(result.failure["exit_code"], 7)
+
+    # R3-untested-exec-failure-classification-in-parents: the exec_failed
+    # and usage_error launcher statuses are classified as runner_error
+    # end to end, through the public run_semgrep interface.
+    def test_exec_failed_status_is_classified_as_runner_error(self):
+        self._fake_semgrep()
+        with mock.patch(
+            "subprocess.Popen",
+            side_effect=self._fake_popen(
+                73,
+                stderr="rlaunch: exec failed: boom",
+                protocol={"status": {"state": "exec_failed",
+                                     "error": "exec failed: boom"}},
+            ),
+        ):
+            result = run_semgrep(self.root, timeout=60, env=self._env())
+        self.assertFalse(result.ok)
+        self.assertEqual(result.failure["kind"], "runner_error")
+        self.assertIn("exec failed: boom", result.failure["detail"])
+
+    def test_usage_error_status_is_classified_as_runner_error(self):
+        self._fake_semgrep()
+        with mock.patch(
+            "subprocess.Popen",
+            side_effect=self._fake_popen(
+                64,
+                stderr="rlaunch: invalid limits spec: bad",
+                protocol={"status": {"state": "usage_error",
+                                     "error": "invalid limits spec: bad"}},
+            ),
+        ):
+            result = run_semgrep(self.root, timeout=60, env=self._env())
+        self.assertFalse(result.ok)
+        self.assertEqual(result.failure["kind"], "runner_error")
+        self.assertIn("invalid limits spec: bad", result.failure["detail"])
+
+    # R4-STATUS-WRITE-BEST-EFFORT (parent side): the reserved
+    # launch-refusal-unverifiable exit code (and the outcomes marker) fail
+    # closed as a refusal, never as the child's exit code.
+    def test_refusal_unverifiable_fails_closed(self):
+        self._fake_semgrep()
+        outcomes = {
+            "cpu": {"applied": False, "status": "NOT applied", "value": -1,
+                    "error": "ValueError: refused", "mandatory": True,
+                    "refusal_unverifiable": True},
+        }
+        with mock.patch(
+            "subprocess.Popen",
+            side_effect=self._fake_popen(78, protocol={"outcomes": outcomes}),
+        ):
+            result = run_semgrep(self.root, timeout=60, env=self._env())
+        self.assertFalse(result.ok)
+        self.assertEqual(result.failure["kind"], "runner_error")
+        self.assertIn("refused", result.failure["detail"])
+
+    # R4-SCRUBBED-ENV-PYTHONPATH-DROPPED: a caller-supplied PYTHONPATH that
+    # reached the scanner at baseline is preserved when it is safe for the
+    # launcher's own import; the repo-root default + pop is kept when the
+    # caller did not set one (or when passing it through would be unsafe).
+    def test_launcher_env_preserves_caller_pythonpath_when_safe(self):
+        caller = str(scanners_module._REPO_ROOT) + os.pathsep + "/caller/lib"
+        launcher_env, pop_env = scanners_module._launcher_env(
+            {"PYTHONPATH": caller}
+        )
+        self.assertEqual(launcher_env["PYTHONPATH"], caller)
+        self.assertNotIn("PYTHONPATH", pop_env)
+
+    def test_launcher_env_defaults_pythonpath_to_repo_root_when_caller_unset(self):
+        launcher_env, pop_env = scanners_module._launcher_env({})
+        self.assertEqual(
+            launcher_env["PYTHONPATH"], scanners_module._REPO_ROOT
+        )
+        self.assertIn("PYTHONPATH", pop_env)
+
+    def test_launcher_env_drops_caller_pythonpath_that_cannot_resolve_launcher(self):
+        # A caller PYTHONPATH without the repository root cannot resolve the
+        # launcher module: the repo-root default + pop is kept (fail safe).
+        launcher_env, pop_env = scanners_module._launcher_env(
+            {"PYTHONPATH": "/somewhere/else"}
+        )
+        self.assertEqual(
+            launcher_env["PYTHONPATH"], scanners_module._REPO_ROOT
+        )
+        self.assertIn("PYTHONPATH", pop_env)
+
+    def test_scanner_sees_caller_pythonpath_end_to_end(self):
+        env_dump = self.tmp / "env.txt"
+        semgrep = self.bin_dir / "semgrep"
+        semgrep.write_text(
+            f"#!{sys.executable}\n"
+            "import os, sys\n"
+            f"open({str(env_dump)!r}, 'w').write("
+            "os.environ.get('PYTHONPATH', '<unset>'))\n"
+            "sys.stdout.write('{\"results\": []}')\n",
+            encoding="utf-8",
+        )
+        semgrep.chmod(0o755)
+        caller = (
+            str(scanners_module._REPO_ROOT)
+            + os.pathsep
+            + "/caller/lib"
+        )
+        env = {"PATH": str(self.bin_dir), "HOME": str(self.tmp / "home"),
+               "PYTHONPATH": caller}
+        result = run_semgrep(self.root, timeout=60, env=env)
+        self.assertTrue(result.ok, result.summary)
+        self.assertEqual(env_dump.read_text(encoding="utf-8"), caller)
+
+
+class LauncherStartupCostTests(unittest.TestCase):
+    """R4-LAUNCHER-STARTUP-LATENCY: the launcher's added interpreter startup
+    is bounded, and the launcher module stays self-contained (its entry
+    imports no heavy harness packages)."""
+
+    def test_launcher_module_is_self_contained_stdlib_only(self):
+        import ast
+
+        source = (
+            Path(__file__).resolve().parents[2]
+            / "deterministic"
+            / "rlaunch.py"
+        ).read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertFalse(
+                        alias.name.startswith("harness"),
+                        f"rlaunch.py imports {alias.name}",
+                    )
+            elif isinstance(node, ast.ImportFrom):
+                self.assertFalse(
+                    (node.module or "").startswith("harness"),
+                    f"rlaunch.py imports from {node.module}",
+                )
+
+    def test_launcher_startup_cost_is_bounded(self):
+        import time
+
+        repo_root = Path(__file__).resolve().parents[3]
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            spec = json.dumps(
+                {
+                    "limits": {},
+                    "mandatory": [],
+                    "outcomes_path": str(tmp_path / "outcomes.json"),
+                    "status_path": str(tmp_path / "status.json"),
+                }
+            )
+            start = time.monotonic()
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "harness.deterministic.rlaunch",
+                    spec,
+                    "--",
+                    "/usr/bin/true",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                env={"PYTHONPATH": str(repo_root)},
+                cwd=tmp,
+            )
+            elapsed = time.monotonic() - start
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        # The added interpreter startup is bounded well under one second on
+        # this host; the budget leaves generous headroom for slow CI.
+        self.assertLess(elapsed, 5.0)
 
 
 class SharedScannerDoubleTests(unittest.TestCase):

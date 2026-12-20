@@ -101,7 +101,13 @@ integrity hash stays in the same critical section as the spawn (the spawn is
 now the launcher launch), and the launcher's protocol status file keeps the
 child's own exit code distinct from a launcher-side failure. ``apply_limits``
 remains as the in-process applier (public API); the launch path no longer
-uses it as a ``preexec_fn``.
+uses it as a ``preexec_fn``. On a platform without the ``resource`` module
+(R3-missing-resource-degradation-in-launcher-spec) the native path records
+every limit as NOT applied with the platform reason and launches directly —
+no launcher, no refusal — exactly as the gate scanners path degrades. A
+launcher that dies before reporting a final protocol state fails closed
+(R3-launcher-death-surfaced-as-child-exit): its exit code is never trusted as
+the child's.
 
 Isolation tiers (S4, audit A5): the launch path accepts an optional isolation
 tier (``run(..., isolation_tier=...)``). The default — no tier requested —
@@ -137,7 +143,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import resource
 import shutil
 import stat
 import subprocess
@@ -150,6 +155,15 @@ import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
+
+try:  # R3-missing-resource-degradation-in-launcher-spec: the Unix-only
+    # resource module is optional; without it this module stays importable
+    # and the native launch path records every limit as NOT applied and
+    # launches directly (no launcher), exactly as the gate scanners path
+    # degrades — never a refusal, never a crash.
+    import resource
+except ImportError:  # pragma: no cover - platform-dependent
+    resource = None  # type: ignore[assignment]
 
 from harness.deterministic import isolation
 
@@ -261,9 +275,16 @@ DEFAULT_LIMIT_POLICY = LimitPolicy()
 # harness/deterministic/rlaunch.py (the module this launch path uses); the
 # status states are module constants here so the launch path and its tests
 # read the same strings.
+_RLAUNCH_STATE_STARTUP = "startup"
 _RLAUNCH_STATE_REFUSED = "refused"
 _RLAUNCH_STATE_USAGE_ERROR = "usage_error"
 _RLAUNCH_STATE_EXEC_FAILED = "exec_failed"
+_RLAUNCH_STATE_LAUNCHED = "launched"
+
+# R4-STATUS-WRITE-BEST-EFFORT: the launcher's distinct reserved exit code
+# for a mandatory-limit refusal whose status write could not land; the
+# parents classify it as launch-refusal-unverifiable and fail closed.
+_RLAUNCH_REFUSAL_UNVERIFIABLE_EXIT_CODE = 78
 
 # The repository root, so the launcher module resolves as
 # ``python3 -m harness.deterministic.rlaunch`` regardless of the caller's cwd.
@@ -280,6 +301,23 @@ def _refused_mandatory_limit(outcomes: dict, policy: LimitPolicy) -> bool:
     )
 
 
+def _resource_degradation_outcomes(policy: LimitPolicy) -> dict:
+    """The per-limit outcome map recorded when the platform has no resource
+    module (R3-missing-resource-degradation-in-launcher-spec): every limit
+    NOT applied with the platform reason, never a refusal — the same
+    degradation the gate scanners path records (``_apply_scanner_limits``).
+    """
+    return {
+        name: {
+            "applied": False,
+            "status": "NOT applied",
+            "error": "resource module unavailable on this platform",
+            "mandatory": policy.is_mandatory(name),
+        }
+        for name in ("cpu", "address_space", "file_size", "nproc")
+    }
+
+
 def _launcher_limits_spec(
     limits: SandboxLimits,
     policy: LimitPolicy,
@@ -293,16 +331,35 @@ def _launcher_limits_spec(
     Each target is capped at the kernel hard limit exactly as ``apply_limits``
     caps it in-process; the launcher applies the pair in the child's own
     process before exec. ``mandatory`` mirrors the policy classification.
+
+    R3-missing-resource-degradation-in-launcher-spec: the resource module is
+    not dereferenced unconditionally — on a platform without it the desired
+    values pass through uncapped (there is no hard limit to read), and the
+    launcher records every limit as NOT applied with the platform reason.
+    (The native launch path does not reach the launcher at all in that case;
+    this keeps the spec builder safe for any caller.)
     """
+    constant_names = {
+        "cpu": "RLIMIT_CPU",
+        "address_space": "RLIMIT_AS",
+        "file_size": "RLIMIT_FSIZE",
+        "nproc": "RLIMIT_NPROC",
+    }
     targets = (
-        ("cpu", resource.RLIMIT_CPU, int(limits.cpu_seconds)),
-        ("address_space", resource.RLIMIT_AS, int(limits.address_space_bytes)),
-        ("file_size", resource.RLIMIT_FSIZE, int(limits.file_size_bytes)),
-        ("nproc", resource.RLIMIT_NPROC, int(NPROC_LIMIT)),
+        ("cpu", int(limits.cpu_seconds)),
+        ("address_space", int(limits.address_space_bytes)),
+        ("file_size", int(limits.file_size_bytes)),
+        ("nproc", int(NPROC_LIMIT)),
     )
     spec_limits: dict = {}
-    for name, limit, value in targets:
-        _soft, hard = resource.getrlimit(limit)
+    for name, value in targets:
+        if resource is None:
+            # No resource module: no hard limit to read, so the desired value
+            # passes through uncapped; the launcher records NOT applied.
+            spec_limits[name] = {"soft": value, "hard": value}
+            continue
+        constant = getattr(resource, constant_names[name])
+        _soft, hard = resource.getrlimit(constant)
         target = value if hard == resource.RLIM_INFINITY else min(value, hard)
         spec_limits[name] = {"soft": target, "hard": target}
     return {
@@ -594,7 +651,22 @@ def _otool_dependencies(binary: Path) -> list[Path]:
         stripped = line.strip()
         if not stripped:
             continue
-        token = stripped.split()[0]
+        # R3-otool-path-with-spaces: otool -L emits tab-delimited fields
+        # (path<TAB>(compatibility version ...)); a dependency path may
+        # contain whitespace, so the field is split on the tab, never on
+        # arbitrary whitespace (``split()[0]`` would truncate such a path).
+        # A line without the tab-delimited layout is a genuine parse
+        # failure: fail closed (callers keep the conservative fallback).
+        if "\t" not in stripped:
+            raise SandboxError(
+                f"otool -L reported an unparseable dependency line for "
+                f"{binary}: {stripped!r}"
+            )
+        token = stripped.split("\t", 1)[0].strip()
+        if not token:
+            raise SandboxError(
+                f"otool -L reported an empty dependency path for {binary}"
+            )
         if token.startswith("@"):
             raise SandboxError(
                 f"otool -L reported an unresolvable dependency for {binary}: "
@@ -1578,10 +1650,19 @@ file before building the argv).
                 else:
                     # A3/S5: fail closed on positive evidence that the
                     # launcher did not reach the child (mandatory-limit
-                    # refusal, exec failure, usage error); a ``launched``
-                    # status (or a missing one) means the child ran and its
-                    # exit code/stdout/stderr flow through unchanged.
-                    self._raise_launcher_failure(outcomes_path, status_path)
+                    # refusal, refusal-unverifiable, exec failure, usage
+                    # error, or launcher death before a final protocol
+                    # state); a ``launched`` status means the child ran and
+                    # its exit code/stdout/stderr flow through unchanged.
+                    # R1-resource-none-failclosed (sandbox mirror): on the
+                    # resource-None degradation path there is no launcher
+                    # and no launcher protocol to classify — the recorded
+                    # NOT applied outcomes are the degradation, never a
+                    # refusal.
+                    if resource is not None:
+                        self._raise_launcher_failure(
+                            outcomes_path, status_path, completed.returncode
+                        )
                     result = CommandResult(
                         argv=argv,
                         exit_code=completed.returncode,
@@ -1696,7 +1777,25 @@ file before building the argv).
         added only for the launcher's own import and listed in ``pop_env`` so
         the launcher removes them before exec: the sandboxed child sees
         exactly ``self.env()``.
+
+        R3-missing-resource-degradation-in-launcher-spec: on a platform
+        without the resource module the launch goes DIRECTLY (no launcher —
+        there are no limits to delegate): every limit is recorded as NOT
+        applied with the platform reason (the same degradation the gate
+        scanners path records) and the sandbox-exec wrapper argv launches
+        with the scrubbed env.
         """
+        if resource is None:
+            # Record the degradation (parent-owned file, best effort) and
+            # launch the wrapper directly with the scrubbed env.
+            try:
+                outcomes_path.write_text(
+                    json.dumps(_resource_degradation_outcomes(DEFAULT_LIMIT_POLICY)),
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
+            return list(argv), dict(self.env())
         pop_env = ["PYTHONPATH"]
         launcher_env = dict(self.env())
         launcher_env["PYTHONPATH"] = _REPO_ROOT
@@ -1721,23 +1820,57 @@ file before building the argv).
         return launcher_argv, launcher_env
 
     def _raise_launcher_failure(
-        self, outcomes_path: Path, status_path: Path
+        self, outcomes_path: Path, status_path: Path, returncode: int | None
     ) -> None:
         """Fail closed on positive evidence that the launcher did not reach the child.
 
         A refused MANDATORY limit (recognised through the outcomes file, with
-        the launcher status as a belt-and-braces check) or a positive
-        launcher-side failure state (usage error, exec failure) raises
-        SandboxError — the child result is never trusted and the launch is
-        never silently allowed. A ``launched`` status — or a missing status,
-        when the launcher died before reporting — means the child's exit code,
-        stdout and stderr flow through unchanged: a launcher that died on its
-        own surfaces as the child's own non-zero or negative exit code (with
-        its error text on stderr), never as a clean success.
+        the launcher status as a belt-and-braces check), a launch-refusal-
+        unverifiable outcome (R4-STATUS-WRITE-BEST-EFFORT: the reserved exit
+        code or the outcomes marker), or a positive launcher-side failure
+        state (usage error, exec failure) raises SandboxError — the child
+        result is never trusted and the launch is never silently allowed.
+
+        R3-launcher-death-surfaced-as-child-exit: a launcher that died before
+        reporting a final protocol state — no status file, or a non-final
+        state such as the startup marker — AND exited non-zero never reached
+        the child, so its exit code is the launcher's own and is never
+        trusted as the child's: fail closed with a clear message. Exit code 0
+        is the one exception: the launcher has no path that exits 0 except
+        ``os.execv`` (the process image becomes the target), so exit code 0
+        is positive evidence the child ran — a missing or non-final protocol
+        state at exit code 0 is a best-effort protocol-write gap, not
+        launcher death, and the child result flows through. A ``launched``
+        status means the child ran and its exit code, stdout and stderr flow
+        through unchanged.
         """
+        if resource is None:
+            # R1-resource-none-failclosed (sandbox mirror): the resource-None
+            # degradation path launches directly — there is no launcher and
+            # no launcher protocol to classify; the recorded NOT applied
+            # outcomes are the degradation, never a refusal.
+            return
         outcomes = self._read_limit_outcomes(outcomes_path)
         status = _read_launcher_status(status_path)
         state = status.get("state") if status is not None else None
+        if state != _RLAUNCH_STATE_LAUNCHED and (
+            returncode == _RLAUNCH_REFUSAL_UNVERIFIABLE_EXIT_CODE
+            or any(
+                isinstance(outcome, dict)
+                and outcome.get("refusal_unverifiable")
+                for outcome in outcomes.values()
+            )
+        ):
+            # R4-STATUS-WRITE-BEST-EFFORT: the launcher refused a mandatory
+            # limit but the refusal status could not be written: fail closed
+            # as launch-refusal-unverifiable, never a bare non-zero exit.
+            # Checked BEFORE the generic refusal so the classification stays
+            # observable.
+            raise SandboxError(
+                "failed to launch sandbox: mandatory resource limit(s) "
+                "refused before launch and the refusal could not be verified "
+                f"(launcher exit code {returncode})"
+            )
         if (
             _refused_mandatory_limit(outcomes, DEFAULT_LIMIT_POLICY)
             or state == _RLAUNCH_STATE_REFUSED
@@ -1749,6 +1882,24 @@ file before building the argv).
         if state in (_RLAUNCH_STATE_USAGE_ERROR, _RLAUNCH_STATE_EXEC_FAILED):
             detail = (status or {}).get("error") or state
             raise SandboxError(f"failed to launch sandbox: {detail}")
+        if state != _RLAUNCH_STATE_LAUNCHED and returncode != 0:
+            # R3-launcher-death-surfaced-as-child-exit: no final protocol
+            # state (the launcher died before writing any protocol file, or
+            # died mid-protocol after the startup marker, or never started)
+            # AND a non-zero exit code: the launcher has no path that exits
+            # 0 except ``os.execv`` (the process image becomes the target),
+            # so every launcher-side outcome is non-zero — the reserved
+            # codes, 1 on an unexpected exception, or a negative signal code.
+            # The exit code is the launcher's own, never the child's: fail
+            # closed. Exit code 0 is the one code that can only be the
+            # child's own, so a missing or non-final protocol state at exit
+            # code 0 is a best-effort protocol-write gap, not launcher
+            # death: the child's exit code flows through.
+            raise SandboxError(
+                "failed to launch sandbox: the launcher died before reporting "
+                f"a launch state (exit code {returncode}); the child's exit "
+                "code cannot be trusted"
+            )
 
     @staticmethod
     def _read_limit_outcomes(outcomes_path: Path) -> dict:

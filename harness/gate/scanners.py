@@ -100,9 +100,16 @@ SCANNER_OPTIONAL_LIMITS = frozenset({"address_space"})
 # policy are mirrored), so the launcher status states are mirrored here
 # deliberately and cannot drift silently: the launcher is the single source
 # of truth for the protocol.
+_RLAUNCH_STATE_STARTUP = "startup"
 _RLAUNCH_STATE_REFUSED = "refused"
 _RLAUNCH_STATE_USAGE_ERROR = "usage_error"
 _RLAUNCH_STATE_EXEC_FAILED = "exec_failed"
+_RLAUNCH_STATE_LAUNCHED = "launched"
+
+# R4-STATUS-WRITE-BEST-EFFORT: the launcher's distinct reserved exit code
+# for a mandatory-limit refusal whose status write could not land; the
+# parents classify it as launch-refusal-unverifiable and fail closed.
+_RLAUNCH_REFUSAL_UNVERIFIABLE_EXIT_CODE = 78
 
 # The repository root, so the launcher module resolves as
 # ``python3 -m harness.deterministic.rlaunch`` regardless of the caller's cwd.
@@ -515,14 +522,38 @@ def _launcher_env(env: Mapping[str, str]) -> tuple[dict[str, str], list[str]]:
     variables the launcher needs for its own import.
 
     ``PYTHONPATH`` points at the repository root so ``python3 -m
-    harness.deterministic.rlaunch`` resolves the harness package; the spec's
-    ``pop_env`` lists it (plus ``PYTHONDONTWRITEBYTECODE`` when this function
-    had to add it) so the launcher removes them before exec: the scanner sees
-    exactly ``env``.
+    harness.deterministic.rlaunch`` resolves the harness package, and the
+    spec's ``pop_env`` lists it (plus ``PYTHONDONTWRITEBYTECODE`` when this
+    function had to add it) so the launcher removes them before exec: the
+    scanner sees exactly ``env``.
+
+    R4-SCRUBBED-ENV-PYTHONPATH-DROPPED: a caller-supplied ``PYTHONPATH`` that
+    reached the scanner at baseline is preserved — passed through in the
+    launch env and NOT popped — but only when it is safe for the launcher's
+    own import: the repository root must already be one of its entries
+    (otherwise the launcher module could not resolve and the pass-through
+    would break the launch). When the caller did not set one (or the
+    pass-through would be unsafe), the repo-root default + pop is kept.
+    The runtime-injected scrub (``__CF_USER_TEXT_ENCODING``) is unaffected:
+    the launcher removes it before exec in every case.
     """
     launcher_env = dict(env)
-    pop_env = ["PYTHONPATH"]
-    launcher_env["PYTHONPATH"] = _REPO_ROOT
+    pop_env: list[str] = []
+    caller_pythonpath = launcher_env.get("PYTHONPATH")
+    if caller_pythonpath is None:
+        # The caller did not supply one: point it at the repository root so
+        # the launcher module resolves, and list it in pop_env so the
+        # launcher removes it before exec (the scanner sees exactly env).
+        pop_env.append("PYTHONPATH")
+        launcher_env["PYTHONPATH"] = _REPO_ROOT
+    elif _REPO_ROOT not in caller_pythonpath.split(os.pathsep):
+        # A caller PYTHONPATH without the repository root cannot resolve the
+        # launcher module: keep the fail-safe repo-root default + pop.
+        pop_env.append("PYTHONPATH")
+        launcher_env["PYTHONPATH"] = _REPO_ROOT
+    # else: the caller's PYTHONPATH already contains the repository root —
+    # pass it through unchanged (not popped): the launcher resolves via it
+    # and the scanner sees the caller-supplied value, as at baseline.
     if "PYTHONDONTWRITEBYTECODE" not in launcher_env:
         launcher_env["PYTHONDONTWRITEBYTECODE"] = "1"
         pop_env.append("PYTHONDONTWRITEBYTECODE")
@@ -548,23 +579,51 @@ def _read_launcher_status(status_path: Path) -> dict | None:
 
 
 def _raise_launcher_failure(
-    outcomes: dict, status_path: Path
+    outcomes: dict, status_path: Path, returncode: int | None
 ) -> None:
     """Fail closed on positive evidence that the launcher did not reach the scanner.
 
     A refused MANDATORY limit (recognised through the outcomes file, the same
     contract the preexec hook had, with the launcher status as a
-    belt-and-braces check) or a positive launcher-side failure state (usage
-    error, exec failure) is raised as an OSError carrying the limit evidence,
-    which callers record as a failure, never as a clean result. A ``launched``
-    status — or a missing status, when the launcher died before reporting —
-    means the scanner's exit code, stdout and stderr flow through unchanged:
-    a launcher that died on its own surfaces as the scanner's own non-zero or
-    negative exit code (with its error text on stderr), never as a clean
-    result.
+    belt-and-braces check), a launch-refusal-unverifiable outcome (R4-STATUS-
+    WRITE-BEST-EFFORT: the reserved exit code or the outcomes marker), or a
+    positive launcher-side failure state (usage error, exec failure) is
+    raised as an OSError carrying the limit evidence, which callers record as
+    a failure, never as a clean result.
+
+    R3-launcher-death-surfaced-as-child-exit: a launcher that died before
+    reporting a final protocol state — no status file, or a non-final state
+    such as the startup marker — AND exited non-zero never reached the
+    scanner, so its exit code is the launcher's own and is never trusted as
+    the scanner's: fail closed with a clear message. Exit code 0 is the one
+    exception: the launcher has no path that exits 0 except ``os.execv`` (the
+    process image becomes the target), so exit code 0 is positive evidence
+    the scanner ran — a missing or non-final protocol state at exit code 0 is
+    a best-effort protocol-write gap, not launcher death, and the scanner
+    result flows through. A ``launched`` status means the scanner ran and its
+    exit code, stdout and stderr flow through unchanged.
     """
     status = _read_launcher_status(status_path)
     state = status.get("state") if status is not None else None
+    if state != _RLAUNCH_STATE_LAUNCHED and (
+        returncode == _RLAUNCH_REFUSAL_UNVERIFIABLE_EXIT_CODE
+        or any(
+            isinstance(outcome, dict)
+            and outcome.get("refusal_unverifiable")
+            for outcome in outcomes.values()
+        )
+    ):
+        # R4-STATUS-WRITE-BEST-EFFORT: the launcher refused a mandatory limit
+        # but the refusal status could not be written: fail closed as
+        # launch-refusal-unverifiable, never a bare non-zero exit. Checked
+        # BEFORE the generic refusal so the classification stays observable.
+        refusal = OSError(
+            "mandatory scanner resource limit refused before launch and the "
+            "refusal could not be verified "
+            f"(launcher exit code {returncode})"
+        )
+        refusal.limit_outcomes = outcomes
+        raise refusal
     if _refused_mandatory_limit(outcomes) or state == _RLAUNCH_STATE_REFUSED:
         refusal = OSError(
             "mandatory scanner resource limit refused before launch"
@@ -578,6 +637,24 @@ def _raise_launcher_failure(
         # carries the launcher's own error.
         detail = (status or {}).get("error") or state
         raise OSError(f"scanner launcher failed before launch: {detail}")
+    if state != _RLAUNCH_STATE_LAUNCHED and returncode != 0:
+        # R3-launcher-death-surfaced-as-child-exit: no final protocol state
+        # (the launcher died before writing any protocol file, or died
+        # mid-protocol after the startup marker, or never started) AND a
+        # non-zero exit code: the launcher has no path that exits 0 except
+        # ``os.execv`` (the process image becomes the target), so every
+        # launcher-side outcome is non-zero — the reserved codes, 1 on an
+        # unexpected exception, or a negative signal code. The exit code is
+        # the launcher's own, never the scanner's: fail closed. Exit code 0
+        # is the one code that can only be the scanner's own, so a missing
+        # or non-final protocol state at exit code 0 is a best-effort
+        # protocol-write gap, not launcher death: the scanner result flows
+        # through.
+        raise OSError(
+            "scanner launcher died before reporting a launch state "
+            f"(exit code {returncode}); the scanner's exit code cannot be "
+            "trusted"
+        )
 
 
 def _run(
@@ -618,9 +695,17 @@ def _run(
             # degradation exactly as the preexec hook did (every limit NOT
             # applied, never a refusal) and launch the scanner directly —
             # there are no limits to delegate.
+            #
+            # R1-resource-none-failclosed: the post-launch launcher-failure
+            # classification is skipped on this path — there is no launcher
+            # and no launcher protocol; the all-NOT-applied outcomes are the
+            # recorded degradation, not a refusal (the unconditional
+            # classification would regress the baseline graceful degradation
+            # into a runner_error).
             _apply_scanner_limits(outcomes_path=str(outcomes_path))
             launch_argv = list(argv)
             launch_env = dict(env)
+            launcher_used = False
         else:
             launcher_env, pop_env = _launcher_env(env)
             spec = _scanner_limits_spec(
@@ -637,6 +722,7 @@ def _run(
                 *argv,
             ]
             launch_env = launcher_env
+            launcher_used = True
         # A launch failure (OSError from Popen) means the child never
         # started; callers record it as a runner_error, never a clean result.
         process = subprocess.Popen(  # noqa: S603 - list args, shell=False, no untrusted shell
@@ -668,7 +754,12 @@ def _run(
             error.limit_outcomes = _read_limit_outcomes(outcomes_path)
             raise error
         outcomes = _read_limit_outcomes(outcomes_path)
-        _raise_launcher_failure(outcomes, status_path)
+        if launcher_used:
+            # R1-resource-none-failclosed: only the launcher path carries a
+            # launcher protocol to classify; the resource-None degradation
+            # path launches directly and its recorded outcomes are the
+            # degradation, never a refusal.
+            _raise_launcher_failure(outcomes, status_path, process.returncode)
         completed = subprocess.CompletedProcess(
             argv, process.returncode, stdout, stderr
         )

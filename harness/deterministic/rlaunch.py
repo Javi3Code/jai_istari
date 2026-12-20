@@ -53,11 +53,27 @@ The limits spec is a compact JSON object::
   its own runtime injects at interpreter startup (macOS CoreFoundation's
   ``__CF_USER_TEXT_ENCODING``), for the same contract.
 
+Empty argv elements are baseline-legal: ``execv`` passes them through
+unchanged, so the launcher never rejects them (R4-EMPTY-ARG-REFUSAL). The
+rest of the argv validation (the ``--`` separator, a non-empty target argv)
+is kept.
+
+Protocol marker (R3-launcher-death-surfaced-as-child-exit): the launcher
+writes a startup marker (``{"state": "startup"}``) to the status path FIRST,
+before parsing the spec, so a launcher that dies mid-protocol leaves a
+non-final protocol state the parents fail closed on. The final state
+(``launched`` / ``refused`` / ``exec_failed`` / ``usage_error``) overwrites
+the marker.
+
 Exit codes (reserved so they cannot be confused with a target's own exit
 code unless the outcomes/status evidence says otherwise):
 
 - ``64``  usage error or a malformed limits spec (the target never started).
 - ``97``  a mandatory limit was refused: the target never exec'd (fail closed).
+- ``78``  a mandatory limit was refused AND the refusal status could not be
+  written after one retry (R4-STATUS-WRITE-BEST-EFFORT): the parents
+  classify this as launch-refusal-unverifiable and fail closed — the
+  refusal is never a bare non-zero exit.
 - ``73``  ``os.execv`` failed: the target never started.
 
 Any other exit code is the target's own: ``execv`` replaces this process, so
@@ -81,9 +97,14 @@ except ImportError:  # pragma: no cover - platform-dependent
 # Reserved launcher exit codes (see the module docstring).
 USAGE_EXIT_CODE = 64
 REFUSAL_EXIT_CODE = 97
+# R4-STATUS-WRITE-BEST-EFFORT: a mandatory-limit refusal whose status write
+# could not land (after one retry). The parents classify this distinct
+# reserved code as launch-refusal-unverifiable and fail closed.
+REFUSAL_UNVERIFIABLE_EXIT_CODE = 78
 EXEC_FAILURE_EXIT_CODE = 73
 
 # Launcher protocol states written to the status file.
+STATE_STARTUP = "startup"
 STATE_LAUNCHED = "launched"
 STATE_REFUSED = "refused"
 STATE_EXEC_FAILED = "exec_failed"
@@ -236,13 +257,19 @@ def apply_limits(spec: dict) -> tuple[dict, list[str]]:
     return outcomes, refused
 
 
-def _write_json(path: str, payload: dict) -> None:
-    """Best-effort write of a protocol file; the parent reads it afterwards."""
+def _write_json(path: str, payload: dict) -> bool:
+    """Best-effort write of a protocol file; True when it landed.
+
+    The parent reads the file afterwards. A refusal whose status write fails
+    is NOT silent: the caller retries and then falls back to the distinct
+    reserved exit code (R4-STATUS-WRITE-BEST-EFFORT).
+    """
     try:
         with open(path, "w", encoding="utf-8") as handle:
             json.dump(payload, handle)
+        return True
     except OSError:
-        pass
+        return False
 
 
 def _status_path_of(raw: str) -> str | None:
@@ -261,17 +288,24 @@ def _status_path_of(raw: str) -> str | None:
 def main(argv: list[str] | None = None) -> int:
     """Launcher entry point; returns the process exit code."""
     argv = list(sys.argv[1:] if argv is None else argv)
-    if (
-        len(argv) < 3
-        or argv[1] != "--"
-        or any(part == "" for part in argv[2:])
-    ):
+    # R4-EMPTY-ARG-REFUSAL: empty argv elements are baseline-legal — execv
+    # passes them through unchanged — so they are NOT rejected here; the
+    # rest of the argv validation (the separator, a non-empty target argv)
+    # is kept.
+    if len(argv) < 3 or argv[1] != "--":
         print(
             "rlaunch: usage: python3 -m harness.deterministic.rlaunch "
             "<limits-json> -- <argv...>",
             file=sys.stderr,
         )
         return USAGE_EXIT_CODE
+    # R3-launcher-death-surfaced-as-child-exit: write the startup marker
+    # FIRST (best effort), before parsing the spec, so a launcher that dies
+    # mid-protocol leaves a non-final protocol state the parents fail closed
+    # on. The final state overwrites the marker below.
+    marker_path = _status_path_of(argv[0])
+    if marker_path is not None:
+        _write_json(marker_path, {"state": STATE_STARTUP})
     try:
         spec = parse_spec(argv[0])
     except SpecError as exc:
@@ -289,16 +323,32 @@ def main(argv: list[str] | None = None) -> int:
         # Fail closed: the target must not start without its mandatory limits.
         # The parent recognises the refusal through the outcomes file (the
         # same contract the preexec hook had).
-        _write_json(
-            spec["status_path"],
-            {
-                "state": STATE_REFUSED,
-                "refused": refused,
-                "error": (
-                    "mandatory resource limit(s) refused: " + ", ".join(refused)
-                ),
-            },
-        )
+        #
+        # R4-STATUS-WRITE-BEST-EFFORT: the refusal must be verifiable by the
+        # parent. If the status write fails, retry once; if it still cannot
+        # land, mark the outcomes file and exit with the distinct reserved
+        # code the parents classify as launch-refusal-unverifiable (fail
+        # closed) — the refusal is never a bare non-zero exit.
+        refusal_status = {
+            "state": STATE_REFUSED,
+            "refused": refused,
+            "error": (
+                "mandatory resource limit(s) refused: " + ", ".join(refused)
+            ),
+        }
+        if not _write_json(spec["status_path"], refusal_status):
+            if not _write_json(spec["status_path"], refusal_status):
+                for outcome in outcomes.values():
+                    if isinstance(outcome, dict):
+                        outcome["refusal_unverifiable"] = True
+                _write_json(spec["outcomes_path"], outcomes)
+                print(
+                    "rlaunch: mandatory resource limit(s) refused and the "
+                    "refusal status could not be written: "
+                    + ", ".join(refused),
+                    file=sys.stderr,
+                )
+                return REFUSAL_UNVERIFIABLE_EXIT_CODE
         print(
             "rlaunch: mandatory resource limit(s) refused: "
             + ", ".join(refused),
