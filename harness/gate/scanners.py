@@ -108,7 +108,10 @@ class ScanResult:
     classifies a non-clean outcome (timeout / killed / crash /
     malformed_output / runner_error); ``limit_outcomes`` records the
     per-limit application map of the analyzer child (S3: an optional limit
-    the host kernel refuses appears here as NOT applied, never silently).
+    the host kernel refuses appears here as NOT applied, never silently);
+    ``degradations`` records deployment-shape degradation signals (F9: a
+    root run records the identity-gate degradation, empty in a normal
+    deployment).
     All are additive evidence: the available/ok/summary fields keep the
     gate's skip/failure semantics.
     """
@@ -121,6 +124,10 @@ class ScanResult:
     provenance: dict = field(default_factory=dict)
     failure: dict | None = None
     limit_outcomes: dict = field(default_factory=dict)
+    # F9/R4-A5: deployment-shape degradation signals (empty in a normal
+    # deployment). A root run records the identity-gate degradation here so
+    # the root CI shape keeps it visible in the scan evidence.
+    degradations: dict = field(default_factory=dict)
 
 
 def _write_limit_outcomes(
@@ -310,6 +317,57 @@ def _binary_provenance(name: str, executable: str) -> dict | None:
     except OSError:
         return None
     return {"tool": name, "binary": str(path), "binary_sha256": digest}
+
+
+# F9/R4-A5: the "no provenance, no execution" identity gate relies on file
+# permissions: a binary that cannot be read cannot be hashed, so it is never
+# executed. As root every file is readable, so the gate silently degrades — a
+# binary unhashable to other users is still hashed and executed — and the unit
+# test proving the non-root behaviour is skipped under root. The root
+# deployment shape would keep that degradation invisible, so every scan result
+# carries a ``degradations`` map (empty in a normal deployment) and root runs
+# record this signal in the scan evidence.
+ROOT_IDENTITY_GATE_DEGRADATION = (
+    "running as root: the binary-identity gate is degraded — root can read "
+    "execute-only files, so a binary unhashable to other users would still "
+    "be executed"
+)
+
+
+def _identity_gate_degradations() -> dict:
+    """F9: root-deployment degradation signal; empty in a normal deployment."""
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        return {"binary_identity_gate": ROOT_IDENTITY_GATE_DEGRADATION}
+    return {}
+
+
+def _scan_result(
+    name: str,
+    available: bool,
+    ok: bool,
+    findings: list[dict],
+    summary: str,
+    provenance: dict | None = None,
+    failure: dict | None = None,
+    limit_outcomes: dict | None = None,
+) -> ScanResult:
+    """Build a ScanResult carrying the deployment-shape degradation signal.
+
+    F9: every scan result records the root identity-gate degradation (empty
+    in a normal deployment) so a root CI deployment keeps it visible; the
+    available/ok/summary gate contract is unchanged.
+    """
+    return ScanResult(
+        name,
+        available,
+        ok,
+        findings,
+        summary,
+        provenance=provenance if provenance is not None else {},
+        failure=failure,
+        limit_outcomes=limit_outcomes if limit_outcomes is not None else {},
+        degradations=_identity_gate_degradations(),
+    )
 
 
 def _scanner_reported_version(payload: Mapping, key: str) -> str | None:
@@ -633,14 +691,14 @@ def run_semgrep(
     base_env = _build_env(env)
     executable = _which("semgrep", base_env)
     if executable is None:
-        return ScanResult(
+        return _scan_result(
             "semgrep", False, True, [], "skipped: semgrep binary not found on PATH"
         )
     provenance = _binary_provenance("semgrep", executable)
     if provenance is None:
         # No provenance, no execution: an unidentifiable binary is a recorded
         # absence, never a clean result.
-        return ScanResult(
+        return _scan_result(
             "semgrep",
             False,
             True,
@@ -665,7 +723,7 @@ def run_semgrep(
         try:
             completed = _run(argv, harness_env, timeout)
         except subprocess.TimeoutExpired as error:
-            return ScanResult(
+            return _scan_result(
                 "semgrep",
                 True,
                 False,
@@ -680,7 +738,7 @@ def run_semgrep(
                 limit_outcomes=getattr(error, "limit_outcomes", {}),
             )
         except OSError as error:
-            return ScanResult(
+            return _scan_result(
                 "semgrep",
                 True,
                 False,
@@ -691,7 +749,7 @@ def run_semgrep(
                 limit_outcomes=getattr(error, "limit_outcomes", {}),
             )
     if completed.returncode not in (0, 1):
-        return ScanResult(
+        return _scan_result(
             "semgrep",
             True,
             False,
@@ -703,7 +761,7 @@ def run_semgrep(
     try:
         payload = json.loads(completed.stdout)
     except json.JSONDecodeError:
-        return ScanResult(
+        return _scan_result(
             "semgrep",
             True,
             False,
@@ -713,7 +771,7 @@ def run_semgrep(
             failure={"kind": "malformed_output"},
         )
     if not isinstance(payload, Mapping):
-        return ScanResult(
+        return _scan_result(
             "semgrep",
             True,
             False,
@@ -724,7 +782,7 @@ def run_semgrep(
         )
     findings = parse_semgrep_output(payload, root)
     provenance["scanner_reported"] = _scanner_reported_version(payload, "version")
-    return ScanResult(
+    return _scan_result(
         "semgrep",
         True,
         True,
@@ -744,14 +802,14 @@ def run_gitleaks(
     base_env = _build_env(env)
     executable = _which("gitleaks", base_env)
     if executable is None:
-        return ScanResult(
+        return _scan_result(
             "gitleaks", False, True, [], "skipped: gitleaks binary not found on PATH"
         )
     provenance = _binary_provenance("gitleaks", executable)
     if provenance is None:
         # No provenance, no execution: an unidentifiable binary is a recorded
         # absence, never a clean result.
-        return ScanResult(
+        return _scan_result(
             "gitleaks",
             False,
             True,
@@ -782,7 +840,7 @@ def run_gitleaks(
         try:
             completed = _run(argv, harness_env, timeout)
         except subprocess.TimeoutExpired as error:
-            return ScanResult(
+            return _scan_result(
                 "gitleaks",
                 True,
                 False,
@@ -797,7 +855,7 @@ def run_gitleaks(
                 limit_outcomes=getattr(error, "limit_outcomes", {}),
             )
         except OSError as error:
-            return ScanResult(
+            return _scan_result(
                 "gitleaks",
                 True,
                 False,
@@ -808,7 +866,7 @@ def run_gitleaks(
                 limit_outcomes=getattr(error, "limit_outcomes", {}),
             )
         if completed.returncode != 0:
-            return ScanResult(
+            return _scan_result(
                 "gitleaks",
                 True,
                 False,
@@ -818,7 +876,7 @@ def run_gitleaks(
                 failure=_failure_for_exit(completed.returncode),
             )
         if not report_path.is_file():
-            return ScanResult(
+            return _scan_result(
                 "gitleaks",
                 True,
                 False,
@@ -831,7 +889,7 @@ def run_gitleaks(
             raw_report = report_path.read_text(encoding="utf-8", errors="replace")
             payload = json.loads(raw_report) if raw_report.strip() else []
         except (OSError, json.JSONDecodeError):
-            return ScanResult(
+            return _scan_result(
                 "gitleaks",
                 True,
                 False,
@@ -843,7 +901,7 @@ def run_gitleaks(
     findings = parse_gitleaks_report(payload, root)
     # Gitleaks reports carry no version field: no self-reported identity.
     provenance["scanner_reported"] = None
-    return ScanResult(
+    return _scan_result(
         "gitleaks",
         True,
         True,
@@ -868,14 +926,14 @@ def run_trivy(
     base_env = _build_env(env)
     executable = _which("trivy", base_env)
     if executable is None:
-        return ScanResult(
+        return _scan_result(
             "trivy", False, True, [], "skipped: trivy binary not found on PATH"
         )
     provenance = _binary_provenance("trivy", executable)
     if provenance is None:
         # No provenance, no execution: an unidentifiable binary is a recorded
         # absence, never a clean result.
-        return ScanResult(
+        return _scan_result(
             "trivy",
             False,
             True,
@@ -897,7 +955,7 @@ def run_trivy(
     try:
         completed = _run(argv, base_env, timeout)
     except subprocess.TimeoutExpired as error:
-        return ScanResult(
+        return _scan_result(
             "trivy",
             True,
             False,
@@ -912,7 +970,7 @@ def run_trivy(
             limit_outcomes=getattr(error, "limit_outcomes", {}),
         )
     except OSError as error:
-        return ScanResult(
+        return _scan_result(
             "trivy",
             True,
             False,
@@ -927,14 +985,14 @@ def run_trivy(
         if _looks_like_missing_database(combined):
             # A missing offline database is a recorded absence (graceful skip),
             # not a failure and never a clean result.
-            return ScanResult(
+            return _scan_result(
                 "trivy",
                 False,
                 True,
                 [],
                 "skipped: trivy vulnerability database not available offline",
             )
-        return ScanResult(
+        return _scan_result(
             "trivy",
             True,
             False,
@@ -946,7 +1004,7 @@ def run_trivy(
     try:
         payload = json.loads(completed.stdout)
     except json.JSONDecodeError:
-        return ScanResult(
+        return _scan_result(
             "trivy",
             True,
             False,
@@ -956,7 +1014,7 @@ def run_trivy(
             failure={"kind": "malformed_output"},
         )
     if not isinstance(payload, Mapping):
-        return ScanResult(
+        return _scan_result(
             "trivy",
             True,
             False,
@@ -967,7 +1025,7 @@ def run_trivy(
         )
     findings = parse_trivy_output(payload, root)
     provenance["scanner_reported"] = _scanner_reported_version(payload, "Version")
-    return ScanResult(
+    return _scan_result(
         "trivy",
         True,
         True,

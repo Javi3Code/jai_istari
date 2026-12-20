@@ -1064,6 +1064,41 @@ class FakeGovulncheckRunner:
         )
 
 
+class _StuckScannerProcess:
+    """Fake scanner child stuck in uninterruptible sleep (F7 test double):
+    every ``communicate`` times out — the grace period expires — and
+    ``poll`` never reports an exit, so the bounded reap deadline is the only
+    way out. The pid is never a real process, so the process-group kill falls
+    back harmlessly."""
+
+    pid = 999999
+    returncode = None
+
+    def communicate(self, timeout=None):
+        raise subprocess.TimeoutExpired(cmd=["stuck-scanner"], timeout=timeout)
+
+    def poll(self):
+        return None
+
+    def kill(self):
+        pass
+
+
+class _EventuallyReapedScannerProcess(_StuckScannerProcess):
+    """Stuck child that exits after a few polls: the bounded reap loop
+    succeeds instead of expiring (the loop's True branch)."""
+
+    def __init__(self, polls_until_exit: int = 3):
+        self._polls_until_exit = polls_until_exit
+        self._polls = 0
+
+    def poll(self):
+        self._polls += 1
+        if self._polls >= self._polls_until_exit:
+            return -9  # SIGKILL delivery observed by the poll loop
+        return None
+
+
 class TestGovulncheckBridge(unittest.TestCase):
     """Advisory govulncheck bridge: offline only, strict process boundary, never blocks."""
 
@@ -1907,6 +1942,68 @@ class TestAnalyzerProcessHardening(unittest.TestCase):
             # Reap it here so this test leaves no zombie behind.
             os.waitpid(scanner_pid, 0)
 
+    def test_grace_period_expiry_records_reaped_false(self):
+        # F7/R4-A2: a child stuck in uninterruptible sleep — every
+        # communicate times out and the bounded reap deadline expires. The
+        # failure evidence must record reaped=False, never a clean result.
+        binary = self._script_binary("govulncheck", "pass\n")
+        with mock.patch.object(
+            adapters.subprocess, "Popen", return_value=_StuckScannerProcess()
+        ):
+            result = adapters.govulncheck_advisory(
+                self.root, binary=binary, db_dir=str(self.db), timeout=1
+            )
+        self.assertEqual(result["status"], "skipped")
+        self.assertIs(result["executed"], False)
+        self.assertNotIn("findings", result)
+        self.assertEqual(result["failure"]["kind"], "timeout")
+        self.assertIs(result["failure"]["reaped"], False)
+
+    def test_grace_period_reap_succeeds_when_child_exits(self):
+        # F7/R4-A2: the bounded reap poll loop observes the child's exit —
+        # the evidence records reaped=True, never silently.
+        binary = self._script_binary("govulncheck", "pass\n")
+        with mock.patch.object(
+            adapters.subprocess,
+            "Popen",
+            return_value=_EventuallyReapedScannerProcess(),
+        ):
+            result = adapters.govulncheck_advisory(
+                self.root, binary=binary, db_dir=str(self.db), timeout=1
+            )
+        self.assertEqual(result["failure"]["kind"], "timeout")
+        self.assertIs(result["failure"]["reaped"], True)
+
+    def test_root_deployment_records_identity_gate_degradation(self):
+        # F9/R4-A5: as root the identity gate degrades (root can read
+        # execute-only files, so a binary unhashable to other users is still
+        # executed); the advisory evidence must keep that visible.
+        binary = self._script_binary(
+            "govulncheck",
+            "import json\n"
+            "print(json.dumps({'config': {'protocol_version': '1.11.0'}}))\n",
+        )
+        with mock.patch.object(adapters.os, "geteuid", return_value=0):
+            result = adapters.govulncheck_advisory(
+                self.root, binary=binary, db_dir=str(self.db)
+            )
+        self.assertEqual(result["status"], "advisory", msg=result)
+        self.assertIn("binary_identity_gate", result["degradations"])
+        self.assertIn("root", result["degradations"]["binary_identity_gate"])
+
+    def test_normal_deployment_carries_no_degradation_signal(self):
+        binary = self._script_binary(
+            "govulncheck",
+            "import json\n"
+            "print(json.dumps({'config': {'protocol_version': '1.11.0'}}))\n",
+        )
+        with mock.patch.object(adapters.os, "geteuid", return_value=1000):
+            result = adapters.govulncheck_advisory(
+                self.root, binary=binary, db_dir=str(self.db)
+            )
+        self.assertEqual(result["status"], "advisory", msg=result)
+        self.assertEqual(result["degradations"], {})
+
     def test_killed_scanner_is_failure_never_clean(self):
         binary = self._script_binary(
             "govulncheck",
@@ -2061,6 +2158,43 @@ class TestDependencyReviewGovulncheck(unittest.TestCase):
         self.assertTrue(blocked.evidence["blocking"])
         self.assertEqual(blocked.evidence["govulncheck"], advisory)
         json.dumps(blocked.evidence)
+
+
+class ScanSummaryDegradationTests(unittest.TestCase):
+    """F9/R4-A5: the phase-5 evidence carries the scanner's deployment-shape
+    degradation signal when present, and stays byte-identical for plain and
+    foreign shapes (no signal, no key)."""
+
+    def test_scan_summary_carries_degradations_when_present(self):
+        from harness.gate.scanners import ScanResult
+
+        scan = ScanResult(
+            "semgrep",
+            True,
+            True,
+            [],
+            "no findings",
+            degradations={"binary_identity_gate": "running as root: degraded"},
+        )
+        summary = adapters._scan_summary(scan)
+        self.assertEqual(
+            summary["degradations"],
+            {"binary_identity_gate": "running as root: degraded"},
+        )
+
+    def test_scan_summary_without_degradations_is_unchanged(self):
+        from harness.gate.scanners import ScanResult
+
+        summary = adapters._scan_summary(
+            ScanResult("semgrep", True, True, [], "clean")
+        )
+        self.assertNotIn("degradations", summary)
+
+    def test_scan_summary_of_foreign_shape_is_unchanged(self):
+        summary = adapters._scan_summary(
+            SimpleNamespace(name="semgrep", available=True, ok=True, findings=0, summary="clean")
+        )
+        self.assertNotIn("degradations", summary)
 
 
 class TestStaticScanAdapter(unittest.TestCase):

@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import stat
+import subprocess
 import tempfile
 import tomllib
 import unittest
@@ -64,6 +65,44 @@ def write_script(bin_dir: Path, name: str, body: str) -> Path:
     path.write_text("#!/bin/sh\n" + body, encoding="utf-8")
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     return path
+
+
+class _StuckScannerProcess:
+    """Fake scanner child stuck in uninterruptible sleep (F7 test double).
+
+    Every ``communicate`` times out — the grace period expires — and
+    ``poll`` never reports an exit, so the bounded reap deadline is the
+    only way out: exactly the shape ``_bounded_reap``'s expiry branch
+    handles. The pid is never a real process, so the process-group kill
+    falls back harmlessly.
+    """
+
+    pid = 999999
+    returncode = None
+
+    def communicate(self, timeout=None):
+        raise subprocess.TimeoutExpired(cmd=["stuck-scanner"], timeout=timeout)
+
+    def poll(self):
+        return None
+
+    def kill(self):
+        pass
+
+
+class _EventuallyReapedScannerProcess(_StuckScannerProcess):
+    """Stuck child that exits after a few polls: the bounded reap loop
+    succeeds instead of expiring (the loop's True branch)."""
+
+    def __init__(self, polls_until_exit: int = 3):
+        self._polls_until_exit = polls_until_exit
+        self._polls = 0
+
+    def poll(self):
+        self._polls += 1
+        if self._polls >= self._polls_until_exit:
+            return -9  # SIGKILL delivery observed by the poll loop
+        return None
 
 
 class ScanResultTests(unittest.TestCase):
@@ -863,6 +902,126 @@ class ScannerProcessHardeningTests(unittest.TestCase):
             )
             self.assertFalse(decision.allow)
             self.assertTrue(any("failed" in reason for reason in decision.reasons))
+
+
+class BoundedReapGraceExpiryTests(unittest.TestCase):
+    """F7/R3-A1: ``_bounded_reap``'s grace-period-expiry branch and the
+    ``reaped=False`` recording were never executed by any test. These drive a
+    child stuck in uninterruptible sleep (a mocked reap failure) through the
+    public runner interface and assert the honest evidence, never a clean
+    result."""
+
+    def _env(self, tmp_path: Path) -> dict[str, str]:
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        return {"PATH": str(bin_dir), "HOME": str(tmp_path / "home")}
+
+    def test_grace_period_expiry_records_reaped_false(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            root = tmp_path / "repo"
+            root.mkdir()
+            env = self._env(tmp_path)
+            write_script(
+                tmp_path / "bin",
+                "semgrep",
+                "printf '%s' '{\"results\": []}'\nexit 0\n",
+            )
+            with mock.patch.object(
+                scanners_module.subprocess, "Popen", return_value=_StuckScannerProcess()
+            ):
+                result = run_semgrep(root, timeout=1, env=env)
+            self.assertTrue(result.available)
+            self.assertFalse(result.ok)
+            self.assertEqual(result.findings, [])
+            self.assertEqual(result.failure["kind"], "timeout")
+            self.assertEqual(result.failure["timeout_seconds"], 1)
+            # The bounded reap deadline expired: the evidence says so.
+            self.assertIs(result.failure["reaped"], False)
+
+    def test_grace_period_reap_succeeds_when_child_exits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            root = tmp_path / "repo"
+            root.mkdir()
+            env = self._env(tmp_path)
+            write_script(
+                tmp_path / "bin",
+                "semgrep",
+                "printf '%s' '{\"results\": []}'\nexit 0\n",
+            )
+            with mock.patch.object(
+                scanners_module.subprocess,
+                "Popen",
+                return_value=_EventuallyReapedScannerProcess(),
+            ):
+                result = run_semgrep(root, timeout=1, env=env)
+            self.assertTrue(result.available)
+            self.assertFalse(result.ok)
+            self.assertEqual(result.failure["kind"], "timeout")
+            # The poll loop observed the exit: the evidence says reaped.
+            self.assertIs(result.failure["reaped"], True)
+
+
+class RootIdentityGateDegradationTests(unittest.TestCase):
+    """F9/R4-A5: the "no provenance, no execution" identity gate relies on
+    file permissions, so a root deployment silently degrades it — an
+    unhashable-to-others binary is still hashed and executed — and the unit
+    test proving the non-root behaviour is skipped under root. The scan
+    evidence must keep that degradation visible in every deployment shape."""
+
+    def _env(self, tmp_path: Path) -> dict[str, str]:
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        return {"PATH": str(bin_dir), "HOME": str(tmp_path / "home")}
+
+    def test_root_deployment_records_identity_gate_degradation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            root = tmp_path / "repo"
+            root.mkdir()
+            env = self._env(tmp_path)
+            write_script(
+                tmp_path / "bin",
+                "semgrep",
+                "printf '%s' '{\"results\": []}'\nexit 0\n",
+            )
+            with mock.patch.object(scanners_module.os, "geteuid", return_value=0):
+                result = run_semgrep(root, timeout=30, env=env)
+            self.assertTrue(result.ok, result.summary)
+            self.assertIn("binary_identity_gate", result.degradations)
+            self.assertIn("root", result.degradations["binary_identity_gate"])
+
+    def test_root_deployment_skip_still_records_degradation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            root = tmp_path / "repo"
+            root.mkdir()
+            empty_bin = tmp_path / "bin"
+            empty_bin.mkdir()
+            env = {"PATH": str(empty_bin), "HOME": str(tmp_path / "home")}
+            with mock.patch.object(scanners_module.os, "geteuid", return_value=0):
+                result = run_semgrep(root, timeout=30, env=env)
+            self.assertFalse(result.available)
+            self.assertTrue(result.ok)
+            self.assertIn("skipped", result.summary)
+            self.assertIn("binary_identity_gate", result.degradations)
+
+    def test_normal_deployment_carries_no_degradation_signal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            root = tmp_path / "repo"
+            root.mkdir()
+            env = self._env(tmp_path)
+            write_script(
+                tmp_path / "bin",
+                "semgrep",
+                "printf '%s' '{\"results\": []}'\nexit 0\n",
+            )
+            with mock.patch.object(scanners_module.os, "geteuid", return_value=1000):
+                result = run_semgrep(root, timeout=30, env=env)
+            self.assertTrue(result.ok, result.summary)
+            self.assertEqual(result.degradations, {})
 
 
 class MissingBinaryAndDatabaseSkipContractTests(unittest.TestCase):

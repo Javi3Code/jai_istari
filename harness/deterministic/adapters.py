@@ -716,6 +716,12 @@ def _scan_summary(scan: Any) -> dict:
     failure = getattr(scan, "failure", None)
     if failure:
         summary["failure"] = json_safe(failure)
+    # F9/R4-A5: carry the scanner's deployment-shape degradation signal into
+    # the phase-5 evidence when present (additive; absent for foreign shapes
+    # and empty for a normal deployment, keeping the evidence byte-identical).
+    degradations = getattr(scan, "degradations", None)
+    if degradations:
+        summary["degradations"] = json_safe(degradations)
     return summary
 
 
@@ -1976,6 +1982,26 @@ SCANNER_FILE_SIZE_BYTES = 64 * 1024 * 1024
 SCANNER_MAX_CONFIG_KEYS = 8
 SCANNER_MAX_CONFIG_KEY_CHARS = 64
 
+# F9/R4-A5: the "no provenance, no execution" identity gate relies on file
+# permissions, so it silently degrades as root (root can read execute-only
+# files; a binary unhashable to other users is still hashed and executed).
+# The advisory evidence records this deployment-shape degradation so a root
+# CI shape keeps it visible. Mirrored from harness/gate/scanners.py — the two
+# modules cannot import each other at module level without a layering cycle
+# (the same reason the SCANNER_* bounds are duplicated).
+ROOT_IDENTITY_GATE_DEGRADATION = (
+    "running as root: the binary-identity gate is degraded — root can read "
+    "execute-only files, so a binary unhashable to other users would still "
+    "be executed"
+)
+
+
+def _identity_gate_degradations() -> dict:
+    """F9: root-deployment degradation signal; empty in a normal deployment."""
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        return {"binary_identity_gate": ROOT_IDENTITY_GATE_DEGRADATION}
+    return {}
+
 
 def _write_limit_outcomes(
     outcomes_path: str | os.PathLike | None, outcomes: dict
@@ -2575,7 +2601,15 @@ def govulncheck_advisory(
     risk/verdict computation.
     """
     root_path = Path(root)
-    base = {"tool": "govulncheck", "advisory_only": True, "executed": False}
+    base = {
+        "tool": "govulncheck",
+        "advisory_only": True,
+        "executed": False,
+        # F9/R4-A5: the deployment-shape degradation signal rides on every
+        # result (empty in a normal deployment), so a root CI shape keeps it
+        # visible in the advisory evidence.
+        "degradations": _identity_gate_degradations(),
+    }
     if not (root_path / "go.mod").is_file():
         return {**base, "status": "skipped", "reason": "not a go module: go.mod absent"}
     if binary is None:
@@ -2793,6 +2827,7 @@ def adapter_dependency_review(
             "executed": False,
             "status": "skipped",
             "reason": "; ".join(config_problems),
+            "degradations": _identity_gate_degradations(),
         }
     else:
         govulncheck = govulncheck_advisory(
