@@ -70,8 +70,10 @@ is a scope change requiring explicit human authorization.
 
 - trust_level: execution (owns the gate decision; analysis itself is read-only)
 - allowed_tools: deterministic gate with strict/normal/exploratory profiles
-  (deny-only; `normal` is the default) (`harness/gate/security_gate.py`,
-  `evaluate_gate`); scanners Semgrep/Gitleaks/Trivy
+  (deny-only; `normal` is the library default) (`harness/gate/security_gate.py`,
+  `evaluate_gate`); the deterministic pipeline and its CLIs select the profile
+  with `--gate-profile` and default to `strict` for security verdicts
+  (`harness/deterministic/adapters.py`); scanners Semgrep/Gitleaks/Trivy
   (`harness/gate/scanners.py`, local rules in `harness/gate/rules/`); SHA-256
   integrity (`harness/gate/integrity.py`); jq/yq report normalization
   (`harness/flows/normalize_report.py`); advisory heuristics

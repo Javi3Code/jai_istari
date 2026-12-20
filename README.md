@@ -35,7 +35,39 @@ python3 -m istari.saruman verify <directory> --manifest <manifest.json>
 
 # Blue Wizards: evidence-only expedition plan (inert without an operator-granted fetcher)
 python3 -m istari.blue plan --scope <scope.json>
+
+# Saruman: nine-phase deterministic pipeline (gate profile is operator-selectable)
+python3 -m harness.deterministic --owner OWNER --repo REPO --commit SHA --gate-profile strict
 ```
+
+The phase-5 security gate profile is operator-selectable with
+`--gate-profile {strict,normal,exploratory}` (also on
+`python3 -m harness.flows.evaluate_repo`). The default is `strict` for
+security verdicts: an incomplete scan set blocks, so an incomplete evaluation
+can never be presented as a successful security validation. `normal`
+(historical behavior) and `exploratory` (incomplete results are marked, never
+presented as a security validation) remain available.
+
+A repository without tests is reported as `NOT APPLICABLE` (phase 8) and is
+never presented as verified test execution; tests that ran and passed, a
+repository without tests, and tests not executed because of a problem stay
+distinguishable in the evidence.
+
+## Install / from source
+
+Istari is stdlib-only Python 3: there are no dependencies to install. Run it
+straight from a checkout of this repository:
+
+```bash
+PYTHONPATH=. python3 -m harness.deterministic --owner OWNER --repo REPO --commit SHA
+PYTHONPATH=. python3 -m istari.radagast watch --plan <plan.json> --evidence <file.md> --lock <lock-file> --kill-switch <file>
+```
+
+`brew install` is not available today: there is no tagged release artifact, no
+published checksum, and no Homebrew formula or tap. The minimal path to one
+would be to cut a tagged release, publish a checksummed source artifact, and
+add a formula or tap pointing at it; that work is not done, and this README
+does not claim otherwise.
 
 ## Repository layout
 
