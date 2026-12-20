@@ -30,6 +30,19 @@ alone — see the reasons contract below):
 The decision's ``reasons`` carry blocking reasons first, then non-blocking
 status notes; ``allow`` is decided by the blocking reasons alone.
 
+Security profiles (``DeterministicSecurityGate(profile=...)``):
+
+- ``normal`` (default): the historical behavior above, unchanged.
+- ``strict``: every scan entry must have actually run; an empty or absent
+  ``scans`` list blocks, and any scan that did not run (``available is
+  False``, or malformed) adds a blocking reason.
+- ``exploratory``: incomplete results are permitted, but the decision carries
+  an explicit marker that the evaluation is incomplete and must never be
+  presented as a security validation.
+
+Deny-only invariant: a profile can only ADD blocking reasons or evidence
+notes; it never relaxes an allow (same invariant as capability wiring).
+
 Dependency evidence (``GateEvidence.dependencies``) is carried for the record;
 vulnerability findings arrive through the Trivy scan result.
 """
@@ -50,6 +63,16 @@ INSPECTION_FLAGS = (
 BLOCKING_VULN_SEVERITIES = frozenset({"high", "critical"})
 MAX_PREVIEW_ITEMS = 5
 MAX_ITEM_CHARS = 120
+
+GATE_PROFILES = ("strict", "normal", "exploratory")
+
+STRICT_EMPTY_SCANS_REASON = (
+    "scans: strict profile requires scan results "
+    "(empty or absent scans block)"
+)
+EXPLORATORY_INCOMPLETE_MARKER = (
+    "profile exploratory: evaluation incomplete; not a security validation"
+)
 
 
 def _clean(value: object, limit: int = MAX_ITEM_CHARS) -> str:
@@ -201,8 +224,66 @@ def _scans_outcomes(scans: object) -> tuple[list[str], list[str]]:
     return (blocking, notes)
 
 
+def _scan_entries(scans: object) -> list[object] | None:
+    """Return the scan entries as a list, or ``None`` when not a sequence."""
+    if scans is None:
+        return []
+    if isinstance(scans, (list, tuple)):
+        return list(scans)
+    try:
+        return list(scans)
+    except TypeError:
+        return None
+
+
+def _strict_scan_reasons(scans: object) -> list[str]:
+    """Blocking reasons the strict profile adds: every scan must have run.
+
+    An empty or absent scans list blocks, and any scan entry that did not
+    actually run (``available`` is not ``True``, including malformed entries)
+    adds a blocking reason. Malformed evidence already blocks on its own.
+    """
+    entries = _scan_entries(scans)
+    if entries is None:
+        return []  # malformed evidence already blocks; nothing to add.
+    if not entries:
+        return [STRICT_EMPTY_SCANS_REASON]
+    reasons: list[str] = []
+    for scan in entries:
+        if getattr(scan, "available", None) is not True:
+            name = getattr(scan, "name", None)
+            label = name if isinstance(name, str) and name else "<unknown>"
+            reasons.append(
+                f"scan {label}: strict profile: "
+                "scanner did not run (not scanned)"
+            )
+    return reasons
+
+
+def _exploratory_incomplete(scans: object) -> bool:
+    """True when the exploratory profile must mark the evaluation incomplete."""
+    entries = _scan_entries(scans)
+    if entries is None or not entries:
+        return True
+    return any(getattr(scan, "available", None) is not True for scan in entries)
+
+
 class DeterministicSecurityGate:
-    """SecurityGate implementing the deterministic policy rules above."""
+    """SecurityGate implementing the deterministic policy rules above.
+
+    ``profile`` selects the security profile (see the module docstring):
+    ``strict``, ``normal`` (default, historical behavior) or ``exploratory``.
+    An unknown profile is rejected at construction. A profile can only ADD
+    blocking reasons or evidence notes; it never relaxes an allow.
+    """
+
+    def __init__(self, profile: str = "normal") -> None:
+        if profile not in GATE_PROFILES:
+            raise ValueError(
+                f"unknown gate profile {profile!r}; "
+                f"expected one of {GATE_PROFILES}"
+            )
+        self.profile = profile
 
     def evaluate(self, evidence: GateEvidence) -> GateDecision:
         inspection = getattr(evidence, "inspection", None)
@@ -210,7 +291,13 @@ class DeterministicSecurityGate:
         reasons = _inspection_reasons(inspection)
         scan_blocking, scan_notes = _scans_outcomes(scans)
         reasons.extend(scan_blocking)
-        return GateDecision(allow=not reasons, reasons=tuple(reasons + scan_notes))
+        if self.profile == "strict":
+            reasons.extend(_strict_scan_reasons(scans))
+        allow = not reasons
+        notes = list(scan_notes)
+        if self.profile == "exploratory" and _exploratory_incomplete(scans):
+            notes.append(EXPLORATORY_INCOMPLETE_MARKER)
+        return GateDecision(allow=allow, reasons=tuple(reasons + notes))
 
 
 def evaluate_gate(evidence: GateEvidence) -> GateDecision:

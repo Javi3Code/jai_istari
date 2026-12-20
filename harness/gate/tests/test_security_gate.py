@@ -504,6 +504,196 @@ class ScanBlockingTests(unittest.TestCase):
         self.assertIn("trivy", decision.reasons[2])
 
 
+class GateProfileTests(unittest.TestCase):
+    """S1 (A1): strict/normal/exploratory profiles on DeterministicSecurityGate.
+
+    normal (default) preserves the historical behavior byte-identically;
+    strict requires every scan entry to have actually run; exploratory permits
+    incomplete results but marks them as never a security validation. A profile
+    can only ADD blocking reasons or evidence notes, never relax an allow.
+    """
+
+    SKIPPED_TRIVY = ScanResult(
+        "trivy", False, True, [], "skipped: trivy database not available offline"
+    )
+
+    SECRET_FINDING = {
+        "severity": "high",
+        "category": "secret",
+        "where": "deploy/config.txt:7",
+        "message": "github-pat: Found a token",
+    }
+
+    def _scans_with_skipped_trivy(self):
+        return (
+            ScanResult("semgrep", True, True, [], "no findings"),
+            ScanResult("gitleaks", True, True, [], "no findings"),
+            self.SKIPPED_TRIVY,
+        )
+
+    # --- profile selection ---
+
+    def test_unknown_profile_is_rejected(self):
+        for bad in ("Strict", "", "permissive", None):
+            with self.subTest(profile=bad):
+                with self.assertRaises(ValueError):
+                    DeterministicSecurityGate(bad)
+
+    def test_default_profile_is_normal(self):
+        evidence = evidence_with(scans=self._scans_with_skipped_trivy())
+        self.assertEqual(
+            DeterministicSecurityGate().evaluate(evidence),
+            DeterministicSecurityGate("normal").evaluate(evidence),
+        )
+        self.assertEqual(
+            DeterministicSecurityGate().evaluate(evidence), evaluate_gate(evidence)
+        )
+
+    # --- normal preserves the current behavior byte-identically ---
+
+    def test_normal_profile_preserves_skip_behavior(self):
+        decision = DeterministicSecurityGate("normal").evaluate(
+            evidence_with(scans=self._scans_with_skipped_trivy())
+        )
+        self.assertTrue(decision.allow)
+        self.assertEqual(len(decision.reasons), 1)
+        self.assertIn("trivy", decision.reasons[0])
+        self.assertIn("not scanned", decision.reasons[0])
+
+    # --- strict ---
+
+    def test_strict_allows_fully_run_clean_scans(self):
+        decision = DeterministicSecurityGate("strict").evaluate(evidence_with())
+        self.assertTrue(decision.allow)
+        self.assertEqual(decision.reasons, ())
+
+    def test_strict_blocks_when_a_scanner_did_not_run(self):
+        decision = DeterministicSecurityGate("strict").evaluate(
+            evidence_with(scans=self._scans_with_skipped_trivy())
+        )
+        self.assertFalse(decision.allow)
+        self.assertTrue(
+            any(
+                "trivy" in reason and "not scanned" in reason
+                for reason in decision.reasons
+            ),
+            decision.reasons,
+        )
+
+    def test_strict_blocks_empty_scans(self):
+        decision = DeterministicSecurityGate("strict").evaluate(
+            evidence_with(scans=())
+        )
+        self.assertFalse(decision.allow)
+        self.assertTrue(
+            any("strict" in reason for reason in decision.reasons),
+            decision.reasons,
+        )
+
+    def test_strict_blocks_when_every_scanner_skipped(self):
+        scans = tuple(
+            ScanResult(name, False, True, [], f"skipped: {name} unavailable")
+            for name in ("semgrep", "gitleaks", "trivy")
+        )
+        decision = DeterministicSecurityGate("strict").evaluate(
+            evidence_with(scans=scans)
+        )
+        self.assertFalse(decision.allow)
+        for name in ("semgrep", "gitleaks", "trivy"):
+            self.assertTrue(
+                any(name in reason for reason in decision.reasons),
+                decision.reasons,
+            )
+
+    def test_strict_malformed_scan_evidence_still_blocks(self):
+        decision = DeterministicSecurityGate("strict").evaluate(
+            GateEvidence(
+                inspection=clean_inspection(), scans=None, dependencies={}
+            )
+        )
+        self.assertFalse(decision.allow)
+        self.assertTrue(
+            any("malformed" in reason for reason in decision.reasons),
+            decision.reasons,
+        )
+
+    # --- exploratory ---
+
+    def test_exploratory_allows_incomplete_with_explicit_marker(self):
+        decision = DeterministicSecurityGate("exploratory").evaluate(
+            evidence_with(scans=self._scans_with_skipped_trivy())
+        )
+        self.assertTrue(decision.allow)
+        self.assertTrue(
+            any(
+                "incomplete" in reason and "not a security validation" in reason
+                for reason in decision.reasons
+            ),
+            decision.reasons,
+        )
+        # The durable not-scanned note is still present alongside the marker.
+        self.assertTrue(
+            any("not scanned" in reason for reason in decision.reasons),
+            decision.reasons,
+        )
+
+    def test_exploratory_marks_empty_scans_incomplete(self):
+        decision = DeterministicSecurityGate("exploratory").evaluate(
+            evidence_with(scans=())
+        )
+        self.assertTrue(decision.allow)
+        self.assertTrue(
+            any("incomplete" in reason for reason in decision.reasons),
+            decision.reasons,
+        )
+
+    def test_exploratory_complete_clean_evidence_carries_no_marker(self):
+        decision = DeterministicSecurityGate("exploratory").evaluate(
+            evidence_with()
+        )
+        self.assertTrue(decision.allow)
+        self.assertEqual(decision.reasons, ())
+
+    # --- deny-only invariant ---
+
+    def test_no_profile_relaxes_a_deny(self):
+        evidence = evidence_with(
+            scans=(
+                ScanResult(
+                    "gitleaks", True, True, [self.SECRET_FINDING], "1 finding"
+                ),
+            )
+        )
+        for profile in ("normal", "strict", "exploratory"):
+            with self.subTest(profile=profile):
+                decision = DeterministicSecurityGate(profile).evaluate(evidence)
+                self.assertFalse(decision.allow)
+
+    def test_profile_can_only_add_reasons_never_remove_them(self):
+        cases = (
+            evidence_with(),
+            evidence_with(scans=self._scans_with_skipped_trivy()),
+            evidence_with(scans=()),
+            evidence_with(
+                inspection=clean_inspection(install_scripts=["install.sh"])
+            ),
+        )
+        for evidence in cases:
+            normal = DeterministicSecurityGate("normal").evaluate(evidence)
+            for profile in ("strict", "exploratory"):
+                with self.subTest(profile=profile):
+                    decision = DeterministicSecurityGate(profile).evaluate(evidence)
+                    # A profile never flips a deny into an allow.
+                    if not normal.allow:
+                        self.assertFalse(decision.allow)
+                    # Every normal reason is still present (additive only).
+                    for reason in normal.reasons:
+                        self.assertIn(reason, decision.reasons)
+                    # exploratory only adds notes: its allow matches normal.
+                    if profile == "exploratory":
+                        self.assertEqual(decision.allow, normal.allow)
+
+
 class AdvisoryTextNeverChangesDecisionsTests(unittest.TestCase):
     """Heuristic-style injection text in evidence never alters a verdict."""
 
