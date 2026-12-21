@@ -20,8 +20,11 @@ status_vocabulary:
   (`harness/flows/normalize_report.py`), local offline SHA-256 SBOM
   generation and verification (`istari/saruman/sbom.py`, operator CLI
   `python3 -m istari.saruman sbom|verify`) — a deterministic SHA-256 file
-  manifest, not a component or dependency SBOM, and not a CycloneDX or SPDX
-  substitute
+  manifest; plus the offline CycloneDX 1.5 component/dependency SBOM
+  (`istari/saruman/cyclonedx.py`, operator CLI
+  `python3 -m istari.saruman cyclonedx|cyclonedx-verify`), parsed offline
+  from Python ecosystem manifests (`requirements.txt`, `pyproject.toml`);
+  SPDX remains not implemented
 - denied_by_default: network beyond `api.github.com`/`codeload.github.com`
   HTTPS in acquisition phases; credentials; writes outside sandbox scratch;
   execution outside the disposable sandbox; auto-running install scripts,
@@ -34,25 +37,43 @@ status_vocabulary:
   - implemented: nine-phase pipeline, sandbox, integrity, normalization;
     local offline SHA-256 SBOM generation and verification
     (`istari/saruman/sbom.py`, CLI `python3 -m istari.saruman sbom|verify`,
-    `tests/test_istari_saruman_sbom.py`); adversarially validated sandbox
-    (validation battery `tests/test_sandbox_adversarial.py`; per-launch
-    unique Seatbelt profile with SHA-256 integrity verification before,
-    during and after launch, fail-closed on poison detection). Residual
-    boundary, stated honestly: a same-user parent-side compromise during
-    execution is not something the sandbox can prevent, and a poison
-    restored between two 10 ms polls of the integrity watcher is a
-    theoretical detection window; this is not full privilege separation
-    and the race is not claimed to be physically impossible
+    `tests/test_istari_saruman_sbom.py`); offline CycloneDX 1.5
+    component/dependency SBOM generation and verification
+    (`istari/saruman/cyclonedx.py`, CLI
+    `python3 -m istari.saruman cyclonedx|cyclonedx-verify`,
+    `tests/test_istari_saruman_cyclonedx.py`) — a manifest-derived
+    component inventory, not a resolved dependency graph; adversarially
+    validated sandbox (validation battery
+    `tests/test_sandbox_adversarial.py`; per-launch unique Seatbelt profile
+    with SHA-256 integrity hashes anchored on the execution window —
+    before launch, immediately before exec, immediately after the child
+    exits and a final read at the decision point — plus an adaptive-cadence
+    watcher (10 ms tight window, doubling up to a 250 ms cap), fail-closed
+    on any observed mismatch). Residual boundary, stated honestly: a
+    same-user parent-side compromise during execution is not something the
+    sandbox can prevent, and a poison that lands and is fully reverted
+    between two watcher polls, outside the anchored hash points, can go
+    unobserved — the undetected window is bounded by one poll interval (at
+    most 250 ms once the backoff has grown, 10 ms during the tight window);
+    this is not full privilege separation and the race is not claimed to be
+    physically impossible
+  - implemented: detection-only higher-level isolation tier registry
+    (`harness/deterministic/isolation.py`) — probes stronger tiers
+    (container, microvm) but wires no launch adapter, so requesting an
+    unavailable tier fails closed with recorded evidence; the default
+    Seatbelt path is unchanged and no new hard dependency is introduced
   - designed: `istari/saruman/provenance.py` — inert provenance gate contract,
     no cosign/Syft/GUAC wired
   - planned: gVisor default with Firecracker/Kata escalation, cosign offline
-    signature verification, SLSA, Syft SBOM, OSV-Scanner `--offline`, GUAC;
-    GRYPE offline and SLSA v1.2 details unconfirmed
+    signature verification, SLSA, Syft SBOM, SPDX SBOM, OSV-Scanner
+    `--offline`, GUAC; GRYPE offline and SLSA v1.2 details unconfirmed
 
 ## refs — code anchors
 
 - `istari/saruman/sbom.py` — the offline SHA-256 SBOM cited above.
+- `istari/saruman/cyclonedx.py` — the offline CycloneDX SBOM cited above.
 - `istari/saruman/provenance.py` — the inert provenance gate contract cited
   above.
 - `istari/saruman/__init__.py` — package entry.
-- Tests: `tests/test_istari_saruman_sbom.py`.
+- Tests: `tests/test_istari_saruman_sbom.py`,
+  `tests/test_istari_saruman_cyclonedx.py`.

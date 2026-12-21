@@ -32,13 +32,17 @@ status_vocabulary:
     `load_policy` in `istari/palantir/capabilities.py` from a JSON file that
     must live outside the repository working tree (fail-closed inside it
     unless `allow_in_repo=True` is set explicitly), optionally binding an
-    `approval_validator` at load time; the harness consumes the policy
-    through `ctx.capability_policy` (`harness/deterministic/adapters.py`,
-    `_capability_outcome`, deny-only and fail closed). No production path
-    constructs such a context today — only tests do. Activation is an
-    operator decision; the harness never loads policy files itself, and
-    auto-loading would violate the repository invariant that capability
-    grants live outside agent-writable configuration
+    `approval_validator` at load time. The harness consumes the policy at
+    two deny-only, fail-closed points: the pipeline entry point
+    (`harness/deterministic/pipeline.py`, `Pipeline.run` accepts
+    `capability_policy`/`capability_request`, evaluates them through
+    `harness/gate/capability_check.py` and records the governance outcome
+    in evidence) and the Gandalf adapter (`harness/deterministic/adapters.py`,
+    `_capability_outcome`). No shipped caller supplies a policy by default:
+    governance is recorded inactive in evidence unless the operator supplies
+    one. Activation is an operator decision; the harness never loads policy
+    files itself, and auto-loading would violate the repository invariant
+    that capability grants live outside agent-writable configuration
 
 ## refs — code anchors
 
