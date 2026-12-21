@@ -10,9 +10,9 @@ and evidence-backed verdicts.
 
 | Release | Date | One-liner |
 | --- | --- | --- |
-| [Unreleased](#unreleased) | 2026-12-15 to 2026-12-20 | The founding body of work: zero-trust architecture, trust gate, nine-phase pipeline, sandbox, wizard capabilities, and release tooling. |
+| [1.0.0](#100---2026-12-22) | 2026-12-22 | The founding body of work: zero-trust architecture, trust gate, nine-phase pipeline, sandbox, wizard capabilities, and release tooling. |
 
-## [Unreleased]
+## [1.0.0] - 2026-12-22
 
 The entire history of the repository so far: from the first operating contract to a complete
 zero-trust agent system with a deterministic trust gate, a nine-phase repository-acquisition
@@ -59,6 +59,8 @@ release workflow.
 - **SBOM and fetch safety** — redirects are refused, a findings budget is enforced, and SBOM traversal fails closed (`9829cb0`); CycloneDX advisory fixes are completed (`07d0a3c`).
 - **Scanner report safety** — report normalization stays Python 3.11 compatible (`22a4381`), normalization redaction and output safety are hardened (`c31adaa`), the govulncheck binary is resolved explicitly with bounded parsing (`a2e5b6e`), remaining advisory findings are closed (`1c45a8f`), and fake secret fixtures are built from adjacent literals (`b849148`).
 - **Subagent and scheduler contracts** — only supported subagent frontmatter keys are used (`7177838`), and scheduler state decode, plan write, and exit-code reporting are hardened (`ef8fa11`).
+- **Launcher-death and PYTHONPATH corrections** — the launcher-death misclassification is corrected and PYTHONPATH pass-through is fixed across the sandbox and scanner processes (RDD R4 correction) (`7659e37`).
+- **Fail-closed launched-status** — the final launched-status write is mandatory with one retry, then reserved exit 79 without exec; the outcomes-only escape hatch is removed and the baseline fail-closed path is restored for non-final protocol states (RDD R3/R4 correction) (`19bff21`).
 
 ### Docs
 
@@ -67,6 +69,9 @@ release workflow.
 - **Test baselines and unittest commands** — the observed unittest baselines are recorded as evidence (`b9a4dd4`, `0864f34`) and the unittest commands are documented (`cce7512`).
 - **Honest boundaries** — the audit backlog A1–A4 is reflected in the canon manifest and README (`3bf24e5`), sandbox residual, capability activation, and SBOM scope are stated (`43a2f55`), the saruman sandbox clause is synced with the shipped per-launch profile integrity (`f81b49a`), and operator profile and install guidance are synced with the audit fixes (`bed0b2b`).
 - **Security guidance and plans** — primary-source security guidance is recorded (`6340835`), current Gandalf functionality is defined (`7e5dede`), the zero-trust security extension and defense/authorized-attack tooling are planned (`a5c01e7`, `418f433`), and the canonical Istari trust boundary is recorded for installed subagents (`a71e18b`).
+- **Changelog created** — the initial changelog is assembled from the full git history, from the first operating contract to the tag-triggered release workflow (`a04648a`).
+- **Wizard capability canon relocated** — the wizard capability canon is split into per-wizard `istari/<wizard>/capabilities.md` files with code anchors behind a thin `istari/CAPABILITIES.md` canon, and the agent briefs move to `agents/briefs/` with an index (`6693621`).
+- **Capability status truth synced** — the Radagast, Saruman, and Palantir capability manifests are aligned with the merged audit-4 code: implemented interval scheduler and CycloneDX 1.5 SBOM, execution-window-anchored sandbox residual, and the two deny-only governance consumption points (`d998f85`).
 
 ### Tests
 
@@ -75,4 +80,4 @@ release workflow.
 
 ---
 
-*Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html). This repository has no version tags yet; all merged work is listed under [Unreleased](#unreleased).*
+*Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html). All merged work is listed under [1.0.0](#100---2026-12-22).*
