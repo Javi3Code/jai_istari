@@ -648,6 +648,72 @@ class TestLimitPolicy(SandboxFixture):
                 apply_limits(SandboxLimits(cpu_seconds=-1))
         setrlimit.assert_not_called()
 
+    def test_negative_asymmetric_pairs_are_refused_before_setrlimit(self):
+        # Boundary of the same deterministic refusal: a negative value on
+        # EITHER side of the (soft, hard) pair is refused before setrlimit —
+        # the check covers the pair, not soft alone.
+        from harness.deterministic import rlaunch
+
+        for pair in ({"soft": -1, "hard": 100}, {"soft": 100, "hard": -1}):
+            with self.subTest(pair=pair):
+                spec = {
+                    "limits": {"cpu": dict(pair)},
+                    "mandatory": ["cpu"],
+                }
+                with mock.patch.object(
+                    rlaunch.resource, "setrlimit", return_value=None
+                ) as setrlimit:
+                    outcomes, refused = rlaunch.apply_limits(spec)
+                self.assertEqual(refused, ["cpu"])
+                self.assertIs(outcomes["cpu"]["applied"], False)
+                self.assertEqual(outcomes["cpu"]["status"], "NOT applied")
+                self.assertIn("error", outcomes["cpu"])
+                self.assertIn("negative", outcomes["cpu"]["error"])
+                # The negative value never reached the kernel.
+                setrlimit.assert_not_called()
+
+    def test_huge_non_negative_value_is_passed_to_setrlimit(self):
+        # The refusal is for negative values only: a huge NON-NEGATIVE value
+        # is delegated to the kernel unchanged — no clamping, no rejection.
+        from harness.deterministic import rlaunch
+
+        huge = 2 ** 62
+        spec = {
+            "limits": {"cpu": {"soft": huge, "hard": huge}},
+            "mandatory": ["cpu"],
+        }
+        with mock.patch.object(
+            rlaunch.resource, "setrlimit", return_value=None
+        ) as setrlimit:
+            outcomes, refused = rlaunch.apply_limits(spec)
+        self.assertEqual(refused, [])
+        self.assertIs(outcomes["cpu"]["applied"], True)
+        self.assertEqual(outcomes["cpu"]["status"], "applied")
+        setrlimit.assert_called_once_with(
+            rlaunch.resource.RLIMIT_CPU, (huge, huge)
+        )
+
+    def test_apply_limits_negative_optional_value_is_recorded_without_raising(self):
+        # R3 advisory (in-process non-mandatory negative path): the in-process
+        # applier refuses a negative value deterministically like the launcher,
+        # and for an OPTIONAL non-strict limit the ValueError is caught and
+        # the limit is recorded as NOT applied — without raising and without
+        # ever calling setrlimit.
+        with mock.patch(
+            "harness.deterministic.sandbox.resource.setrlimit",
+            return_value=None,
+        ) as setrlimit:
+            outcomes = apply_limits(SandboxLimits(address_space_bytes=-1))
+        self.assertIs(outcomes["address_space"]["applied"], False)
+        self.assertEqual(outcomes["address_space"]["status"], "NOT applied")
+        self.assertIn("error", outcomes["address_space"])
+        self.assertIn("negative", outcomes["address_space"]["error"])
+        # The negative value never reached the kernel; the other limits did.
+        for call in setrlimit.call_args_list:
+            self.assertGreaterEqual(call.args[1][0], 0)
+        for name in ("cpu", "file_size", "nproc"):
+            self.assertIs(outcomes[name]["applied"], True)
+
     @unittest.skipUnless(sys.platform == "darwin", "Seatbelt sandbox is macOS-only")
     def test_sandbox_run_refuses_launch_when_mandatory_limit_refused(self):
         # A3/S5: the launcher applies the limits in the child's own process;
