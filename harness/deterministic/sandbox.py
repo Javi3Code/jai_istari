@@ -495,6 +495,18 @@ def apply_limits(
         try:
             _soft, hard = resource.getrlimit(limit)
             target = value if hard == resource.RLIM_INFINITY else min(value, hard)
+            if target < 0:
+                # Same deterministic refusal as the launcher (see
+                # rlaunch.apply_limits): CPython only rejects negative rlimit
+                # values at the API level from 3.13 on; earlier versions pass
+                # them to the kernel, which on macOS accepts them (effectively
+                # no limit) — a fail-open gap for a mandatory limit (CI run
+                # 50930525829). Fail closed on every Python version, before
+                # setrlimit.
+                raise ValueError(
+                    f"negative limit value ({target}): rlimit values must "
+                    "be non-negative"
+                )
             resource.setrlimit(limit, (target, target))
         except (OSError, ValueError) as exc:
             if strict or mandatory:

@@ -176,10 +176,14 @@ def parse_spec(raw: str) -> dict:
                 raise SpecError(
                     f"limit {name!r} '{key}' must be an integer, got {item!r}"
                 )
-            # Negative values are NOT rejected here: they reach setrlimit and
-            # are recorded as a limit refusal exactly as the preexec hook
-            # recorded them (a mandatory negative value fails the launch
-            # closed with the kernel's own error in the evidence).
+            # Negative values are NOT rejected here as a spec error: they
+            # reach apply_limits, which refuses them deterministically
+            # BEFORE setrlimit (a mandatory negative value fails the launch
+            # closed with the refusal recorded in the evidence). The refusal
+            # must not depend on the interpreter: CPython only rejects
+            # negative rlimit values at the API level from 3.13 on, and
+            # earlier versions pass them to the kernel, which on macOS
+            # accepts them (effectively no limit) — CI run 50930525829.
     mandatory = spec.get("mandatory")
     if not isinstance(mandatory, list) or any(
         not isinstance(item, str) for item in mandatory
@@ -245,6 +249,20 @@ def apply_limits(spec: dict) -> tuple[dict, list[str]]:
             continue
         soft, hard = value["soft"], value["hard"]
         try:
+            if soft < 0 or hard < 0:
+                # A negative rlimit value is not a valid limit. Refuse it
+                # HERE, deterministically, before setrlimit: CPython only
+                # rejects negative values at the API level from 3.13 on
+                # (ValueError "Cannot convert negative int"); earlier
+                # versions pass them to the kernel, which on macOS accepts
+                # them (effectively no limit) — a fail-open gap for a
+                # mandatory limit (CI run 50930525829). The refusal keeps
+                # the same evidence shape as a kernel refusal, so the
+                # parents classify it identically on every Python version.
+                raise ValueError(
+                    f"negative limit value ({soft}, {hard}): rlimit values "
+                    "must be non-negative"
+                )
             resource.setrlimit(constant, (soft, hard))
         except (OSError, ValueError) as exc:
             outcomes[name] = {

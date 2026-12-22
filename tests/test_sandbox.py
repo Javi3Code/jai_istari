@@ -245,7 +245,22 @@ class TestSandboxReadRootResolution(SandboxFixture):
     def test_failed_resolution_falls_back_with_reason_in_policy_and_evidence(self):
         from harness.deterministic import sandbox as sandbox_module
 
-        with mock.patch.object(
+        # Hermetic (CI run 50930525829): the otool inspection path is taken
+        # only when the base prefix is a Homebrew Cellar formula tree —
+        # resolve_runtime_read_roots reports not-applicable otherwise (e.g.
+        # the CI runner's hostedtoolcache Python, which has no Cellar
+        # component), so the _otool_dependencies patch would never fire.
+        # Pin the base prefix to a synthetic Cellar layout, exactly as the
+        # harness suite's TestSandboxRuntimeReadRoots does, so the
+        # "otool fails -> fallback with reason" contract is exercised on
+        # ANY host and Python version.
+        synthetic_base = (
+            "/opt/homebrew/Cellar/python@3.9/3.9.18/Frameworks/"
+            "Python.framework/Versions/3.9"
+        )
+        with mock.patch(
+            "harness.deterministic.sandbox.sys.base_prefix", synthetic_base
+        ), mock.patch.object(
             sandbox_module,
             "_otool_dependencies",
             side_effect=OSError("otool not found"),
@@ -569,12 +584,79 @@ class TestLimitPolicy(SandboxFixture):
         for name in ("cpu", "file_size", "nproc"):
             self.assertIs(outcomes[name]["applied"], True)
 
+    def test_negative_mandatory_limit_is_refused_before_setrlimit(self):
+        # Hermetic (CI run 50930525829): CPython only rejects negative rlimit
+        # values at the API level from 3.13 on (ValueError "Cannot convert
+        # negative int"); Python 3.12 and earlier pass them to the kernel,
+        # which on macOS accepts them (effectively no limit) — the fail-open
+        # gap this test pins. Simulate that kernel behaviour by letting
+        # setrlimit succeed, and assert the launcher refuses a negative
+        # MANDATORY value deterministically, WITHOUT calling setrlimit at
+        # all — the refusal is the launcher's own on every Python version.
+        from harness.deterministic import rlaunch
+
+        spec = {
+            "limits": {
+                "cpu": {"soft": -1, "hard": -1},
+                "address_space": {"soft": 1024, "hard": 1024},
+            },
+            "mandatory": ["cpu"],
+        }
+        with mock.patch.object(
+            rlaunch.resource, "setrlimit", return_value=None
+        ) as setrlimit:
+            outcomes, refused = rlaunch.apply_limits(spec)
+        self.assertEqual(refused, ["cpu"])
+        self.assertIs(outcomes["cpu"]["applied"], False)
+        self.assertEqual(outcomes["cpu"]["status"], "NOT applied")
+        self.assertIn("error", outcomes["cpu"])
+        self.assertIn("negative", outcomes["cpu"]["error"])
+        # The negative value never reached the kernel.
+        for call in setrlimit.call_args_list:
+            self.assertGreaterEqual(call.args[1][0], 0)
+
+    def test_negative_optional_limit_is_recorded_not_applied_without_setrlimit(self):
+        # Same hermetic simulation as the mandatory case: a negative OPTIONAL
+        # value is recorded as NOT applied (the scanner-bridge contract) and
+        # never blocks — and never reaches setrlimit either.
+        from harness.deterministic import rlaunch
+
+        spec = {
+            "limits": {"address_space": {"soft": -1, "hard": -1}},
+            "mandatory": [],
+        }
+        with mock.patch.object(
+            rlaunch.resource, "setrlimit", return_value=None
+        ) as setrlimit:
+            outcomes, refused = rlaunch.apply_limits(spec)
+        self.assertEqual(refused, [])
+        self.assertIs(outcomes["address_space"]["applied"], False)
+        self.assertEqual(outcomes["address_space"]["status"], "NOT applied")
+        self.assertIn("error", outcomes["address_space"])
+        setrlimit.assert_not_called()
+
+    def test_apply_limits_negative_mandatory_value_fails_closed_without_setrlimit(self):
+        # The in-process applier has the same contract as the launcher: with
+        # a kernel that accepts negative values (Python 3.12 on macOS), a
+        # negative MANDATORY value still fails closed WITHOUT ever calling
+        # setrlimit with it.
+        with mock.patch(
+            "harness.deterministic.sandbox.resource.setrlimit",
+            return_value=None,
+        ) as setrlimit:
+            with self.assertRaises(SandboxError):
+                apply_limits(SandboxLimits(cpu_seconds=-1))
+        setrlimit.assert_not_called()
+
     @unittest.skipUnless(sys.platform == "darwin", "Seatbelt sandbox is macOS-only")
     def test_sandbox_run_refuses_launch_when_mandatory_limit_refused(self):
         # A3/S5: the launcher applies the limits in the child's own process;
-        # a mandatory limit the kernel refuses (here: a negative CPU limit,
-        # which setrlimit rejects with its own error) fails the launch closed
-        # BEFORE the child starts — the child never runs.
+        # a mandatory limit the kernel refuses (here: a negative CPU limit)
+        # fails the launch closed BEFORE the child starts — the child never
+        # runs. The refusal is deterministic on every Python version: the
+        # launcher rejects a negative mandatory value itself, before
+        # setrlimit (CI run 50930525829: Python 3.12 passed negative values
+        # to the macOS kernel, which accepted them — fail open).
         sandbox = self.make_sandbox(limits=SandboxLimits(cpu_seconds=-1))
         marker = sandbox.work / "child-ran.txt"
         script = f"open({str(marker)!r}, 'w').write('x')"
