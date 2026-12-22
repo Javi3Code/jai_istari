@@ -50,6 +50,7 @@ release workflow.
 - **Shared evidence contract** — the gate evidence contract and scanner test doubles are shared across modules (`9c3fa1e`); report merging is derived from one scanner list (`4ce685c`); a stale report allowlist snapshot and an unreachable argv guard are removed (`03485c7`, `c0cc084`).
 - **License** — MITNC-1.0 is added from sibling repositories (`11acddd`), then Apache 2.0-NC is adopted with third-party notices (`b31dc59`, `bebc678`).
 - **Repository hygiene and public release preparation** — an initial .gitignore for local material (`06de4aa`) and READMEs prepared for a public release with no local material (`32037d7`).
+- **Release workflow on macOS runners** — the release workflow runs on `macos-latest` because the Seatbelt sandbox is macOS-only by design and the package suite cannot construct Sandbox on `ubuntu-latest` (16 errors in run 50929872170); the checksum asset uses the macOS-standard `shasum -a 256` (`7b6a2f8`).
 
 ### Fixed
 
@@ -61,6 +62,7 @@ release workflow.
 - **Subagent and scheduler contracts** — only supported subagent frontmatter keys are used (`7177838`), and scheduler state decode, plan write, and exit-code reporting are hardened (`ef8fa11`).
 - **Launcher-death and PYTHONPATH corrections** — the launcher-death misclassification is corrected and PYTHONPATH pass-through is fixed across the sandbox and scanner processes (RDD R4 correction) (`7659e37`).
 - **Fail-closed launched-status** — the final launched-status write is mandatory with one retry, then reserved exit 79 without exec; the outcomes-only escape hatch is removed and the baseline fail-closed path is restored for non-final protocol states (RDD R3/R4 correction) (`19bff21`).
+- **Negative-rlimit refusal** — negative rlimit values are refused deterministically before setrlimit at both enforcement points (`rlaunch.apply_limits`, `sandbox.apply_limits`); CPython below 3.13 passed negatives to the macOS kernel, which accepted them, so mandatory limits failed open (CI run 50930525829); the refusal evidence shape and the exit-97 refused protocol are unchanged (`ea492e3`).
 
 ### Docs
 
@@ -72,11 +74,13 @@ release workflow.
 - **Changelog created** — the initial changelog is assembled from the full git history, from the first operating contract to the tag-triggered release workflow (`a04648a`).
 - **Wizard capability canon relocated** — the wizard capability canon is split into per-wizard `istari/<wizard>/capabilities.md` files with code anchors behind a thin `istari/CAPABILITIES.md` canon, and the agent briefs move to `agents/briefs/` with an index (`6693621`).
 - **Capability status truth synced** — the Radagast, Saruman, and Palantir capability manifests are aligned with the merged audit-4 code: implemented interval scheduler and CycloneDX 1.5 SBOM, execution-window-anchored sandbox residual, and the two deny-only governance consumption points (`d998f85`).
+- **1.0.0 release section cut** — the changelog's Unreleased section is renamed to 1.0.0 and folds in the commits that landed after the changelog was created, reaching full-history coverage (`13aff12`).
 
 ### Tests
 
 - **Adversarial batteries** — a local injection regression suite (`0646aa2`), a prompt-injection corpus over an untrusted wrapper (`0ffc12a`), an amplified Gandalf battery with hostile fixtures and forged-result invariants (`a5df0ec`), and an adversarial sandbox escape battery (`1b5b544`).
 - **Invariant pins** — skipped scanners are pinned as never clean (`ff85342`), the integrity chain and designed connector inertness are pinned (`4af1854`), wizard status consistency is guarded (`ee31f8a`), and the Tolkien rename contracts are pinned (`a352c4d`).
+- **Negative-rlimit refusal boundary cases** — three regression tests pin the fail-closed fix: asymmetric negative (soft, hard) pairs are refused before setrlimit, huge non-negative values are delegated to the kernel unchanged, and an in-process non-mandatory negative is recorded as NOT applied without raising (`2c5b90e`).
 
 ---
 
