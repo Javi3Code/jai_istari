@@ -10,7 +10,38 @@ and evidence-backed verdicts.
 
 | Release | Date | One-liner |
 | --- | --- | --- |
+| [Unreleased](#unreleased) | — | The audit absorption wave: capability governance exposed at the CLI entry points, its resolver deduplicated and hardened, and the secondary docs aligned with the implemented state. |
 | [1.0.0](#100---2026-12-22) | 2026-12-22 | The founding body of work: zero-trust architecture, trust gate, nine-phase pipeline, sandbox, wizard capabilities, and release tooling. |
+
+## [Unreleased]
+
+The audit absorption wave: capability governance is exposed at the CLI entry points, its
+resolver is deduplicated and hardened, and the secondary docs are aligned with the implemented
+state.
+
+> **Highlight** — the fail-closed capability governance is now exposed at the public CLI entry
+> points: an operator-supplied policy outside the repository tree gates the run before any
+> phase, a policy without a request denies fail closed, and no policy is ever loaded
+> automatically (`cdc63cf`, `bbd206f`).
+
+### Added
+
+- **CLI capability governance** — the fail-closed capability policy is now exposed at the public entry points (`harness.deterministic` CLI and `run_evaluation()`): governance acts before any phase, and no policy is ever loaded automatically (`cdc63cf`).
+
+### Changed
+
+- **Governance resolver deduplicated and hardened** — the fail-closed resolver moves to `harness/deterministic/capability_governance.py`, shared by both CLIs so a deny-rule change can never be applied one-sided; policy-load failures and empty request values become exit-2 usage errors, and the approval token is scrubbed from the recorded command line (`bbd206f`).
+
+### Docs
+
+- **Secondary docs aligned with the implemented state** — the README, `istari/README.md`, the Saruman capability doc and this changelog now match the canon: palantir/silmaril package rows, adaptive watcher cadence, both SBOM modules and the non-transactional-snapshot limitation (`b34cd10`).
+- **Audit absorption records tracked** — the external audit #6 and #7 absorption records are tracked on main (`f0f566e`, `0f9caef`).
+
+### Tests
+
+- **Capability governance coverage** — 30 end-to-end tests exercise governance through the public CLI and flow interface (`cdc63cf`), and 15 resolver hardening tests bring the module to 45 (`bbd206f`); the full suites pass (tests/ 469, harness/ 649, 1 skipped).
+
+---
 
 ## [1.0.0] - 2026-12-22
 
