@@ -9,6 +9,15 @@ write. Project/workspace config may narrow permissions but never widen them.
 This module only decides. It performs no execution side effects: no
 subprocesses, no network, no filesystem writes. ``evaluate`` returns a
 :class:`Decision`; acting on it is the caller's responsibility.
+
+When a :class:`~istari.bombadil.domain_root.DomainRoot` is configured on a
+policy, the deny-only Bombadil standing-grant check composes on top of the
+policy decision: a capability request that widens beyond the declared
+standing grants adds a blocking reason and denies at this policy layer,
+while an in-domain request adds nothing. The check can only ADD blocking;
+it never relaxes an allow and never carries an allow/deny verdict of its
+own — the deterministic gate stays the only allow/deny authority. With no
+root configured, decisions are exactly the policy decisions.
 """
 
 from __future__ import annotations
@@ -21,6 +30,12 @@ from enum import IntEnum
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
+
+from istari.bombadil.domain_root import (
+    DomainRoot,
+    DomainRootError,
+    evaluate_grant_request,
+)
 
 __all__ = [
     "Capability",
@@ -288,7 +303,9 @@ def narrow(
     ``config`` maps wizard names to the tool names the project/workspace
     config allows. The result keeps only grants present in both sources;
     it never adds a grant, never raises a risk level, and never clears an
-    approval requirement. Wizards absent from the config lose all grants.
+    approval requirement. A configured standing-grant check is carried over
+    unchanged: narrowing never drops a deny-only constraint. Wizards absent
+    from the config lose all grants.
     """
     if not isinstance(config, Mapping):
         raise CapabilityPolicyError("narrowing config must be a mapping")
@@ -319,7 +336,11 @@ def narrow(
         grants[wizard] = tuple(
             grant for grant in existing if grant.name in allowed
         )
-    return CapabilityPolicy(grants, approval_validator=policy.approval_validator)
+    return CapabilityPolicy(
+        grants,
+        approval_validator=policy.approval_validator,
+        domain_root=policy.domain_root,
+    )
 
 
 @dataclass(frozen=True)
@@ -333,10 +354,21 @@ class CapabilityPolicy:
     action: ``validator(token, wizard, tool) -> bool``. When no validator is
     bound, an approval-required grant is denied even with a token: the
     policy fails closed instead of trusting an unverified token.
+
+    When ``domain_root`` is configured, the deny-only Bombadil
+    standing-grant check (``istari/bombadil/domain_root.py``) composes on
+    top of every decision: the request's ``resource`` is the domain and its
+    ``tool`` the capability. A request that widens beyond the declared
+    standing grants is denied at this policy layer; an in-domain request
+    adds nothing; a request with no resource domain fails closed. The check
+    can only ADD blocking — it never relaxes an allow and never carries an
+    allow/deny verdict of its own. The root is inert and pure: it is never
+    mutated and never widens.
     """
 
     wizards: Mapping[str, Sequence[Capability]] = field(default_factory=dict)
     approval_validator: Callable[[str, str, str], bool] | None = None
+    domain_root: DomainRoot | None = None
 
     def grants(self, wizard: str) -> tuple[Capability, ...]:
         """Return the grants for ``wizard`` (empty when unknown)."""
@@ -359,7 +391,26 @@ class CapabilityPolicy:
 
         Pure decision. When ``resource`` is given it must match the grant's
         ``resource_pattern``; a grant with an empty pattern fails closed.
+
+        When a ``domain_root`` is configured, the deny-only standing-grant
+        check composes on top: a widening request denies at this policy
+        layer, an in-domain request adds nothing, and an already-denied
+        decision is never relaxed. With no root configured the decision is
+        exactly the policy decision.
         """
+        decision = self._evaluate_policy(wizard, tool, approval_token, resource)
+        if self.domain_root is None:
+            return decision
+        return self._apply_standing_grant_check(decision, tool, resource)
+
+    def _evaluate_policy(
+        self,
+        wizard: str,
+        tool: str,
+        approval_token: str | None,
+        resource: str | None,
+    ) -> Decision:
+        """The per-wizard allowlist decision, before any grant check."""
         if wizard not in self.wizards:
             return Decision(
                 allowed=False, reason=f"unknown wizard: {wizard}"
@@ -427,3 +478,45 @@ class CapabilityPolicy:
                     ),
                 )
         return Decision(allowed=True, reason="granted")
+
+    def _apply_standing_grant_check(
+        self, decision: Decision, tool: str, resource: object
+    ) -> Decision:
+        """Deny-only composition of the Bombadil standing-grant check.
+
+        Can only ADD blocking: an already-denied decision is returned
+        unchanged, an in-domain allowed decision is returned unchanged, and
+        only a widening (or unverifiable) request becomes a denial. Never
+        mutates the root and never carries an allow verdict of its own.
+        """
+        if not decision.allowed:
+            # Already blocked: the check can only add blocking, never relax.
+            return decision
+        if not isinstance(resource, str) or not resource.strip():
+            # No domain to check against: fail closed.
+            return Decision(
+                allowed=False,
+                reason=(
+                    "standing grant check: request carries no resource "
+                    "domain; denying fail closed"
+                ),
+            )
+        try:
+            result = evaluate_grant_request(self.domain_root, resource, tool)
+        except DomainRootError as exc:
+            # Malformed root or hostile domain shape: fail closed.
+            return Decision(
+                allowed=False,
+                reason=f"standing grant check failed closed: {exc}",
+            )
+        if result["widens"]:
+            return Decision(
+                allowed=False,
+                reason=(
+                    f"standing grant check: capability {tool!r} on domain "
+                    f"{resource!r} widens beyond the declared standing "
+                    "grants; human authorization required"
+                ),
+            )
+        # In-domain request: the grant check adds nothing.
+        return decision
