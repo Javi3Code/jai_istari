@@ -24,11 +24,13 @@ import json
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
 from istari.saruman import sbom as sbom_module
 from istari.saruman.provenance import (
+    MAX_VERIFIER_OUTPUT_CHARS,
     VERIFIER_TOOLS,
     Artifact,
     ProvenanceError,
@@ -334,6 +336,78 @@ class RunVerifierTests(TempDirTestCase):
             run_verifier("cosign verify")
         with self.assertRaises(ProvenanceError):
             run_verifier(None)
+
+    def test_timeout_keeps_partial_output(self):
+        # Advisory (B4): timeout partial output must not be discarded.
+        script = self.write_fake_verifier(
+            "fake-slow-partial",
+            '#!/bin/sh\necho "partial-output"\nsleep 30\n',
+        )
+        grant = VerifierGrant(
+            tool="cosign", command=(str(script),), timeout_seconds=0.5
+        )
+        result = run_verifier(grant)
+        self.assertEqual(result["status"], "timeout")
+        self.assertEqual(result["reasons"], ["verifier_timeout:cosign"])
+        self.assertIn("partial-output", result["stdout"])
+
+    def _process_gone(self, pid):
+        # True when the process no longer runs: gone, or a zombie awaiting
+        # reaping (a killed process is never running).
+        out = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "state="],
+            capture_output=True,
+            text=True,
+        )
+        state = out.stdout.strip()
+        return out.returncode != 0 or state.startswith("Z")
+
+    def test_timeout_kills_whole_process_group(self):
+        # Advisory (B4): timeout must kill the process group, not only the
+        # direct child. The fake verifier backgrounds a long-lived grandchild
+        # and records its pid; after the timeout the grandchild must be dead.
+        pidfile = self.tmp / "grandchild.pid"
+        script = self.write_fake_verifier(
+            "fake-grouper",
+            '#!/bin/sh\n' + f'echo "partial-output"\n'
+            f"sleep 30 &\n"
+            f'echo $! > "{pidfile}"\n'
+            "sleep 30\n",
+        )
+        grant = VerifierGrant(
+            tool="cosign", command=(str(script),), timeout_seconds=0.5
+        )
+        result = run_verifier(grant)
+        self.assertEqual(result["status"], "timeout")
+        self.assertTrue(pidfile.is_file(), "verifier never recorded its child")
+        grandchild_pid = int(pidfile.read_text().strip())
+        deadline = time.monotonic() + 10.0
+        gone = False
+        while time.monotonic() < deadline:
+            if self._process_gone(grandchild_pid):
+                gone = True
+                break
+            time.sleep(0.1)
+        self.assertTrue(
+            gone,
+            f"grandchild pid {grandchild_pid} still running after timeout: "
+            "the process group was not killed",
+        )
+
+    def test_output_capture_is_bounded(self):
+        # Advisory (B4): verifier output capture must be bounded.
+        script = self.write_fake_verifier(
+            "fake-chatty",
+            "#!/bin/sh\nhead -c 2097152 /dev/zero | tr '\\\\0' 'x'\n",
+        )
+        grant = VerifierGrant(tool="cosign", command=(str(script),))
+        result = run_verifier(grant)
+        self.assertEqual(result["status"], "ok")
+        self.assertLessEqual(
+            len(result["stdout"]), MAX_VERIFIER_OUTPUT_CHARS
+        )
+        self.assertTrue(result["stdout_truncated"])
+        self.assertFalse(result["stderr_truncated"])
 
 
 # ---------------------------------------------------------------------------
@@ -641,6 +715,59 @@ class VerifyProvenanceTests(TempDirTestCase):
             attestation_path=self.attestation_path,
         )
         self.assertEqual(first, second)
+
+    def test_aggregate_deadline_bounds_sequential_grants(self):
+        # Advisory (B4): sequential grants have no aggregate deadline. With
+        # a tight aggregate deadline the first grant is capped and the
+        # second must never run: it is reported deadline_exceeded, never
+        # silently passed.
+        marker = self.tmp / "second-ran"
+        slow = self.write_fake_verifier(
+            "fake-slow", "#!/bin/sh\nsleep 30\n"
+        )
+        second = self.write_fake_verifier(
+            "fake-second",
+            '#!/bin/sh\necho ran > "' + str(marker) + '"\n',
+        )
+        grants = [
+            VerifierGrant(tool="cosign", command=(str(slow),), timeout_seconds=30),
+            VerifierGrant(tool="syft", command=(str(second),), timeout_seconds=30),
+        ]
+        started = time.monotonic()
+        decision = verify_provenance(
+            make_record(), grants=grants, verifier_deadline_seconds=0.5
+        )
+        elapsed = time.monotonic() - started
+        self.assertFalse(decision["allowed"])
+        self.assertLess(
+            elapsed, 5.0,
+            f"aggregate deadline not enforced: elapsed {elapsed:.1f}s",
+        )
+        results = decision["checks"]["verifiers"]
+        self.assertEqual(results[0]["status"], "timeout")
+        self.assertEqual(results[1]["status"], "deadline_exceeded")
+        self.assertEqual(
+            results[1]["reasons"], ["verifier_deadline_exceeded:syft"]
+        )
+        self.assertFalse(marker.exists(), "second grant ran past the deadline")
+
+    def test_invalid_verifier_deadline_rejected(self):
+        with self.assertRaises(ProvenanceError):
+            verify_provenance(
+                make_record(), verifier_deadline_seconds=0
+            )
+        with self.assertRaises(ProvenanceError):
+            verify_provenance(
+                make_record(), verifier_deadline_seconds=-1
+            )
+        with self.assertRaises(ProvenanceError):
+            verify_provenance(
+                make_record(), verifier_deadline_seconds="fast"
+            )
+        with self.assertRaises(ProvenanceError):
+            verify_provenance(
+                make_record(), verifier_deadline_seconds=True
+            )
 
 
 # ---------------------------------------------------------------------------

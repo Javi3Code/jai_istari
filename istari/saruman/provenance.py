@@ -15,7 +15,11 @@ implements two verification layers and composes them deny-only:
   :class:`VerifierGrant` supplied by the operator, carrying the tool path
   and full command. This module never installs, downloads or auto-runs
   anything; a missing or unavailable tool is reported as unavailable and
-  never silently passes (fail-closed).
+  never silently passes (fail-closed). Granted commands run in their own
+  process group, so a timeout kills the whole group and not only the
+  direct child; partial output produced before a timeout is preserved;
+  captured output is bounded per stream; and sequential grants share one
+  aggregate deadline (:func:`verify_provenance`).
 
 Composition is deny-only: :func:`verify_provenance` only ever adds
 blocking reasons — no check can relax another check's reasons, and
@@ -38,10 +42,15 @@ Boundaries, stated honestly:
 
 from __future__ import annotations
 
+import dataclasses
 import json
+import os
 import re
 import shutil
+import signal
 import subprocess
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -54,6 +63,8 @@ __all__ = [
     "ProvenanceRecord",
     "VerifierGrant",
     "VERIFIER_TOOLS",
+    "MAX_VERIFIER_OUTPUT_CHARS",
+    "DEFAULT_VERIFIER_DEADLINE_SECONDS",
     "evaluate_provenance",
     "verify_digests",
     "verify_attestation",
@@ -74,6 +85,23 @@ MIN_ALLOWED_SLSA_LEVEL = 1
 #: explicitly grants an invocation via :class:`VerifierGrant`. Nothing in
 #: this module installs, downloads or auto-runs any of them.
 VERIFIER_TOOLS = ("cosign", "syft", "slsa-verifier", "guac")
+
+#: Upper bound on the characters captured per verifier output stream
+#: (stdout and stderr separately). Output beyond the bound is discarded
+#: and the result reports the stream as truncated; capture is never
+#: unbounded.
+MAX_VERIFIER_OUTPUT_CHARS = 1 << 20
+
+#: Default aggregate deadline (seconds) for the whole sequential verifier
+#: phase of :func:`verify_provenance`. Each granted command is additionally
+#: capped by its own :attr:`VerifierGrant.timeout_seconds`; when the
+#: aggregate deadline is exhausted, remaining grants are reported as
+#: ``deadline_exceeded`` with blocking reasons and never run.
+DEFAULT_VERIFIER_DEADLINE_SECONDS = 600.0
+
+# Grace period (seconds) allowed for reader threads to drain after the
+# verifier process group has been terminated on timeout.
+_TERMINATE_GRACE_SECONDS = 5.0
 
 # in-toto statement types accepted for offline attestation parsing.
 _IN_TOTO_STATEMENT_TYPES = frozenset(
@@ -230,6 +258,61 @@ def evaluate_provenance(record: ProvenanceRecord) -> dict[str, Any]:
     }
 
 
+def _read_bounded(stream, cap: int) -> tuple[str, bool]:
+    """Read a text pipe up to ``cap`` characters.
+
+    Returns ``(text, truncated)``. Once the bound is reached the stream is
+    still drained to EOF (discarding the excess) so the child process is
+    never blocked on a full pipe; only the captured text is bounded.
+    """
+    chunks: list[str] = []
+    total = 0
+    truncated = False
+    while True:
+        chunk = stream.read(65536)
+        if not chunk:
+            break
+        if total >= cap:
+            truncated = True
+            continue
+        if total + len(chunk) > cap:
+            chunks.append(chunk[: cap - total])
+            total = cap
+            truncated = True
+        else:
+            chunks.append(chunk)
+            total += len(chunk)
+    return "".join(chunks), truncated
+
+
+def _terminate_process_group(proc: "subprocess.Popen") -> None:
+    """Kill the whole process group of ``proc``, never only the child.
+
+    Granted commands are started in their own session (POSIX), so the
+    group id equals the child pid and one signal reaches every descendant.
+    """
+    if os.name == "posix":
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def _close_streams(proc: "subprocess.Popen") -> None:
+    """Close the pipe streams of a finished verifier process."""
+    for stream in (proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+
 def run_verifier(grant: VerifierGrant) -> dict[str, Any]:
     """Run one operator-granted verifier command and report the outcome.
 
@@ -238,6 +321,13 @@ def run_verifier(grant: VerifierGrant) -> dict[str, Any]:
     non-zero exit is ``failed``; a timeout is ``timeout``. The command runs
     with ``shell=False`` exactly as granted — argv elements are never
     shell-split. Nothing is installed or downloaded.
+
+    Hardening (B4 advisories): the command runs in its own process group
+    (POSIX), so a timeout kills the whole group and not only the direct
+    child; partial output produced before a timeout is preserved in the
+    result; and captured stdout/stderr are bounded per stream by
+    :data:`MAX_VERIFIER_OUTPUT_CHARS` (the result reports which streams
+    were truncated).
     """
     if not isinstance(grant, VerifierGrant):
         raise ProvenanceError("grant must be a VerifierGrant")
@@ -247,36 +337,91 @@ def run_verifier(grant: VerifierGrant) -> dict[str, Any]:
         "returncode": None,
         "stdout": "",
         "stderr": "",
+        "stdout_truncated": False,
+        "stderr_truncated": False,
         "reasons": [f"verifier_unavailable:{grant.tool}"],
     }
     if shutil.which(grant.command[0]) is None:
         return result
+    popen_kwargs: dict[str, Any] = {}
+    if os.name == "posix":
+        # Own session/process group: a timeout can kill every descendant.
+        popen_kwargs["start_new_session"] = True
     try:
-        completed = subprocess.run(
+        proc = subprocess.Popen(
             list(grant.command),
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=grant.timeout_seconds,
+            errors="replace",
             shell=False,
-            check=False,
+            **popen_kwargs,
         )
-    except subprocess.TimeoutExpired:
-        result["status"] = "timeout"
-        result["reasons"] = [f"verifier_timeout:{grant.tool}"]
-        return result
     except OSError:
         # The executable vanished or cannot be executed: unavailable,
         # fail-closed, never a silent pass.
         return result
-    result["returncode"] = completed.returncode
-    result["stdout"] = completed.stdout
-    result["stderr"] = completed.stderr
-    if completed.returncode == 0:
+    captured: dict[str, tuple[str, bool]] = {}
+
+    def _reader(name: str, stream) -> None:
+        captured[name] = _read_bounded(stream, MAX_VERIFIER_OUTPUT_CHARS)
+
+    readers = [
+        threading.Thread(
+            target=_reader, args=("stdout", proc.stdout), daemon=True
+        ),
+        threading.Thread(
+            target=_reader, args=("stderr", proc.stderr), daemon=True
+        ),
+    ]
+    for reader in readers:
+        reader.start()
+    deadline = time.monotonic() + grant.timeout_seconds
+    timed_out = False
+    for reader in readers:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            timed_out = True
+            break
+        reader.join(remaining)
+        if reader.is_alive():
+            timed_out = True
+            break
+    if timed_out:
+        # Kill the whole process group, then let the readers drain whatever
+        # partial output was produced before the kill.
+        _terminate_process_group(proc)
+        for reader in readers:
+            reader.join(timeout=_TERMINATE_GRACE_SECONDS)
+        try:
+            proc.wait(timeout=_TERMINATE_GRACE_SECONDS)
+        except subprocess.TimeoutExpired:
+            pass
+        result["status"] = "timeout"
+        result["stdout"], result["stdout_truncated"] = captured.get(
+            "stdout", ("", False)
+        )
+        result["stderr"], result["stderr_truncated"] = captured.get(
+            "stderr", ("", False)
+        )
+        result["reasons"] = [f"verifier_timeout:{grant.tool}"]
+        _close_streams(proc)
+        return result
+    returncode = proc.wait()
+    result["returncode"] = returncode
+    result["stdout"], result["stdout_truncated"] = captured.get(
+        "stdout", ("", False)
+    )
+    result["stderr"], result["stderr_truncated"] = captured.get(
+        "stderr", ("", False)
+    )
+    if returncode == 0:
         result["status"] = "ok"
         result["reasons"] = []
     else:
         result["status"] = "failed"
         result["reasons"] = [f"verifier_failed:{grant.tool}"]
+    _close_streams(proc)
     return result
 
 
@@ -439,6 +584,7 @@ def verify_provenance(
     manifest_path: str | Path | None = None,
     attestation_path: str | Path | None = None,
     grants: Any = (),
+    verifier_deadline_seconds: float | None = None,
 ) -> dict[str, Any]:
     """Compose the full provenance verification for one record.
 
@@ -448,6 +594,14 @@ def verify_provenance(
     check (when ``attestation_path`` is given, with the record's artifact
     digest as expected value), and every operator-granted verifier
     (:class:`VerifierGrant`).
+
+    The sequential verifier phase is bounded by one aggregate deadline:
+    ``verifier_deadline_seconds`` (default
+    :data:`DEFAULT_VERIFIER_DEADLINE_SECONDS`). Each granted command is
+    additionally capped by its own :attr:`VerifierGrant.timeout_seconds`;
+    when the aggregate deadline is exhausted, remaining grants are reported
+    as ``deadline_exceeded`` with blocking reasons and never run — a grant
+    is never silently skipped or passed.
 
     Deny-only composition: reasons only ever accumulate across checks — no
     check can relax or remove another check's reasons — and ``allowed`` is
@@ -463,6 +617,16 @@ def verify_provenance(
         grants = ()
     if isinstance(grants, (str, bytes)) or not hasattr(grants, "__iter__"):
         raise ProvenanceError("grants must be an iterable of VerifierGrant")
+    if verifier_deadline_seconds is None:
+        verifier_deadline_seconds = DEFAULT_VERIFIER_DEADLINE_SECONDS
+    if (
+        isinstance(verifier_deadline_seconds, bool)
+        or not isinstance(verifier_deadline_seconds, (int, float))
+        or verifier_deadline_seconds <= 0
+    ):
+        raise ProvenanceError(
+            "verifier_deadline_seconds must be a positive number"
+        )
 
     checks: dict[str, Any] = {}
     record_decision = evaluate_provenance(record)
@@ -481,7 +645,32 @@ def verify_provenance(
         checks["attestation"] = attestation_result
         reasons.extend(attestation_result["reasons"])
 
-    verifier_results = [run_verifier(grant) for grant in grants]
+    verifier_results: list[dict[str, Any]] = []
+    verifier_deadline = time.monotonic() + verifier_deadline_seconds
+    for grant in grants:
+        remaining = verifier_deadline - time.monotonic()
+        if remaining <= 0:
+            # Aggregate deadline exhausted: fail closed with a blocking
+            # reason; the grant never runs and never silently passes.
+            verifier_results.append(
+                {
+                    "tool": grant.tool,
+                    "status": "deadline_exceeded",
+                    "returncode": None,
+                    "stdout": "",
+                    "stderr": "",
+                    "stdout_truncated": False,
+                    "stderr_truncated": False,
+                    "reasons": [f"verifier_deadline_exceeded:{grant.tool}"],
+                }
+            )
+            continue
+        effective_timeout = min(grant.timeout_seconds, remaining)
+        verifier_results.append(
+            run_verifier(
+                dataclasses.replace(grant, timeout_seconds=effective_timeout)
+            )
+        )
     if verifier_results:
         checks["verifiers"] = verifier_results
         for verifier_result in verifier_results:
@@ -513,7 +702,12 @@ def describe() -> dict[str, Any]:
             "never installed, downloaded or auto-run: they execute only via "
             "an explicit operator-granted VerifierGrant carrying the tool "
             "path and command, and a missing or unavailable tool is "
-            "reported as unavailable, never silently passed.",
+            "reported as unavailable, never silently passed. Granted "
+            "commands run in their own process group so a timeout kills "
+            "the whole group and keeps partial output; captured output is "
+            "bounded per stream; sequential grants share one aggregate "
+            "deadline and grants past it are reported as deadline_exceeded, "
+            "never silently passed.",
             "Verification is fail-closed and deny-only: every failed check "
             "adds blocking reasons, no check can relax another, and "
             "allowed is true only when no reason was produced.",
