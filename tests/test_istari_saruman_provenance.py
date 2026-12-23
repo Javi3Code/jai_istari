@@ -891,5 +891,48 @@ class ImportHygieneTests(unittest.TestCase):
         self.assertIs(saruman.ProvenanceRecord, ProvenanceRecord)
 
 
+# ---------------------------------------------------------------------------
+# Guard message pins and deny-only / no-loosening probes (S1, verifier).
+# ---------------------------------------------------------------------------
+
+
+class ProvenanceGuardMessageAndNoLooseningTests(unittest.TestCase):
+    """S1 probes: exact guard messages and deny-only/no-loosening invariants."""
+
+    def _grant(self, **kw):
+        return VerifierGrant(tool="cosign", command=("x",), **kw)
+
+    def test_timeout_nonfinite_message_exact(self):  # S1 F1
+        for bad in (float("inf"), float("nan"), float("-inf")):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ProvenanceError) as ctx:
+                    self._grant(timeout_seconds=bad)
+                self.assertEqual(
+                    str(ctx.exception),
+                    "timeout_seconds must be a positive finite number",
+                )
+
+    def test_timeout_type_and_sign_messages_unchanged(self):  # S1 F1
+        for bad, msg in (
+            (True, "timeout_seconds must be a positive number"),
+            ("5", "timeout_seconds must be a positive number"),
+            (None, "timeout_seconds must be a positive number"),
+            (0, "timeout_seconds must be positive"),
+            (-1, "timeout_seconds must be positive"),
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ProvenanceError) as ctx:
+                    self._grant(timeout_seconds=bad)
+                self.assertEqual(str(ctx.exception), msg)
+
+    def test_huge_int_timeout_rejected_without_overflow(self):  # S1 A1
+        with self.assertRaises(ProvenanceError):
+            self._grant(timeout_seconds=10**400)
+
+    def test_valid_timeouts_still_accepted(self):  # S1 no-loosening
+        for good in (1, 30, 0.5):
+            self.assertEqual(self._grant(timeout_seconds=good).timeout_seconds, good)
+
+
 if __name__ == "__main__":
     unittest.main()
