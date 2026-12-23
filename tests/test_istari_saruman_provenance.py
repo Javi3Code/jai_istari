@@ -1,26 +1,49 @@
-"""Tests for the designed-but-inert Saruman provenance/SBOM gate (Loop 3 / T3).
+"""Tests for the Saruman provenance verification flow (backlog B4 / T1).
 
 Every test here asserts observable behaviour of the public interface only:
-the gate is a design contract, it never signs, verifies with external tools,
-spawns processes, touches the network or writes files. Nothing in this module
-may wire cosign, Syft, SLSA verifiers or any other provenance tool.
+
+- the pure record contract (:class:`Artifact`, :class:`ProvenanceRecord`,
+  :func:`evaluate_provenance`) is preserved exactly as designed;
+- offline verification (:func:`verify_digests`, :func:`verify_attestation`)
+  uses the Python standard library only and never spawns a process;
+- external verifiers (cosign, syft, slsa-verifier, guac) run ONLY via an
+  explicit operator-granted :class:`VerifierGrant`; tests use fake verifier
+  commands in a temp directory — no real tools, no network, nothing is
+  installed or downloaded;
+- fail-closed: a missing/unavailable verifier is reported as unavailable and
+  never silently passes;
+- deny-only composition: verification can only add blocking reasons, never
+  relax one.
+
+Nothing in this module may auto-install, auto-download or auto-run any
+provenance tool.
 """
 
 import ast
+import json
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
+from istari.saruman import sbom as sbom_module
 from istari.saruman.provenance import (
+    VERIFIER_TOOLS,
     Artifact,
     ProvenanceError,
     ProvenanceRecord,
+    VerifierGrant,
     describe,
     evaluate_provenance,
+    run_verifier,
+    verify_attestation,
+    verify_digests,
+    verify_provenance,
 )
 
 VALID_SHA = "a" * 64
+OTHER_SHA = "b" * 64
 
 
 def make_artifact(**overrides):
@@ -38,6 +61,50 @@ def make_record(**overrides):
     }
     fields.update(overrides)
     return ProvenanceRecord(**fields)
+
+
+def slsa_statement(sha256=VALID_SHA, predicate_type="https://slsa.dev/provenance/v1"):
+    return {
+        "_type": "https://in-toto.io/Statement/v1",
+        "subject": [{"name": "example-app", "digest": {"sha256": sha256}}],
+        "predicateType": predicate_type,
+        "predicate": {"buildType": "https://example.com/builder"},
+    }
+
+
+def cosign_bundle():
+    return {
+        "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
+        "verificationMaterial": {
+            "tlogEntries": [],
+            "x509CertificateChain": {"certificates": []},
+        },
+    }
+
+
+class TempDirTestCase(unittest.TestCase):
+    """Base class providing a per-test temp directory removed in teardown."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+
+    def write_fake_verifier(self, name, body):
+        script = self.tmp / name
+        script.write_text(body, encoding="utf-8")
+        script.chmod(0o755)
+        return script
+
+    def write_json(self, name, data):
+        path = self.tmp / name
+        path.write_text(json.dumps(data), encoding="utf-8")
+        return path
+
+
+# ---------------------------------------------------------------------------
+# Preserved pure record contract (unchanged design).
+# ---------------------------------------------------------------------------
 
 
 class ArtifactValidationTests(unittest.TestCase):
@@ -146,22 +213,458 @@ class EvaluateProvenanceTests(unittest.TestCase):
         self.assertNotIn("action", decision)
 
 
-class InertnessTests(unittest.TestCase):
-    def test_describe_states_no_tools_wired(self):
-        info = describe()
-        self.assertEqual(info["status"], "designed-inert")
-        self.assertEqual(info["wired_tools"], [])
-        joined = " ".join(info["notes"]).lower()
-        self.assertIn("cosign", joined)
-        self.assertIn("syft", joined)
-        self.assertIn("slsa", joined)
-        self.assertIn("not installed", joined)
-        self.assertIn("designed contract", joined)
-        self.assertIn("offline verification", joined)
+# ---------------------------------------------------------------------------
+# Operator-granted verifier invocation (S2, S4, S5).
+# ---------------------------------------------------------------------------
 
-    def test_module_import_has_no_side_effects(self):
-        # importing the module in a fresh interpreter must succeed, print
-        # nothing, and must not import subprocess/socket/urllib at all.
+
+class VerifierGrantValidationTests(unittest.TestCase):
+    def test_unknown_tool_rejected(self):
+        # only the four named verifier tools may be granted
+        with self.assertRaises(ProvenanceError):
+            VerifierGrant(tool="curl", command=("curl", "http://example.com"))
+        with self.assertRaises(ProvenanceError):
+            VerifierGrant(tool="", command=("x",))
+        with self.assertRaises(ProvenanceError):
+            VerifierGrant(tool=None, command=("x",))
+
+    def test_all_known_tools_accepted(self):
+        for tool in VERIFIER_TOOLS:
+            grant = VerifierGrant(tool=tool, command=("/usr/bin/true",))
+            self.assertEqual(grant.tool, tool)
+
+    def test_invalid_command_rejected(self):
+        # a plain string is not a command: no shell parsing, ever
+        with self.assertRaises(ProvenanceError):
+            VerifierGrant(tool="cosign", command="cosign verify")
+        with self.assertRaises(ProvenanceError):
+            VerifierGrant(tool="cosign", command=())
+        with self.assertRaises(ProvenanceError):
+            VerifierGrant(tool="cosign", command=("",))
+        with self.assertRaises(ProvenanceError):
+            VerifierGrant(tool="cosign", command=(42,))
+
+    def test_invalid_timeout_rejected(self):
+        with self.assertRaises(ProvenanceError):
+            VerifierGrant(tool="cosign", command=("x",), timeout_seconds=0)
+        with self.assertRaises(ProvenanceError):
+            VerifierGrant(tool="cosign", command=("x",), timeout_seconds=-1)
+        with self.assertRaises(ProvenanceError):
+            VerifierGrant(tool="cosign", command=("x",), timeout_seconds=True)
+        with self.assertRaises(ProvenanceError):
+            VerifierGrant(tool="cosign", command=("x",), timeout_seconds="5")
+
+    def test_list_command_normalized_to_tuple(self):
+        grant = VerifierGrant(tool="cosign", command=["cosign", "verify"])
+        self.assertEqual(grant.command, ("cosign", "verify"))
+
+
+class RunVerifierTests(TempDirTestCase):
+    def test_fake_verifier_success(self):
+        script = self.write_fake_verifier(
+            "fake-cosign",
+            '#!/bin/sh\necho "fake cosign stdout"\nexit 0\n',
+        )
+        grant = VerifierGrant(
+            tool="cosign", command=(str(script), "verify", "artifact.tar")
+        )
+        result = run_verifier(grant)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["returncode"], 0)
+        self.assertEqual(result["reasons"], [])
+        self.assertIn("fake cosign stdout", result["stdout"])
+
+    def test_fake_verifier_failure_denies(self):
+        script = self.write_fake_verifier(
+            "fake-syft", '#!/bin/sh\necho "boom" >&2\nexit 3\n'
+        )
+        grant = VerifierGrant(tool="syft", command=(str(script), "scan"))
+        result = run_verifier(grant)
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["returncode"], 3)
+        self.assertEqual(result["reasons"], ["verifier_failed:syft"])
+
+    def test_missing_tool_reports_unavailable_never_passes(self):
+        # fail-closed: an unavailable tool is reported, never silently passed
+        grant = VerifierGrant(
+            tool="slsa-verifier",
+            command=(str(self.tmp / "definitely-not-installed"), "verify"),
+        )
+        result = run_verifier(grant)
+        self.assertEqual(result["status"], "unavailable")
+        self.assertEqual(result["reasons"], ["verifier_unavailable:slsa-verifier"])
+        self.assertIsNone(result["returncode"])
+
+        # also when the executable name simply is not on PATH
+        grant = VerifierGrant(
+            tool="guac", command=("istari-no-such-verifier-tool-xyz",)
+        )
+        result = run_verifier(grant)
+        self.assertEqual(result["status"], "unavailable")
+        self.assertEqual(result["reasons"], ["verifier_unavailable:guac"])
+
+    def test_timeout_reports_timeout_denies(self):
+        script = self.write_fake_verifier(
+            "fake-slow", "#!/bin/sh\nsleep 5\n"
+        )
+        grant = VerifierGrant(
+            tool="cosign", command=(str(script),), timeout_seconds=0.3
+        )
+        result = run_verifier(grant)
+        self.assertEqual(result["status"], "timeout")
+        self.assertEqual(result["reasons"], ["verifier_timeout:cosign"])
+
+    def test_arguments_pass_through_without_shell_splitting(self):
+        # shell=False contract: an argument containing spaces arrives as one
+        # argv element; a shell would have split it.
+        script = self.write_fake_verifier(
+            "fake-argv",
+            '#!/bin/sh\nfor arg in "$@"; do printf "%s\\n" "$arg"; done\n',
+        )
+        grant = VerifierGrant(
+            tool="cosign",
+            command=(str(script), "verify", "arg with spaces"),
+        )
+        result = run_verifier(grant)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["stdout"].splitlines(), ["verify", "arg with spaces"])
+
+    def test_run_verifier_requires_grant(self):
+        with self.assertRaises(ProvenanceError):
+            run_verifier("cosign verify")
+        with self.assertRaises(ProvenanceError):
+            run_verifier(None)
+
+
+# ---------------------------------------------------------------------------
+# Offline digest verification against the Saruman SBOM manifest (S3, S5).
+# ---------------------------------------------------------------------------
+
+
+class VerifyDigestsTests(TempDirTestCase):
+    def build_tree(self):
+        root = self.tmp / "tree"
+        root.mkdir()
+        (root / "app.bin").write_bytes(b"artifact content")
+        (root / "sub").mkdir()
+        (root / "sub" / "lib.bin").write_bytes(b"library content")
+        return root
+
+    def test_matching_tree_allowed(self):
+        root = self.build_tree()
+        manifest_path = self.tmp / "manifest.json"
+        sbom_module.write_manifest(root, manifest_path)
+        result = verify_digests(root, manifest_path)
+        self.assertTrue(result["allowed"])
+        self.assertEqual(result["reasons"], [])
+        self.assertEqual(result["mismatches"], [])
+
+    def test_tampered_file_denied(self):
+        root = self.build_tree()
+        manifest_path = self.tmp / "manifest.json"
+        sbom_module.write_manifest(root, manifest_path)
+        (root / "app.bin").write_bytes(b"tampered content")
+        result = verify_digests(root, manifest_path)
+        self.assertFalse(result["allowed"])
+        self.assertIn("digest_mismatch:app.bin", result["reasons"])
+        self.assertEqual(result["mismatches"], ["app.bin"])
+
+    def test_missing_and_extra_files_denied(self):
+        root = self.build_tree()
+        manifest_path = self.tmp / "manifest.json"
+        sbom_module.write_manifest(root, manifest_path)
+        (root / "sub" / "lib.bin").unlink()
+        (root / "extra.bin").write_bytes(b"not in manifest")
+        result = verify_digests(root, manifest_path)
+        self.assertFalse(result["allowed"])
+        self.assertIn("digest_mismatch:sub/lib.bin", result["reasons"])
+        self.assertIn("digest_mismatch:extra.bin", result["reasons"])
+
+    def test_missing_manifest_fails_closed(self):
+        root = self.build_tree()
+        result = verify_digests(root, self.tmp / "no-such-manifest.json")
+        self.assertFalse(result["allowed"])
+        self.assertEqual(result["reasons"], ["sbom_manifest_invalid"])
+
+    def test_invalid_manifest_schema_fails_closed(self):
+        root = self.build_tree()
+        bad = self.tmp / "bad.json"
+        bad.write_text(json.dumps({"schema": "other/v9", "files": []}), encoding="utf-8")
+        result = verify_digests(root, bad)
+        self.assertFalse(result["allowed"])
+        self.assertEqual(result["reasons"], ["sbom_manifest_invalid"])
+
+    def test_nonexistent_root_fails_closed(self):
+        root = self.build_tree()
+        manifest_path = self.tmp / "manifest.json"
+        sbom_module.write_manifest(root, manifest_path)
+        result = verify_digests(self.tmp / "gone", manifest_path)
+        self.assertFalse(result["allowed"])
+        self.assertEqual(result["reasons"], ["sbom_root_invalid"])
+
+    def test_verified_tree_is_never_modified(self):
+        # read-only invariant: verify_digests never writes into the tree
+        root = self.build_tree()
+        manifest_path = self.tmp / "manifest.json"
+        sbom_module.write_manifest(root, manifest_path)
+
+        def snapshot():
+            return {
+                path.relative_to(root).as_posix(): sbom_module._hash_file(
+                    path
+                )[1]
+                for path in sorted(root.rglob("*"))
+                if path.is_file()
+            }
+
+        before = snapshot()
+        result = verify_digests(root, manifest_path)
+        after = snapshot()
+        self.assertTrue(result["allowed"])
+        self.assertEqual(before, after)
+
+
+# ---------------------------------------------------------------------------
+# Offline bundle / attestation parsing (S3, S5).
+# ---------------------------------------------------------------------------
+
+
+class VerifyAttestationTests(TempDirTestCase):
+    def test_slsa_attestation_matching_digest_allowed(self):
+        path = self.write_json("attestation.json", slsa_statement())
+        result = verify_attestation(path, expected_sha256=VALID_SHA)
+        self.assertTrue(result["allowed"])
+        self.assertEqual(result["reasons"], [])
+        self.assertEqual(result["kind"], "slsa-attestation")
+
+    def test_slsa_attestation_digest_mismatch_denied(self):
+        path = self.write_json("attestation.json", slsa_statement())
+        result = verify_attestation(path, expected_sha256=OTHER_SHA)
+        self.assertFalse(result["allowed"])
+        self.assertIn("attestation_digest_mismatch", result["reasons"])
+
+    def test_non_slsa_predicate_denied(self):
+        path = self.write_json(
+            "attestation.json",
+            slsa_statement(predicate_type="https://example.com/provenance/v1"),
+        )
+        result = verify_attestation(path, expected_sha256=VALID_SHA)
+        self.assertFalse(result["allowed"])
+        self.assertIn("attestation_predicate_not_slsa", result["reasons"])
+
+    def test_slsa_predicate_detection_is_segment_aware(self):
+        # "notslsa" is not an "slsa" path segment or host label: denied,
+        # even though it contains the substring "slsa"
+        path = self.write_json(
+            "attestation.json",
+            slsa_statement(predicate_type="https://example.com/notslsa"),
+        )
+        result = verify_attestation(path, expected_sha256=VALID_SHA)
+        self.assertFalse(result["allowed"])
+        self.assertIn("attestation_predicate_not_slsa", result["reasons"])
+        # real SLSA predicateTypes are accepted
+        for predicate_type in (
+            "https://slsa.dev/provenance/v1",
+            "https://slsa.dev/attestation/v1",
+            "https://example.com/slsa/provenance/v1",
+        ):
+            path = self.write_json(
+                "attestation.json",
+                slsa_statement(predicate_type=predicate_type),
+            )
+            result = verify_attestation(path, expected_sha256=VALID_SHA)
+            self.assertTrue(result["allowed"], predicate_type)
+            self.assertEqual(result["reasons"], [])
+
+    def test_statement_without_subjects_denied(self):
+        data = slsa_statement()
+        del data["subject"]
+        path = self.write_json("attestation.json", data)
+        result = verify_attestation(path, expected_sha256=VALID_SHA)
+        self.assertFalse(result["allowed"])
+        self.assertIn("attestation_invalid", result["reasons"])
+
+    def test_malformed_json_denied(self):
+        path = self.tmp / "broken.json"
+        path.write_text("{not json", encoding="utf-8")
+        result = verify_attestation(path)
+        self.assertFalse(result["allowed"])
+        self.assertEqual(result["reasons"], ["attestation_invalid"])
+
+    def test_unrecognized_document_denied(self):
+        path = self.write_json("attestation.json", {"hello": "world"})
+        result = verify_attestation(path)
+        self.assertFalse(result["allowed"])
+        self.assertEqual(result["reasons"], ["attestation_unrecognized"])
+
+    def test_missing_file_fails_closed(self):
+        result = verify_attestation(self.tmp / "no-such-attestation.json")
+        self.assertFalse(result["allowed"])
+        self.assertEqual(result["reasons"], ["attestation_missing"])
+
+    def test_cosign_bundle_structurally_checked(self):
+        path = self.write_json("bundle.json", cosign_bundle())
+        result = verify_attestation(path, expected_sha256=VALID_SHA)
+        self.assertTrue(result["allowed"])
+        self.assertEqual(result["kind"], "cosign-bundle")
+
+    def test_cosign_bundle_without_verification_material_denied(self):
+        path = self.write_json(
+            "bundle.json",
+            {"mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json"},
+        )
+        result = verify_attestation(path)
+        self.assertFalse(result["allowed"])
+        self.assertIn("attestation_invalid", result["reasons"])
+
+    def test_invalid_expected_sha256_rejected(self):
+        path = self.write_json("attestation.json", slsa_statement())
+        with self.assertRaises(ProvenanceError):
+            verify_attestation(path, expected_sha256="A" * 64)
+        with self.assertRaises(ProvenanceError):
+            verify_attestation(path, expected_sha256="short")
+
+
+# ---------------------------------------------------------------------------
+# Deny-only composition (S4, S5).
+# ---------------------------------------------------------------------------
+
+
+class VerifyProvenanceTests(TempDirTestCase):
+    def setUp(self):
+        super().setUp()
+        self.root = self.tmp / "tree"
+        self.root.mkdir()
+        (self.root / "app.bin").write_bytes(b"artifact content")
+        self.manifest_path = self.tmp / "manifest.json"
+        sbom_module.write_manifest(self.root, self.manifest_path)
+        self.attestation_path = self.write_json(
+            "attestation.json", slsa_statement()
+        )
+        self.fake_verifier = self.write_fake_verifier(
+            "fake-cosign", '#!/bin/sh\necho "ok"\nexit 0\n'
+        )
+
+    def good_grant(self):
+        return VerifierGrant(
+            tool="cosign", command=(str(self.fake_verifier), "verify")
+        )
+
+    def test_all_evidence_passing_allowed(self):
+        decision = verify_provenance(
+            make_record(),
+            root=self.root,
+            manifest_path=self.manifest_path,
+            attestation_path=self.attestation_path,
+            grants=[self.good_grant()],
+        )
+        self.assertTrue(decision["allowed"])
+        self.assertEqual(decision["reasons"], [])
+        self.assertEqual(decision["slsa_level"], 2)
+
+    def test_record_claim_never_relaxed_by_passing_evidence(self):
+        # deny-only: a failing recorded claim keeps its blocking reason even
+        # when every offline check and the granted verifier pass.
+        decision = verify_provenance(
+            make_record(signature_verified=False),
+            root=self.root,
+            manifest_path=self.manifest_path,
+            attestation_path=self.attestation_path,
+            grants=[self.good_grant()],
+        )
+        self.assertFalse(decision["allowed"])
+        self.assertIn("signature_not_verified", decision["reasons"])
+
+    def test_unavailable_verifier_denies(self):
+        grant = VerifierGrant(
+            tool="guac", command=(str(self.tmp / "no-such-tool"),)
+        )
+        decision = verify_provenance(
+            make_record(),
+            root=self.root,
+            manifest_path=self.manifest_path,
+            grants=[grant],
+        )
+        self.assertFalse(decision["allowed"])
+        self.assertIn("verifier_unavailable:guac", decision["reasons"])
+
+    def test_reasons_accumulate_across_checks(self):
+        # tampered tree + failing verifier + bad claim: every blocking
+        # reason is present; verification only ever adds reasons.
+        (self.root / "app.bin").write_bytes(b"tampered")
+        failing = self.write_fake_verifier(
+            "fake-fail", "#!/bin/sh\nexit 1\n"
+        )
+        decision = verify_provenance(
+            make_record(signature_verified=False, slsa_level=0),
+            root=self.root,
+            manifest_path=self.manifest_path,
+            grants=[
+                VerifierGrant(tool="cosign", command=(str(failing),)),
+            ],
+        )
+        self.assertFalse(decision["allowed"])
+        for reason in (
+            "signature_not_verified",
+            "slsa_level_below_1",
+            "digest_mismatch:app.bin",
+            "verifier_failed:cosign",
+        ):
+            self.assertIn(reason, decision["reasons"])
+
+    def test_record_only_decision_matches_evaluate(self):
+        decision = verify_provenance(make_record())
+        expected = evaluate_provenance(make_record())
+        self.assertEqual(decision["allowed"], expected["allowed"])
+        self.assertEqual(decision["reasons"], expected["reasons"])
+        self.assertEqual(decision["slsa_level"], expected["slsa_level"])
+
+    def test_manifest_without_root_rejected(self):
+        with self.assertRaises(ProvenanceError):
+            verify_provenance(make_record(), manifest_path=self.manifest_path)
+
+    def test_invalid_record_rejected(self):
+        with self.assertRaises(ProvenanceError):
+            verify_provenance("not-a-record")
+
+    def test_deterministic_output(self):
+        first = verify_provenance(
+            make_record(),
+            root=self.root,
+            manifest_path=self.manifest_path,
+            attestation_path=self.attestation_path,
+        )
+        second = verify_provenance(
+            make_record(),
+            root=self.root,
+            manifest_path=self.manifest_path,
+            attestation_path=self.attestation_path,
+        )
+        self.assertEqual(first, second)
+
+
+# ---------------------------------------------------------------------------
+# Truthful description and import hygiene (S2, S4).
+# ---------------------------------------------------------------------------
+
+
+class DescribeTests(unittest.TestCase):
+    def test_describe_reports_implemented_and_operator_granted(self):
+        info = describe()
+        self.assertEqual(info["status"], "implemented")
+        self.assertEqual(info["wired_tools"], [])
+        self.assertEqual(
+            sorted(info["operator_granted_tools"]), sorted(VERIFIER_TOOLS)
+        )
+        joined = " ".join(info["notes"]).lower()
+        self.assertIn("never installed", joined)
+        self.assertIn("operator", joined)
+        self.assertIn("unavailable", joined)
+        self.assertIn("deny-only", joined)
+
+
+class ImportHygieneTests(unittest.TestCase):
+    def test_no_network_modules_and_no_shell_execution(self):
         module_path = (
             Path(__file__).resolve().parent.parent
             / "istari"
@@ -177,20 +680,37 @@ class InertnessTests(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom) and node.module:
                 imported.add(node.module.split(".")[0])
         self.assertFalse(
-            imported & {"subprocess", "socket", "urllib", "http", "requests"},
-            f"provenance module must not import network/exec modules: {imported}",
+            imported & {"socket", "urllib", "http", "requests"},
+            f"provenance module must not import network modules: {imported}",
         )
+        # subprocess is allowed (operator-granted invocation only) but the
+        # module must never enable shell execution or install/download.
+        self.assertNotIn("shell=True", source)
+        lowered = source.lower()
+        for forbidden in ("pip install", "pip3 install", "wget ", "curl "):
+            self.assertNotIn(forbidden, lowered)
 
+    def test_import_has_no_side_effects(self):
+        # importing the module in a fresh interpreter must succeed, print
+        # nothing, and spawn nothing.
+        repo_root = Path(__file__).resolve().parent.parent
         result = subprocess.run(
             [sys.executable, "-c", "import istari.saruman.provenance"],
             capture_output=True,
             text=True,
             timeout=60,
-            cwd=str(module_path.resolve().parent.parent.parent),
+            cwd=str(repo_root),
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "")
         self.assertEqual(result.stderr, "")
+
+    def test_package_facade_reexports_still_resolve(self):
+        from istari import saruman
+
+        self.assertIs(saruman.evaluate_provenance, evaluate_provenance)
+        self.assertIs(saruman.describe_provenance, describe)
+        self.assertIs(saruman.ProvenanceRecord, ProvenanceRecord)
 
 
 if __name__ == "__main__":
