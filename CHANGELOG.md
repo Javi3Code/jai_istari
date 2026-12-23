@@ -10,10 +10,10 @@ and evidence-backed verdicts.
 
 | Release | Date | One-liner |
 | --- | --- | --- |
-| [Unreleased](#unreleased) | — | The audit absorption and backlog waves: capability governance exposed at the CLI entry points, its resolver deduplicated and hardened, the secondary docs aligned with the implemented state, and the wave-2 wizard capabilities — Bombadil grants consumer, Saruman provenance verification, isolation backend spike, Radagast resident daemon, and governance hardening. |
+| [1.1.0](#110---2026-12-23) | 2026-12-23 | The audit absorption and backlog waves: capability governance exposed at the CLI entry points, its resolver deduplicated and hardened, the secondary docs aligned with the implemented state, and the wave-2 wizard capabilities — Bombadil grants consumer, Saruman provenance verification, isolation backend spike, Radagast resident daemon, and governance hardening. |
 | [1.0.0](#100---2026-12-22) | 2026-12-22 | The founding body of work: zero-trust architecture, trust gate, nine-phase pipeline, sandbox, wizard capabilities, and release tooling. |
 
-## [Unreleased]
+## [1.1.0] - 2026-12-23
 
 The audit absorption wave: capability governance is exposed at the CLI entry points, its
 resolver is deduplicated and hardened, and the secondary docs are aligned with the implemented
@@ -128,4 +128,4 @@ release workflow.
 
 ---
 
-*Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html). All merged work is listed under [1.0.0](#100---2026-12-22).*
+*Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html). All merged work is listed under [1.1.0](#110---2026-12-23).*
