@@ -55,6 +55,7 @@ from harness.deterministic.adapters import (
 from harness.deterministic.capability_governance import (
     add_capability_arguments,
     resolve_capability_governance,
+    scrub_capability_approval_token,
 )
 from harness.deterministic.models import (
     Candidate,
@@ -1093,44 +1094,13 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-# Placeholder that replaces the approval token value in the recorded command
-# line, so the token never appears in durable evidence (S11), matching the
-# --capability-approval-token help-text claim.
-_TOKEN_REDACTED = "[REDACTED]"
-
-
-def _scrub_capability_approval_token(parts: list[str]) -> list[str]:
-    """Replaces every approval-token value in ``parts`` with a placeholder.
-
-    Handles both the ``--capability-approval-token TOKEN`` and the
-    ``--capability-approval-token=TOKEN`` forms; every other part is kept
-    verbatim.
-    """
-    scrubbed: list[str] = []
-    index = 0
-    while index < len(parts):
-        part = parts[index]
-        if part == "--capability-approval-token":
-            scrubbed.append(part)
-            if index + 1 < len(parts):
-                scrubbed.append(_TOKEN_REDACTED)
-                index += 1
-        elif part.startswith("--capability-approval-token="):
-            scrubbed.append(
-                "--capability-approval-token=" + _TOKEN_REDACTED
-            )
-        else:
-            scrubbed.append(part)
-        index += 1
-    return scrubbed
-
-
 def _command_line(argv: list[str] | None) -> str:
     parts = ["python3", "-m", "harness.flows.evaluate_repo"]
     parts.extend(sys.argv[1:] if argv is None else argv)
-    # S11: the approval token is scrubbed from the recorded command line so
-    # it never appears in the durable evidence.
-    parts = _scrub_capability_approval_token(parts)
+    # S11/W4 S1: the approval token is scrubbed from the recorded command
+    # line through the single shared scrub helper (no duplicated
+    # flag-spelling logic), so it never appears in the durable evidence.
+    parts = scrub_capability_approval_token(parts)
     return " ".join(shlex.quote(part) for part in parts)
 
 
