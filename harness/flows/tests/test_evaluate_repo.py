@@ -1015,7 +1015,8 @@ class TestRunEvaluation(unittest.TestCase):
         workdir.mkdir()
         cleanup_failures: list[str] = []
 
-        def run_and_remove(candidate, workdir=None):
+        def run_and_remove(candidate, workdir=None, capability_policy=None,
+                           capability_request=None):
             # Simulates the workdir being gone before cleanup runs.
             shutil.rmtree(Path(workdir))
             return PipelineResult(

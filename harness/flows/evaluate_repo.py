@@ -12,10 +12,21 @@ disposable sandbox and never writes secrets.
 CLI:
     python3 -m harness.flows.evaluate_repo --owner OWNER --repo REPO \
         --commit SHA [--query QUERY] [--gate-profile PROFILE] \
-        [--report PATH] [--evidence PATH] [--title TITLE]
+        [--report PATH] [--evidence PATH] [--title TITLE] \
+        [--capability-policy PATH] [--capability-wizard WIZARD \
+        --capability-tool TOOL [--capability-resource RESOURCE] \
+        [--capability-approval-token TOKEN]]
 
 Exit code 0 only when all nine phases pass. The evidence title defaults to a
 neutral title derived from the candidate (owner/repo + pinned commit).
+
+Capability governance (S1/S5): the optional capability policy is supplied
+only through the explicit --capability-policy argument, which must point at
+an operator-provided file OUTSIDE the repository working tree (an in-tree
+policy is rejected: the agent can write inside the tree). No policy is ever
+loaded automatically, and the CLI never writes or modifies the policy. A
+policy without a capability request denies the run fail closed before any
+phase; a capability request without a policy is a usage error.
 """
 
 from __future__ import annotations
@@ -41,7 +52,12 @@ from harness.deterministic.adapters import (
     default_adapters,
     normalize_commit,
 )
-from harness.deterministic.models import Candidate, PhaseResult, PipelineResult
+from harness.deterministic.models import (
+    Candidate,
+    CapabilityRequest,
+    PhaseResult,
+    PipelineResult,
+)
 from harness.deterministic.phases import PHASES
 from harness.deterministic.pipeline import PhaseAdapters, Pipeline
 from harness.flows.sanitize_evidence import (
@@ -110,6 +126,8 @@ def run_evaluation(
     workdir: Path | str | None = None,
     cleanup_failures: list[str] | None = None,
     gate_profile: str = DEFAULT_GATE_PROFILE,
+    capability_policy: object | None = None,
+    capability_request: CapabilityRequest | None = None,
 ) -> PipelineResult:
     """Runs the pipeline for one candidate and destroys the disposable sandbox.
 
@@ -117,6 +135,16 @@ def run_evaluation(
     adapter bundle this driver builds; it applies only when ``adapters`` is
     not supplied (an explicitly injected bundle carries its own profile
     binding). Security-result evaluations use ``strict`` by default.
+
+    ``capability_policy`` and ``capability_request`` are the optional
+    capability governance inputs (S1/S5) passed straight through to
+    ``Pipeline.run()``: a supplied policy is evaluated deny-only and fail
+    closed before any phase (a policy without a request denies; an evaluator
+    failure fails closed), and with no policy the run is unchanged and the
+    evidence records governance as inactive. Loading a policy from an
+    operator-supplied path is the caller's job (the CLI does it through
+    ``istari.palantir.capabilities.load_policy``); this driver never loads a
+    policy on its own.
 
     When ``workdir`` is not supplied the driver owns a fresh system-temp workdir
     and removes it after the run. Cleanup is failure-safe: the sandbox built in
@@ -176,7 +204,12 @@ def run_evaluation(
             # observability channel so it is never silent.
             cleanup.append(f"setup failed: {type(exc).__name__}: {exc}")
             raise
-        return pipeline.run(candidate, workdir=workdir_path)
+        return pipeline.run(
+            candidate,
+            workdir=workdir_path,
+            capability_policy=capability_policy,
+            capability_request=capability_request,
+        )
     finally:
         interrupted: BaseException | None = None
         for sandbox in sandboxes:
@@ -1046,7 +1079,110 @@ def build_parser() -> argparse.ArgumentParser:
             "fetched: the text must be given here."
         ),
     )
+    parser.add_argument(
+        "--capability-policy",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Optional path to an operator-provided capability policy JSON "
+            "file. The file must live OUTSIDE the repository working tree: "
+            "an in-tree policy is rejected because the agent can write "
+            "inside the tree. No policy is ever loaded automatically and "
+            "the CLI never writes or modifies the policy. A policy without "
+            "a capability request denies the run fail closed before any "
+            "phase."
+        ),
+    )
+    parser.add_argument(
+        "--capability-wizard",
+        default=None,
+        metavar="WIZARD",
+        help=(
+            "Wizard name for the capability request; requires "
+            "--capability-tool and --capability-policy."
+        ),
+    )
+    parser.add_argument(
+        "--capability-tool",
+        default=None,
+        metavar="TOOL",
+        help=(
+            "Tool name for the capability request; requires "
+            "--capability-wizard and --capability-policy."
+        ),
+    )
+    parser.add_argument(
+        "--capability-resource",
+        default=None,
+        metavar="RESOURCE",
+        help="Optional resource the capability request targets.",
+    )
+    parser.add_argument(
+        "--capability-approval-token",
+        default=None,
+        metavar="TOKEN",
+        help=(
+            "Optional approval token for the capability request; its value "
+            "is scrubbed from the recorded evidence."
+        ),
+    )
     return parser
+
+
+def _capability_governance_from_args(
+    args: argparse.Namespace, parser: argparse.ArgumentParser
+) -> tuple[object | None, CapabilityRequest | None]:
+    """Resolve the optional capability policy/request from CLI arguments.
+
+    Fail closed and explicit-only (S1/S5): the policy is loaded ONLY from the
+    ``--capability-policy`` argument (never auto-loaded), an empty or
+    whitespace-only value is a usage error (never a silent ungoverned run),
+    and the file must live outside the repository working tree
+    (``load_policy`` rejects in-tree files and symlinks resolving into the
+    tree, which are agent-writable); a capability request requires a policy
+    and a complete wizard/tool pair. Any invalid combination is a usage
+    error (exit 2) before the run starts.
+    """
+    policy = None
+    if args.capability_policy is not None:
+        if not args.capability_policy.strip():
+            parser.error(
+                "--capability-policy must not be empty or whitespace-only; "
+                "omit the argument to run without a policy"
+            )
+        from istari.palantir.capabilities import (
+            CapabilityPolicyError,
+            load_policy,
+        )
+
+        try:
+            policy = load_policy(args.capability_policy)
+        except CapabilityPolicyError as exc:
+            parser.error(f"--capability-policy: {exc}")
+    request = None
+    if (
+        args.capability_wizard
+        or args.capability_tool
+        or args.capability_resource
+        or args.capability_approval_token
+    ):
+        if not args.capability_wizard or not args.capability_tool:
+            parser.error(
+                "a capability request requires both --capability-wizard and "
+                "--capability-tool"
+            )
+        if policy is None:
+            parser.error(
+                "a capability request requires --capability-policy; no "
+                "policy is loaded automatically"
+            )
+        request = CapabilityRequest(
+            wizard=args.capability_wizard,
+            tool=args.capability_tool,
+            resource=args.capability_resource,
+            approval_token=args.capability_approval_token,
+        )
+    return policy, request
 
 
 def _command_line(argv: list[str] | None) -> str:
@@ -1085,6 +1221,10 @@ def main(argv: list[str] | None = None) -> int:
             "derived default title"
         )
 
+    capability_policy, capability_request = _capability_governance_from_args(
+        args, parser
+    )
+
     untrusted_quotes: list[tuple[str, str]] | None = None
     if args.untrusted_quote:
         untrusted_quotes = []
@@ -1106,6 +1246,8 @@ def main(argv: list[str] | None = None) -> int:
             candidate,
             cleanup_failures=cleanup_failures,
             gate_profile=args.gate_profile,
+            capability_policy=capability_policy,
+            capability_request=capability_request,
         )
     finally:
         # The warning loop runs even when the pipeline raises, so cleanup

@@ -354,7 +354,8 @@ class TestCli(unittest.TestCase):
             def __init__(self, adapters):
                 self.adapters = adapters
 
-            def run(self, candidate, workdir=None):
+            def run(self, candidate, workdir=None, capability_policy=None,
+                    capability_request=None):
                 self.workdir = Path(workdir)
                 return PipelineResult(
                     candidate=candidate,
@@ -401,7 +402,8 @@ class TestCli(unittest.TestCase):
             def __init__(self, adapters):
                 calls["adapters"] = adapters
 
-            def run(self, candidate, workdir=None):
+            def run(self, candidate, workdir=None, capability_policy=None,
+                    capability_request=None):
                 return PipelineResult(
                     candidate=candidate,
                     phases=[],

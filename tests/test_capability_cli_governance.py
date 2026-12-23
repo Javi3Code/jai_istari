@@ -1,0 +1,800 @@
+"""End-to-end tests for capability governance at the public CLI entry points.
+
+T2/S4 of ``odd/tasks/istari-capability-cli-governance.md``: the capability
+policy governance that ``Pipeline.run()`` already implements must be exposed
+through the public CLI entry points — ``harness.deterministic.__main__``
+(CLI arguments) and ``harness.flows.evaluate_repo.run_evaluation()``
+(``capability_policy`` / ``capability_request`` parameters) — fail closed,
+with no automatic policy loading (S1/S5).
+
+Every test goes through the public interface (CLI ``main()`` invocations and
+``run_evaluation()``), never internal storage. No network, no sandbox, no
+real scanners: the pipeline is exercised with recording fake adapters and
+the real deterministic ``Pipeline``.
+
+S4 obligations covered:
+
+(a) a policy without a request denies execution before any phase runs;
+(b) an unauthorized request blocks the security phase;
+(c) an evaluator exception never becomes an authorization (fail closed);
+(d) the evidence records governance active vs inactive distinctly;
+(e) with no policy supplied, behavior is unchanged (no-governance execution
+    stays distinct from governed execution).
+"""
+
+import contextlib
+import importlib
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from harness.deterministic.models import (
+    Candidate,
+    CapabilityRequest,
+    PhaseResult,
+    PipelineResult,
+)
+from harness.deterministic.phases import PHASES
+from harness.deterministic.pipeline import PhaseAdapters
+from harness.flows import evaluate_repo
+from istari.palantir.capabilities import CapabilityPolicy, load_policy
+
+COMMIT = "a" * 40
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+# An operator policy granting gandalf a low-risk read-only static_scan on
+# octocat/* resources. Anything else (other wizards, other tools, other
+# resources) is denied fail closed.
+ALLOW_POLICY = {
+    "version": 1,
+    "wizards": {
+        "gandalf": [
+            {
+                "name": "static_scan",
+                "risk": "low",
+                "read_only": True,
+                "resource_pattern": "octocat/*",
+                "needs_approval": False,
+            }
+        ]
+    },
+}
+
+
+def make_candidate():
+    return Candidate(
+        owner="octocat", repo="Hello-World", commit=COMMIT, query="small repo"
+    )
+
+
+def recording_adapters(records):
+    """Nine fake adapters that all pass and record their call order."""
+
+    def make(number):
+        spec = PHASES[number - 1]
+
+        def adapter(ctx):
+            records.append(spec.name)
+            return PhaseResult(
+                number=spec.number,
+                name=spec.name,
+                passed=True,
+                condition=spec.condition_to_advance,
+                evidence={"phase": number},
+            )
+
+        return adapter
+
+    return PhaseAdapters(
+        search=make(1),
+        verify=make(2),
+        download=make(3),
+        inspect=make(4),
+        static_scan=make(5),
+        dependency_review=make(6),
+        build_sandbox=make(7),
+        run_tests=make(8),
+        verify_outputs=make(9),
+    )
+
+
+class RaisingPolicy:
+    """Duck-typed capability evaluator that always raises."""
+
+    def __init__(self, message="evaluator exploded"):
+        self._message = message
+
+    def evaluate(self, wizard, tool, approval_token=None, resource=None):
+        raise RuntimeError(self._message)
+
+
+class PolicyFileMixin:
+    """Writes operator policy files OUTSIDE the repository working tree."""
+
+    def setUp(self):
+        super().setUp()
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+
+    def write_policy(self, document=None):
+        path = self.base / "operator-policy.json"
+        path.write_text(
+            json.dumps(document if document is not None else ALLOW_POLICY),
+            encoding="utf-8",
+        )
+        return path
+
+
+class TestDeterministicCliWiring(PolicyFileMixin, unittest.TestCase):
+    """The ``harness.deterministic`` CLI exposes the policy/request and
+    threads them into ``Pipeline.run()`` without ever auto-loading a policy
+    or modifying the policy file (S1/S5)."""
+
+    def setUp(self):
+        super().setUp()
+        self.cli = importlib.import_module("harness.deterministic.__main__")
+
+    def _base_argv(self):
+        return ["--owner", "octocat", "--repo", "Hello-World", "--commit", COMMIT]
+
+    def _run_capturing_pipeline(self, argv):
+        """Runs the CLI with a fake Pipeline that records run() kwargs."""
+        calls = {}
+
+        class FakePipeline:
+            def __init__(self, adapters):
+                calls["adapters"] = adapters
+
+            def run(self, candidate, workdir=None, capability_policy=None,
+                    capability_request=None):
+                calls["capability_policy"] = capability_policy
+                calls["capability_request"] = capability_request
+                return PipelineResult(
+                    candidate=candidate,
+                    phases=[],
+                    passed=True,
+                    evidence={},
+                )
+
+        stdout = io.StringIO()
+        with mock.patch.object(
+            self.cli, "default_adapters", return_value=None
+        ), mock.patch.object(self.cli, "Pipeline", FakePipeline), (
+            contextlib.redirect_stdout(stdout)
+        ):
+            code = self.cli.main(argv)
+        self.assertEqual(code, 0)
+        return calls
+
+    def test_without_policy_arguments_no_policy_is_supplied(self):
+        calls = self._run_capturing_pipeline(self._base_argv())
+        self.assertIsNone(calls["capability_policy"])
+        self.assertIsNone(calls["capability_request"])
+
+    def test_policy_and_request_arguments_are_threaded_into_pipeline_run(self):
+        policy_path = self.write_policy()
+        calls = self._run_capturing_pipeline(
+            self._base_argv()
+            + [
+                "--capability-policy",
+                str(policy_path),
+                "--capability-wizard",
+                "gandalf",
+                "--capability-tool",
+                "static_scan",
+                "--capability-resource",
+                "octocat/Hello-World",
+            ]
+        )
+        self.assertIsInstance(calls["capability_policy"], CapabilityPolicy)
+        request = calls["capability_request"]
+        self.assertIsInstance(request, CapabilityRequest)
+        self.assertEqual(request.wizard, "gandalf")
+        self.assertEqual(request.tool, "static_scan")
+        self.assertEqual(request.resource, "octocat/Hello-World")
+        self.assertIsNone(request.approval_token)
+
+    def test_approval_token_argument_is_threaded(self):
+        policy_path = self.write_policy()
+        calls = self._run_capturing_pipeline(
+            self._base_argv()
+            + [
+                "--capability-policy",
+                str(policy_path),
+                "--capability-wizard",
+                "gandalf",
+                "--capability-tool",
+                "static_scan",
+                "--capability-approval-token",
+                "token-1",
+            ]
+        )
+        self.assertEqual(calls["capability_request"].approval_token, "token-1")
+
+    def test_request_without_policy_is_rejected(self):
+        # A capability request with no policy would run ungoverned; the CLI
+        # must refuse the half-configured state instead (fail closed).
+        stderr = io.StringIO()
+        with mock.patch.object(self.cli, "default_adapters") as factory, (
+            contextlib.redirect_stderr(stderr)
+        ), self.assertRaises(SystemExit) as ctx:
+            self.cli.main(
+                self._base_argv()
+                + ["--capability-wizard", "gandalf", "--capability-tool", "static_scan"]
+            )
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("capability-policy", stderr.getvalue())
+        factory.assert_not_called()
+
+    def test_incomplete_request_is_rejected(self):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as ctx:
+            self.cli.main(
+                self._base_argv() + ["--capability-wizard", "gandalf"]
+            )
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("--capability-tool", stderr.getvalue())
+
+    def test_policy_inside_repository_is_rejected(self):
+        # S5: the policy path comes only from explicit operator-supplied
+        # external configuration; an in-tree file is agent-writable and is
+        # rejected before the run (the path need not even exist).
+        stderr = io.StringIO()
+        with mock.patch.object(self.cli, "default_adapters") as factory, (
+            contextlib.redirect_stderr(stderr)
+        ), self.assertRaises(SystemExit) as ctx:
+            self.cli.main(
+                self._base_argv()
+                + [
+                    "--capability-policy",
+                    str(REPO_ROOT / "tests" / "nonexistent-operator-policy.json"),
+                ]
+            )
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("repository working tree", stderr.getvalue())
+        factory.assert_not_called()
+
+    def test_missing_policy_file_is_rejected(self):
+        stderr = io.StringIO()
+        with mock.patch.object(self.cli, "default_adapters") as factory, (
+            contextlib.redirect_stderr(stderr)
+        ), self.assertRaises(SystemExit) as ctx:
+            self.cli.main(
+                self._base_argv()
+                + [
+                    "--capability-policy",
+                    str(self.base / "missing-policy.json"),
+                ]
+            )
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("not found", stderr.getvalue())
+        factory.assert_not_called()
+
+    def test_policy_requiring_unbound_validator_is_rejected(self):
+        # A policy declaring approval_validator: true cannot be satisfied by
+        # CLI configuration alone; loading fails closed.
+        policy_path = self.write_policy(
+            {
+                "version": 1,
+                "approval_validator": True,
+                "wizards": {"gandalf": []},
+            }
+        )
+        stderr = io.StringIO()
+        with mock.patch.object(self.cli, "default_adapters") as factory, (
+            contextlib.redirect_stderr(stderr)
+        ), self.assertRaises(SystemExit) as ctx:
+            self.cli.main(
+                self._base_argv() + ["--capability-policy", str(policy_path)]
+            )
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("approval_validator", stderr.getvalue())
+        factory.assert_not_called()
+
+    def test_cli_does_not_modify_the_policy_file(self):
+        # S5: the agent must not be able to modify the policy through the
+        # CLI; a governed run leaves the policy file byte-identical.
+        policy_path = self.write_policy()
+        before = policy_path.read_bytes()
+        self._run_capturing_pipeline(
+            self._base_argv()
+            + [
+                "--capability-policy",
+                str(policy_path),
+                "--capability-wizard",
+                "gandalf",
+                "--capability-tool",
+                "static_scan",
+            ]
+        )
+        self.assertEqual(policy_path.read_bytes(), before)
+
+    def test_empty_policy_value_is_rejected(self):
+        # Advisory 1: an empty --capability-policy value is a usage error
+        # (exit 2) before any run — never a silent ungoverned run.
+        stderr = io.StringIO()
+        with mock.patch.object(self.cli, "default_adapters") as factory, (
+            contextlib.redirect_stderr(stderr)
+        ), self.assertRaises(SystemExit) as ctx:
+            self.cli.main(self._base_argv() + ["--capability-policy", ""])
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("empty or whitespace-only", stderr.getvalue())
+        factory.assert_not_called()
+
+    def test_whitespace_only_policy_value_is_rejected(self):
+        # Advisory 1: whitespace-only is the same usage error as empty.
+        stderr = io.StringIO()
+        with mock.patch.object(self.cli, "default_adapters") as factory, (
+            contextlib.redirect_stderr(stderr)
+        ), self.assertRaises(SystemExit) as ctx:
+            self.cli.main(self._base_argv() + ["--capability-policy", "   "])
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("empty or whitespace-only", stderr.getvalue())
+        factory.assert_not_called()
+
+    def test_symlink_into_repository_is_rejected(self):
+        # Advisory 2: a symlink from outside the repo pointing INTO the
+        # repository working tree is rejected by load_policy's resolve():
+        # the resolved target is agent-writable, so the run never starts.
+        link = self.base / "policy-link.json"
+        link.symlink_to(REPO_ROOT / "AGENTS.md")
+        stderr = io.StringIO()
+        with mock.patch.object(self.cli, "default_adapters") as factory, (
+            contextlib.redirect_stderr(stderr)
+        ), self.assertRaises(SystemExit) as ctx:
+            self.cli.main(
+                self._base_argv() + ["--capability-policy", str(link)]
+            )
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("repository working tree", stderr.getvalue())
+        factory.assert_not_called()
+
+    def test_help_text_documents_the_capability_arguments(self):
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout), self.assertRaises(SystemExit):
+            self.cli.main(["--help"])
+        help_text = stdout.getvalue()
+        for flag in (
+            "--capability-policy",
+            "--capability-wizard",
+            "--capability-tool",
+            "--capability-resource",
+            "--capability-approval-token",
+        ):
+            self.assertIn(flag, help_text)
+
+
+class TestDeterministicCliGovernanceBehavior(PolicyFileMixin, unittest.TestCase):
+    """S4(a), S4(b), S4(d), S4(e) end to end through the
+    ``harness.deterministic`` CLI with the REAL pipeline and fake adapters."""
+
+    def setUp(self):
+        super().setUp()
+        self.cli = importlib.import_module("harness.deterministic.__main__")
+
+    def _run_cli(self, argv, records):
+        stdout = io.StringIO()
+        with mock.patch.object(
+            self.cli,
+            "default_adapters",
+            side_effect=lambda gate_profile="strict": recording_adapters(records),
+        ), contextlib.redirect_stdout(stdout):
+            code = self.cli.main(argv)
+        return code, json.loads(stdout.getvalue())
+
+    def _base_argv(self):
+        return ["--owner", "octocat", "--repo", "Hello-World", "--commit", COMMIT]
+
+    def test_policy_without_request_denies_before_any_phase(self):
+        # S4(a): a supplied policy without a request denies the run before
+        # any phase executes.
+        policy_path = self.write_policy()
+        records = []
+        code, report = self._run_cli(
+            self._base_argv() + ["--capability-policy", str(policy_path)], records
+        )
+        self.assertEqual(code, 1)
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["phases"], [])
+        self.assertEqual(records, [])
+        governance = report["evidence"]["capability_governance"]
+        self.assertTrue(governance["active"])
+        self.assertFalse(governance["allow"])
+        self.assertTrue(governance["reasons"])
+        self.assertIn(
+            "without a capability request", " ".join(governance["reasons"])
+        )
+
+    def test_unauthorized_request_blocks_before_security_phase(self):
+        # S4(b): a request the policy does not grant blocks the run before
+        # the security phase (phase 5) — indeed before any phase.
+        policy_path = self.write_policy()
+        records = []
+        code, report = self._run_cli(
+            self._base_argv()
+            + [
+                "--capability-policy",
+                str(policy_path),
+                "--capability-wizard",
+                "gandalf",
+                "--capability-tool",
+                "deploy",
+            ],
+            records,
+        )
+        self.assertEqual(code, 1)
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["phases"], [])
+        self.assertEqual(records, [])
+        self.assertNotIn("scan", records)
+        governance = report["evidence"]["capability_governance"]
+        self.assertTrue(governance["active"])
+        self.assertFalse(governance["allow"])
+        self.assertIn("unknown tool: deploy", " ".join(governance["reasons"]))
+
+    def test_governance_active_and_inactive_are_distinct_in_evidence(self):
+        # S4(d): the evidence records governance active vs inactive
+        # distinctly, and the two records are not interchangeable.
+        policy_path = self.write_policy()
+        records_a = []
+        code_a, report_a = self._run_cli(self._base_argv(), records_a)
+        self.assertEqual(code_a, 0)
+        self.assertEqual(report_a["evidence"]["capability_governance"], {"active": False})
+
+        records_b = []
+        code_b, report_b = self._run_cli(
+            self._base_argv()
+            + [
+                "--capability-policy",
+                str(policy_path),
+                "--capability-wizard",
+                "gandalf",
+                "--capability-tool",
+                "static_scan",
+                "--capability-resource",
+                "octocat/Hello-World",
+            ],
+            records_b,
+        )
+        self.assertEqual(code_b, 0)
+        self.assertEqual(
+            report_b["evidence"]["capability_governance"],
+            {"active": True, "allow": True, "reasons": []},
+        )
+        self.assertNotEqual(
+            report_a["evidence"]["capability_governance"],
+            report_b["evidence"]["capability_governance"],
+        )
+
+    def test_authorized_request_proceeds_through_all_phases(self):
+        # A granted request does not block the run: all nine phases execute.
+        policy_path = self.write_policy()
+        records = []
+        code, report = self._run_cli(
+            self._base_argv()
+            + [
+                "--capability-policy",
+                str(policy_path),
+                "--capability-wizard",
+                "gandalf",
+                "--capability-tool",
+                "static_scan",
+                "--capability-resource",
+                "octocat/Hello-World",
+            ],
+            records,
+        )
+        self.assertEqual(code, 0)
+        self.assertTrue(report["passed"])
+        self.assertEqual(len(report["phases"]), 9)
+        self.assertEqual(
+            records,
+            [
+                "search",
+                "verify",
+                "download",
+                "inspect",
+                "scan",
+                "dependency review",
+                "build sandbox",
+                "run tests",
+                "verify results",
+            ],
+        )
+
+
+class TestRunEvaluationGovernance(PolicyFileMixin, unittest.TestCase):
+    """S4(a)-(e) through ``run_evaluation()``: the ``capability_policy`` /
+    ``capability_request`` parameters reach ``Pipeline.run()`` and preserve
+    the fail-closed semantics end to end."""
+
+    def _run(self, records, workdir_name, **kwargs):
+        workdir = self.base / workdir_name
+        workdir.mkdir()
+        return evaluate_repo.run_evaluation(
+            make_candidate(),
+            adapters=recording_adapters(records),
+            workdir=workdir,
+            **kwargs,
+        )
+
+    def test_policy_without_request_denies_before_any_phase(self):
+        # S4(a)
+        policy = load_policy(self.write_policy())
+        records = []
+        result = self._run(records, "w-a", capability_policy=policy)
+        self.assertFalse(result.passed)
+        self.assertEqual(result.phases, [])
+        self.assertEqual(records, [])
+        governance = result.evidence["capability_governance"]
+        self.assertTrue(governance["active"])
+        self.assertFalse(governance["allow"])
+        self.assertTrue(governance["reasons"])
+
+    def test_denied_request_blocks_before_security_phase(self):
+        # S4(b)
+        policy = load_policy(self.write_policy())
+        records = []
+        result = self._run(
+            records,
+            "w-b",
+            capability_policy=policy,
+            capability_request=CapabilityRequest(wizard="sauron", tool="static_scan"),
+        )
+        self.assertFalse(result.passed)
+        self.assertEqual(result.phases, [])
+        self.assertEqual(records, [])
+        governance = result.evidence["capability_governance"]
+        self.assertTrue(governance["active"])
+        self.assertFalse(governance["allow"])
+        self.assertIn("unknown wizard: sauron", " ".join(governance["reasons"]))
+
+    def test_raising_policy_never_becomes_authorization(self):
+        # S4(c): an evaluator exception fails closed; it never allows the run.
+        records = []
+        result = self._run(
+            records,
+            "w-c",
+            capability_policy=RaisingPolicy(),
+            capability_request=CapabilityRequest(wizard="gandalf", tool="static_scan"),
+        )
+        self.assertFalse(result.passed)
+        self.assertEqual(result.phases, [])
+        self.assertEqual(records, [])
+        governance = result.evidence["capability_governance"]
+        self.assertTrue(governance["active"])
+        self.assertFalse(governance["allow"])
+        self.assertIn("RuntimeError", " ".join(governance["reasons"]))
+
+    def test_exception_embedding_token_never_leaks_into_evidence(self):
+        # S4(c) safety: a governance failure whose message embeds the
+        # approval token must not persist the token in durable evidence.
+        token = "super-secret-token-abc123"
+        records = []
+        result = self._run(
+            records,
+            "w-c2",
+            capability_policy=RaisingPolicy(f"rejected approval token {token}"),
+            capability_request=CapabilityRequest(
+                wizard="gandalf", tool="static_scan", approval_token=token
+            ),
+        )
+        self.assertFalse(result.passed)
+        self.assertNotIn(token, json.dumps(result.to_dict()))
+
+    def test_evidence_records_governance_active_and_inactive_distinctly(self):
+        # S4(d)
+        policy = load_policy(self.write_policy())
+        request = CapabilityRequest(
+            wizard="gandalf", tool="static_scan", resource="octocat/Hello-World"
+        )
+        inactive = self._run([], "w-d1").evidence["capability_governance"]
+        active_allowed = self._run(
+            [], "w-d2", capability_policy=policy, capability_request=request
+        ).evidence["capability_governance"]
+        active_denied = self._run(
+            [],
+            "w-d3",
+            capability_policy=policy,
+            capability_request=CapabilityRequest(wizard="sauron", tool="static_scan"),
+        ).evidence["capability_governance"]
+        self.assertEqual(inactive, {"active": False})
+        self.assertEqual(active_allowed, {"active": True, "allow": True, "reasons": []})
+        self.assertTrue(active_denied["active"])
+        self.assertFalse(active_denied["allow"])
+        self.assertTrue(active_denied["reasons"])
+        self.assertNotEqual(inactive, active_allowed)
+        self.assertNotEqual(inactive, active_denied)
+        self.assertNotEqual(active_allowed, active_denied)
+        # All three records are durable-evidence serializable.
+        for record in (inactive, active_allowed, active_denied):
+            json.dumps(record)
+
+    def test_no_policy_leaves_behavior_unchanged(self):
+        # S4(e): with no policy supplied the nine-phase run proceeds exactly
+        # as before, and the evidence records governance as inactive — the
+        # no-governance run stays distinct from a governed one.
+        records = []
+        result = self._run(records, "w-e1")
+        self.assertTrue(result.passed)
+        self.assertEqual(len(result.phases), 9)
+        self.assertEqual(
+            records,
+            [
+                "search",
+                "verify",
+                "download",
+                "inspect",
+                "scan",
+                "dependency review",
+                "build sandbox",
+                "run tests",
+                "verify results",
+            ],
+        )
+        self.assertEqual(result.evidence["capability_governance"], {"active": False})
+
+        # A governed run with a granted request also proceeds through all
+        # nine phases; the ONLY difference is the governance record.
+        policy = load_policy(self.write_policy())
+        records_g = []
+        governed = self._run(
+            records_g,
+            "w-e2",
+            capability_policy=policy,
+            capability_request=CapabilityRequest(
+                wizard="gandalf", tool="static_scan", resource="octocat/Hello-World"
+            ),
+        )
+        self.assertTrue(governed.passed)
+        self.assertEqual(len(governed.phases), 9)
+        self.assertEqual(records_g, records)
+        self.assertEqual(
+            governed.evidence["capability_governance"],
+            {"active": True, "allow": True, "reasons": []},
+        )
+        self.assertNotEqual(
+            result.evidence["capability_governance"],
+            governed.evidence["capability_governance"],
+        )
+
+
+class TestEvaluateRepoCliWiring(PolicyFileMixin, unittest.TestCase):
+    """The ``harness.flows.evaluate_repo`` CLI threads the policy/request
+    into ``run_evaluation()`` and refuses the half-configured states."""
+
+    def _base_argv(self):
+        return ["--owner", "octocat", "--repo", "Hello-World", "--commit", COMMIT]
+
+    def _fake_result(self):
+        result = PipelineResult(
+            candidate=make_candidate(), phases=[], passed=True, evidence={}
+        )
+        result.to_dict = lambda: {
+            "candidate": {},
+            "passed": True,
+            "phases": [],
+            "evidence": {},
+        }
+        return result
+
+    def test_policy_and_request_arguments_are_threaded_into_run_evaluation(self):
+        policy_path = self.write_policy()
+        stdout = io.StringIO()
+        with mock.patch.object(
+            evaluate_repo, "run_evaluation", return_value=self._fake_result()
+        ) as runner, contextlib.redirect_stdout(stdout):
+            code = evaluate_repo.main(
+                self._base_argv()
+                + [
+                    "--capability-policy",
+                    str(policy_path),
+                    "--capability-wizard",
+                    "gandalf",
+                    "--capability-tool",
+                    "static_scan",
+                    "--capability-resource",
+                    "octocat/Hello-World",
+                    "--capability-approval-token",
+                    "token-1",
+                ]
+            )
+        self.assertEqual(code, 0)
+        kwargs = runner.call_args.kwargs
+        self.assertIsInstance(kwargs.get("capability_policy"), CapabilityPolicy)
+        request = kwargs.get("capability_request")
+        self.assertIsInstance(request, CapabilityRequest)
+        self.assertEqual(request.wizard, "gandalf")
+        self.assertEqual(request.tool, "static_scan")
+        self.assertEqual(request.resource, "octocat/Hello-World")
+        self.assertEqual(request.approval_token, "token-1")
+
+    def test_without_policy_arguments_none_is_passed(self):
+        stdout = io.StringIO()
+        with mock.patch.object(
+            evaluate_repo, "run_evaluation", return_value=self._fake_result()
+        ) as runner, contextlib.redirect_stdout(stdout):
+            code = evaluate_repo.main(self._base_argv())
+        self.assertEqual(code, 0)
+        kwargs = runner.call_args.kwargs
+        self.assertIsNone(kwargs.get("capability_policy"))
+        self.assertIsNone(kwargs.get("capability_request"))
+
+    def test_request_without_policy_is_rejected(self):
+        stderr = io.StringIO()
+        with mock.patch.object(evaluate_repo, "run_evaluation") as runner, (
+            contextlib.redirect_stderr(stderr)
+        ), self.assertRaises(SystemExit) as ctx:
+            evaluate_repo.main(
+                self._base_argv()
+                + ["--capability-wizard", "gandalf", "--capability-tool", "static_scan"]
+            )
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("capability-policy", stderr.getvalue())
+        runner.assert_not_called()
+
+    def test_in_repo_policy_is_rejected(self):
+        # S5 at the flow CLI as well.
+        stderr = io.StringIO()
+        with mock.patch.object(evaluate_repo, "run_evaluation") as runner, (
+            contextlib.redirect_stderr(stderr)
+        ), self.assertRaises(SystemExit) as ctx:
+            evaluate_repo.main(
+                self._base_argv()
+                + [
+                    "--capability-policy",
+                    str(REPO_ROOT / "tests" / "nonexistent-operator-policy.json"),
+                ]
+            )
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("repository working tree", stderr.getvalue())
+        runner.assert_not_called()
+
+    def test_empty_policy_value_is_rejected(self):
+        # Advisory 1 at the flow CLI: empty is a usage error, never a
+        # silent ungoverned run.
+        stderr = io.StringIO()
+        with mock.patch.object(evaluate_repo, "run_evaluation") as runner, (
+            contextlib.redirect_stderr(stderr)
+        ), self.assertRaises(SystemExit) as ctx:
+            evaluate_repo.main(self._base_argv() + ["--capability-policy", ""])
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("empty or whitespace-only", stderr.getvalue())
+        runner.assert_not_called()
+
+    def test_symlink_into_repository_is_rejected(self):
+        # Advisory 2 at the flow CLI: the same resolve()-based rejection.
+        link = self.base / "policy-link.json"
+        link.symlink_to(REPO_ROOT / "AGENTS.md")
+        stderr = io.StringIO()
+        with mock.patch.object(evaluate_repo, "run_evaluation") as runner, (
+            contextlib.redirect_stderr(stderr)
+        ), self.assertRaises(SystemExit) as ctx:
+            evaluate_repo.main(
+                self._base_argv() + ["--capability-policy", str(link)]
+            )
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("repository working tree", stderr.getvalue())
+        runner.assert_not_called()
+
+    def test_help_text_documents_the_capability_arguments(self):
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout), self.assertRaises(SystemExit):
+            evaluate_repo.main(["--help"])
+        help_text = stdout.getvalue()
+        for flag in (
+            "--capability-policy",
+            "--capability-wizard",
+            "--capability-tool",
+            "--capability-resource",
+            "--capability-approval-token",
+        ):
+            self.assertIn(flag, help_text)
+
+
+if __name__ == "__main__":
+    unittest.main()
