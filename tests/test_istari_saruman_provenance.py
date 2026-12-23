@@ -256,6 +256,24 @@ class VerifierGrantValidationTests(unittest.TestCase):
         with self.assertRaises(ProvenanceError):
             VerifierGrant(tool="cosign", command=("x",), timeout_seconds="5")
 
+    def test_nonfinite_timeout_seconds_rejected(self):
+        # F1: float('inf') makes the per-grant timeout effectively
+        # unbounded and float('nan') disables the <=0 guard; 10**400 makes
+        # math.isfinite raise OverflowError (R3-MATH-ISFINITE-OVERFLOW).
+        # All must be rejected with ProvenanceError; OverflowError must
+        # never leak.
+        for bad in (
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            10**400,
+        ):
+            with self.subTest(timeout_seconds=bad):
+                with self.assertRaises(ProvenanceError):
+                    VerifierGrant(
+                        tool="cosign", command=("x",), timeout_seconds=bad
+                    )
+
     def test_list_command_normalized_to_tuple(self):
         grant = VerifierGrant(tool="cosign", command=["cosign", "verify"])
         self.assertEqual(grant.command, ("cosign", "verify"))
@@ -780,6 +798,27 @@ class VerifyProvenanceTests(TempDirTestCase):
                     verify_provenance(
                         make_record(), verifier_deadline_seconds=bad
                     )
+
+    def test_huge_int_verifier_deadline_rejected(self):
+        # R3-MATH-ISFINITE-OVERFLOW: math.isfinite(10**400) raises
+        # OverflowError instead of returning False; the guard must fail
+        # closed with ProvenanceError and never leak OverflowError.
+        with self.assertRaises(ProvenanceError):
+            verify_provenance(
+                make_record(), verifier_deadline_seconds=10**400
+            )
+
+    def test_verifier_deadline_rejection_message_pinned(self):
+        # F2/T3 probe: the user-visible evidence text must not drift
+        # silently.
+        with self.assertRaises(ProvenanceError) as ctx:
+            verify_provenance(
+                make_record(), verifier_deadline_seconds=-1
+            )
+        self.assertEqual(
+            str(ctx.exception),
+            "verifier_deadline_seconds must be a positive finite number",
+        )
 
 
 # ---------------------------------------------------------------------------

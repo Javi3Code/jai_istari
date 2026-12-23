@@ -133,6 +133,21 @@ class ProvenanceError(ValueError):
     """Raised when a provenance input violates the design contract."""
 
 
+def _is_finite_number(value: Any) -> bool:
+    """True only for finite, representable numeric values.
+
+    ``math.isfinite`` raises ``OverflowError`` for very large integers
+    (e.g. ``10**400``) instead of returning ``False``; the numeric guards
+    must fail closed, so any non-representable value is reported as
+    non-finite rather than leaking ``OverflowError``
+    (R3-MATH-ISFINITE-OVERFLOW).
+    """
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 @dataclass(frozen=True)
 class Artifact:
     """Identity of one artifact under provenance review. Inert: nothing is
@@ -232,6 +247,10 @@ class VerifierGrant:
             self.timeout_seconds, (int, float)
         ):
             raise ProvenanceError("timeout_seconds must be a positive number")
+        if not _is_finite_number(self.timeout_seconds):
+            raise ProvenanceError(
+                "timeout_seconds must be a positive finite number"
+            )
         if self.timeout_seconds <= 0:
             raise ProvenanceError("timeout_seconds must be positive")
 
@@ -623,7 +642,7 @@ def verify_provenance(
     if (
         isinstance(verifier_deadline_seconds, bool)
         or not isinstance(verifier_deadline_seconds, (int, float))
-        or not math.isfinite(verifier_deadline_seconds)
+        or not _is_finite_number(verifier_deadline_seconds)
         or verifier_deadline_seconds <= 0
     ):
         raise ProvenanceError(
