@@ -41,6 +41,7 @@ from harness.flows.sanitize_evidence import (
 )
 from istari.radagast.daemon import (
     DEFAULT_STATE_FILENAME as DAEMON_STATE_FILENAME,
+    EXIT_PASS_ERROR,
     SKIP_REASON_KILL_SWITCH,
     SKIP_REASON_LOCK,
     check_gates,
@@ -158,6 +159,7 @@ __all__ = [
     "check_gates",
     "make_watch_pass_runner",
     "DAEMON_STATE_FILENAME",
+    "EXIT_PASS_ERROR",
     "SKIP_REASON_KILL_SWITCH",
     "SKIP_REASON_LOCK",
 ]

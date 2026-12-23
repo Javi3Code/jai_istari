@@ -164,6 +164,15 @@ class DaemonImportTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertTrue(hasattr(daemon, name))
 
+    def test_package_exports_exit_pass_error(self):
+        """F4: EXIT_PASS_ERROR is part of the package's public surface
+        and is the same constant the daemon defines."""
+        from istari.radagast import EXIT_PASS_ERROR
+        from istari.radagast import daemon
+
+        self.assertEqual(EXIT_PASS_ERROR, daemon.EXIT_PASS_ERROR)
+        self.assertEqual(EXIT_PASS_ERROR, 9)
+
     def test_package_exports_daemon_surface_additively(self):
         from istari import radagast
 
@@ -493,6 +502,39 @@ class CliDaemonTests(DaemonTestBase):
         self.assertEqual(state["runs"], 0)
         self.assertEqual(state["skips"], 1)
         self.assertEqual(state["last_skip"]["reason"], SKIP_KILL_SWITCH)
+
+    def test_cli_all_error_bounded_run_exits_9(self):
+        """F2/T2 probe: a bounded run whose every pass errors exits
+        EXIT_PASS_ERROR (9) through the CLI, and the failure is still
+        recorded in the state file."""
+        from istari.radagast import daemon
+
+        # A plan that is not valid UTF-8 makes every pass raise inside
+        # the real watch (UnicodeDecodeError is not a WatchError, so it
+        # propagates to the daemon's pass-error containment); the gates
+        # stay clear so the attempt runs and errors. A single bounded
+        # pass keeps the probe free of the real inter-pass interval wait
+        # (the floor is 60 s), and one errored pass is an all-error run.
+        bad_plan = self.tmp / "bad-plan.json"
+        bad_plan.write_bytes(b"\xff\xfe not utf-8")
+        result = run_cli(
+            "daemon",
+            "--plan", str(bad_plan),
+            "--evidence", str(self.evidence_path),
+            "--lock", str(self.lock_path),
+            "--kill-switch", str(self.kill_switch_path),
+            "--state", str(self.state_path),
+            "--interval", "60",
+            "--max-passes", "1",
+        )
+        self.assertEqual(result.returncode, daemon.EXIT_PASS_ERROR)
+        self.assertEqual(result.returncode, 9)
+        self.assertIn("daemon pass error:", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        state = self.read_state()
+        self.assertEqual(state["runs"], 1)
+        self.assertEqual(state["last_status"], "error")
+        self.assertIsNone(state["last_exit_code"])
 
     def test_cli_missing_plan_exit_2(self):
         result = run_cli(
