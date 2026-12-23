@@ -42,8 +42,10 @@ status_vocabulary:
     (`istari/saruman/cyclonedx.py`, CLI
     `python3 -m istari.saruman cyclonedx|cyclonedx-verify`,
     `tests/test_istari_saruman_cyclonedx.py`) — a manifest-derived
-    component inventory, not a resolved dependency graph; adversarially
-    validated sandbox (validation battery
+    component inventory, not a resolved dependency graph; limitation, stated
+    honestly: SBOM generation and verification walk the tree and read files,
+    and the manifest is not a transactional snapshot of the tree;
+    adversarially validated sandbox (validation battery
     `tests/test_sandbox_adversarial.py`; per-launch unique Seatbelt profile
     with SHA-256 integrity hashes anchored on the execution window —
     before launch, immediately before exec, immediately after the child
