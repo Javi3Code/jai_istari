@@ -486,6 +486,75 @@ class TestLocalUnprivilegedDenyByDefault(unittest.TestCase):
             self.assertEqual(result.status, "denied")
             self.assertFalse(marker.exists(), "rejected spec must never execute")
 
+    def test_strict_env_mode_scrubs_the_child_environment(self):
+        # R1-001 / R3-ENV-INHERIT-LEAST-PRIVILEGE: with the opt-in
+        # strict-env mode enabled, an unspecified (empty) env must run the
+        # child with a scrubbed (empty) environment instead of inheriting
+        # the full parent environment (no parent secrets leak).
+        backend = LocalUnprivilegedBackend(strict_env=True)
+        spec = RunSpec(
+            argv=(
+                sys.executable,
+                "-c",
+                "import os; print('ISTARI_PARENT_SECRET' in os.environ,"
+                " 'PATH' in os.environ)",
+            ),
+            granted=True,
+        )
+        with mock.patch.dict(
+            os.environ, {"ISTARI_PARENT_SECRET": "istari-parent-secret"}
+        ):
+            result = backend.run(spec)
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.stdout.strip(), "False False")
+
+    def test_strict_env_mode_passes_caller_supplied_env_through(self):
+        # PRESERVE: strict-env only scrubs an unspecified (empty) env; a
+        # non-empty caller-supplied env is still passed through exactly.
+        backend = LocalUnprivilegedBackend(strict_env=True)
+        spec = RunSpec(
+            argv=(
+                sys.executable,
+                "-c",
+                "import os; print(os.environ.get('ISTARI_TEST_KEY'))",
+            ),
+            env={"ISTARI_TEST_KEY": "istari-test-value"},
+            granted=True,
+        )
+        result = backend.run(spec)
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.stdout.strip(), "istari-test-value")
+
+    def test_strict_env_defaults_to_disabled(self):
+        # PRESERVE: strict-env is opt-in; the default backend keeps the
+        # R3-F behavior (an empty env inherits the parent environment).
+        self.assertFalse(LocalUnprivilegedBackend().strict_env)
+        self.assertFalse(
+            LocalUnprivilegedBackend().describe()["enforces"]["strict_env"]
+        )
+        self.assertTrue(
+            LocalUnprivilegedBackend(strict_env=True).describe()[
+                "enforces"
+            ]["strict_env"]
+        )
+
+    def test_non_dict_limits_is_denied(self):
+        # Follow-up (S1): a non-dict ``limits`` must fail closed (deny)
+        # instead of raising AttributeError.
+        for limits in ("RLIMIT_CPU", 42, ["RLIMIT_CPU"], None):
+            with self.subTest(limits=limits):
+                with tempfile.TemporaryDirectory() as tmp:
+                    directory = Path(tmp)
+                    marker, spec = self._marker_spec(
+                        directory, granted=True, limits=limits
+                    )
+                    result = resolve_backend("local-unprivileged").run(spec)
+                    self.assertEqual(result.status, "denied")
+                    self.assertIn("limits", (result.reason or "").lower())
+                    self.assertFalse(
+                        marker.exists(), "rejected spec must never execute"
+                    )
+
     def test_missing_executable_reports_error(self):
         # PRESERVE: a missing binary still fails closed as an error result
         # on every launch path (with or without limits).
