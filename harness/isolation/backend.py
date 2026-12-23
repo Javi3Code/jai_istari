@@ -160,9 +160,18 @@ class LocalUnprivilegedBackend(IsolationBackend):
     rlimits are applied through a limits wrapper instead of the thread-
     unsafe ``preexec_fn``. On hosts without the Unix ``resource`` module
     the backend reports unavailable and never runs unisolated.
+
+    Strict-env mode (R1-001 / R3-ENV-INHERIT-LEAST-PRIVILEGE) is opt-in:
+    with ``strict_env=True`` an unspecified (empty) env runs the child with
+    a scrubbed (empty) environment instead of inheriting the full parent
+    environment. The default (``strict_env=False``) keeps the R3-F
+    behavior: an unspecified env inherits the parent environment.
     """
 
     name = "local-unprivileged"
+
+    def __init__(self, strict_env: bool = False):
+        self.strict_env = bool(strict_env)
 
     def run(self, spec: RunSpec) -> RunResult:
         if not isinstance(spec, RunSpec):
@@ -243,6 +252,14 @@ class LocalUnprivilegedBackend(IsolationBackend):
                     "backend (no network by default)"
                 ),
             )
+        if not isinstance(spec.limits, dict):
+            # Follow-up (S1): a non-dict limits fails closed (deny) instead
+            # of raising AttributeError from the validation loop below.
+            return RunResult(
+                status=STATUS_DENIED,
+                backend=self.name,
+                reason=f"limits must be a dict: {spec.limits!r}",
+            )
         for key, value in spec.limits.items():
             if key not in ALLOWED_LIMITS:
                 return RunResult(
@@ -293,8 +310,16 @@ class LocalUnprivilegedBackend(IsolationBackend):
             DEFAULT_TIMEOUT_SECONDS if spec.timeout is None else spec.timeout
         )
         # R3-F: an unspecified (empty) env inherits the parent environment
-        # instead of running the child with an empty one.
-        env = dict(spec.env) if spec.env else None
+        # instead of running the child with an empty one — unless the
+        # operator enabled strict-env mode (R1-001 /
+        # R3-ENV-INHERIT-LEAST-PRIVILEGE), which requires a scrubbed child
+        # environment so parent secrets never leak to a granted child.
+        if spec.env:
+            env = dict(spec.env)
+        elif self.strict_env:
+            env = {}
+        else:
+            env = None
 
         if limits:
             # R4-ISOLATION-PREEXEC-FN-UNSAFE: no preexec_fn (unsafe with
@@ -360,9 +385,12 @@ class LocalUnprivilegedBackend(IsolationBackend):
                 "network": "denied (no network by default)",
                 "resource_limits": sorted(ALLOWED_LIMITS),
                 "env": (
-                    "caller-supplied when given, otherwise inherited from "
-                    "the parent environment"
+                    "scrubbed (empty) child environment when unspecified"
+                    if self.strict_env
+                    else "caller-supplied when given, otherwise inherited "
+                    "from the parent environment"
                 ),
+                "strict_env": self.strict_env,
                 "default_timeout_seconds": DEFAULT_TIMEOUT_SECONDS,
             },
         }
