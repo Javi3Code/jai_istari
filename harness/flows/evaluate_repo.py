@@ -44,13 +44,17 @@ from dataclasses import replace
 from datetime import datetime
 from datetime import timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from harness.deterministic.adapters import (
     DEFAULT_GATE_PROFILE,
     GATE_PROFILES,
     default_adapters,
     normalize_commit,
+)
+from harness.deterministic.capability_governance import (
+    add_capability_arguments,
+    resolve_capability_governance,
 )
 from harness.deterministic.models import (
     Candidate,
@@ -69,6 +73,12 @@ from harness.probabilistic.sanitizer import (
     sanitize_source_label,
     untrusted_markdown_quote,
 )
+
+if TYPE_CHECKING:
+    # Concrete type of the loaded policy (S9); typing-only import keeps the
+    # runtime dependency on istari lazy (the shared resolver imports the
+    # policy loader function-locally as a deliberate dependency boundary).
+    from istari.palantir.capabilities import CapabilityPolicy
 
 SCANNER_NAMES = ("semgrep", "gitleaks", "trivy")
 # Homebrew first on purpose: this host is macOS, where the priority-stack scanners
@@ -126,7 +136,7 @@ def run_evaluation(
     workdir: Path | str | None = None,
     cleanup_failures: list[str] | None = None,
     gate_profile: str = DEFAULT_GATE_PROFILE,
-    capability_policy: object | None = None,
+    capability_policy: CapabilityPolicy | None = None,
     capability_request: CapabilityRequest | None = None,
 ) -> PipelineResult:
     """Runs the pipeline for one candidate and destroys the disposable sandbox.
@@ -1079,115 +1089,48 @@ def build_parser() -> argparse.ArgumentParser:
             "fetched: the text must be given here."
         ),
     )
-    parser.add_argument(
-        "--capability-policy",
-        default=None,
-        metavar="PATH",
-        help=(
-            "Optional path to an operator-provided capability policy JSON "
-            "file. The file must live OUTSIDE the repository working tree: "
-            "an in-tree policy is rejected because the agent can write "
-            "inside the tree. No policy is ever loaded automatically and "
-            "the CLI never writes or modifies the policy. A policy without "
-            "a capability request denies the run fail closed before any "
-            "phase."
-        ),
-    )
-    parser.add_argument(
-        "--capability-wizard",
-        default=None,
-        metavar="WIZARD",
-        help=(
-            "Wizard name for the capability request; requires "
-            "--capability-tool and --capability-policy."
-        ),
-    )
-    parser.add_argument(
-        "--capability-tool",
-        default=None,
-        metavar="TOOL",
-        help=(
-            "Tool name for the capability request; requires "
-            "--capability-wizard and --capability-policy."
-        ),
-    )
-    parser.add_argument(
-        "--capability-resource",
-        default=None,
-        metavar="RESOURCE",
-        help="Optional resource the capability request targets.",
-    )
-    parser.add_argument(
-        "--capability-approval-token",
-        default=None,
-        metavar="TOKEN",
-        help=(
-            "Optional approval token for the capability request; its value "
-            "is scrubbed from the recorded evidence."
-        ),
-    )
+    add_capability_arguments(parser)
     return parser
 
 
-def _capability_governance_from_args(
-    args: argparse.Namespace, parser: argparse.ArgumentParser
-) -> tuple[object | None, CapabilityRequest | None]:
-    """Resolve the optional capability policy/request from CLI arguments.
+# Placeholder that replaces the approval token value in the recorded command
+# line, so the token never appears in durable evidence (S11), matching the
+# --capability-approval-token help-text claim.
+_TOKEN_REDACTED = "[REDACTED]"
 
-    Fail closed and explicit-only (S1/S5): the policy is loaded ONLY from the
-    ``--capability-policy`` argument (never auto-loaded), an empty or
-    whitespace-only value is a usage error (never a silent ungoverned run),
-    and the file must live outside the repository working tree
-    (``load_policy`` rejects in-tree files and symlinks resolving into the
-    tree, which are agent-writable); a capability request requires a policy
-    and a complete wizard/tool pair. Any invalid combination is a usage
-    error (exit 2) before the run starts.
+
+def _scrub_capability_approval_token(parts: list[str]) -> list[str]:
+    """Replaces every approval-token value in ``parts`` with a placeholder.
+
+    Handles both the ``--capability-approval-token TOKEN`` and the
+    ``--capability-approval-token=TOKEN`` forms; every other part is kept
+    verbatim.
     """
-    policy = None
-    if args.capability_policy is not None:
-        if not args.capability_policy.strip():
-            parser.error(
-                "--capability-policy must not be empty or whitespace-only; "
-                "omit the argument to run without a policy"
+    scrubbed: list[str] = []
+    index = 0
+    while index < len(parts):
+        part = parts[index]
+        if part == "--capability-approval-token":
+            scrubbed.append(part)
+            if index + 1 < len(parts):
+                scrubbed.append(_TOKEN_REDACTED)
+                index += 1
+        elif part.startswith("--capability-approval-token="):
+            scrubbed.append(
+                "--capability-approval-token=" + _TOKEN_REDACTED
             )
-        from istari.palantir.capabilities import (
-            CapabilityPolicyError,
-            load_policy,
-        )
-
-        try:
-            policy = load_policy(args.capability_policy)
-        except CapabilityPolicyError as exc:
-            parser.error(f"--capability-policy: {exc}")
-    request = None
-    if (
-        args.capability_wizard
-        or args.capability_tool
-        or args.capability_resource
-        or args.capability_approval_token
-    ):
-        if not args.capability_wizard or not args.capability_tool:
-            parser.error(
-                "a capability request requires both --capability-wizard and "
-                "--capability-tool"
-            )
-        if policy is None:
-            parser.error(
-                "a capability request requires --capability-policy; no "
-                "policy is loaded automatically"
-            )
-        request = CapabilityRequest(
-            wizard=args.capability_wizard,
-            tool=args.capability_tool,
-            resource=args.capability_resource,
-            approval_token=args.capability_approval_token,
-        )
-    return policy, request
+        else:
+            scrubbed.append(part)
+        index += 1
+    return scrubbed
 
 
 def _command_line(argv: list[str] | None) -> str:
     parts = ["python3", "-m", "harness.flows.evaluate_repo"]
     parts.extend(sys.argv[1:] if argv is None else argv)
+    # S11: the approval token is scrubbed from the recorded command line so
+    # it never appears in the durable evidence.
+    parts = _scrub_capability_approval_token(parts)
     return " ".join(shlex.quote(part) for part in parts)
 
 
@@ -1221,7 +1164,7 @@ def main(argv: list[str] | None = None) -> int:
             "derived default title"
         )
 
-    capability_policy, capability_request = _capability_governance_from_args(
+    capability_policy, capability_request = resolve_capability_governance(
         args, parser
     )
 
