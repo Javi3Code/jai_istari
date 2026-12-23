@@ -1,0 +1,434 @@
+"""Behavior tests for the isolation backend abstraction (B5 spike, S1/S3/S4).
+
+Tests go through the public interface of ``harness.isolation`` only:
+
+- the registry resolves backends by name and rejects unknown names;
+- the default backend (``local-unprivileged``) is deny-by-default: an
+  ungranted spec is denied and never executes, a network-requesting spec is
+  denied, and only an explicitly granted spec runs (with resource limits
+  where the stdlib allows);
+- the firecracker/gvisor/runc stubs report ``unavailable`` and never
+  execute, even for a granted spec (S3: fail-closed, never silently
+  unisolated);
+- the isolation package imports no network module;
+- ``harness/`` product code still has no ``istari`` import.
+"""
+
+import ast
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from harness.isolation import (
+    DEFAULT_BACKEND_NAME,
+    IsolationBackend,
+    IsolationError,
+    LocalUnprivilegedBackend,
+    RunResult,
+    RunSpec,
+    StubBackend,
+    backend_names,
+    default_backend,
+    register_backend,
+    resolve_backend,
+    unregister_backend,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+ISOLATION_DIR = REPO_ROOT / "harness" / "isolation"
+HARNESS_DIR = REPO_ROOT / "harness"
+
+NETWORK_MODULE_ROOTS = frozenset(
+    {
+        "socket",
+        "urllib",
+        "http",
+        "ssl",
+        "ftplib",
+        "telnetlib",
+        "smtplib",
+        "poplib",
+        "imaplib",
+        "xmlrpc",
+        "requests",
+        "httpx",
+        "aiohttp",
+    }
+)
+
+# Runtime SDK / client packages for the host-dependent isolation runtimes:
+# no isolation backend may import one (integration ships as stubs only).
+RUNTIME_SDK_ROOTS = frozenset(
+    {
+        "firecracker",
+        "gvisor",
+        "runsc",
+        "runc",
+        "docker",
+        "podman",
+        "kubernetes",
+    }
+)
+
+
+def _unregister_quietly(name: str) -> None:
+    """Cleanup helper: unregister a test backend, tolerating absence."""
+    try:
+        unregister_backend(name)
+    except IsolationError:
+        pass
+
+
+def _imported_roots(path: Path) -> set[str]:
+    """Top-level module roots imported by one Python source file."""
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    roots: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                roots.add(alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom):
+            if node.module:
+                roots.add(node.module.split(".")[0])
+    return roots
+
+
+def _module_level_import_roots(path: Path) -> set[str]:
+    """Module-level import roots, excluding ``if TYPE_CHECKING`` guards.
+
+    Function-local imports live inside function bodies and are not
+    collected: the repo's documented dependency boundary allows lazy,
+    operator-triggered imports (the harness stays importable without the
+    istari wizard package), while eager module-level imports are forbidden.
+    """
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    roots: set[str] = set()
+
+    def _collect(node: ast.stmt):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                roots.add(alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom):
+            if node.module:
+                roots.add(node.module.split(".")[0])
+        elif isinstance(node, ast.If):
+            test = node.test
+            is_type_checking = (
+                isinstance(test, ast.Name)
+                and test.id == "TYPE_CHECKING"
+            ) or (
+                isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
+            )
+            if not is_type_checking:
+                for child in node.body:
+                    _collect(child)
+                for child in node.orelse:
+                    _collect(child)
+
+    for stmt in tree.body:
+        _collect(stmt)
+    return roots
+
+
+class TestRegistry(unittest.TestCase):
+    def test_builtin_names_are_registered(self):
+        self.assertEqual(
+            backend_names(),
+            ["firecracker", "gvisor", "local-unprivileged", "runc"],
+        )
+
+    def test_resolve_returns_the_registered_backend(self):
+        local = resolve_backend("local-unprivileged")
+        self.assertIsInstance(local, LocalUnprivilegedBackend)
+        self.assertEqual(local.name, "local-unprivileged")
+
+        firecracker = resolve_backend("firecracker")
+        self.assertIsInstance(firecracker, StubBackend)
+        self.assertEqual(firecracker.name, "firecracker")
+        self.assertEqual(firecracker.binary, "firecracker")
+
+        gvisor = resolve_backend("gvisor")
+        self.assertIsInstance(gvisor, StubBackend)
+        self.assertEqual(gvisor.binary, "runsc")
+
+        runc = resolve_backend("runc")
+        self.assertIsInstance(runc, StubBackend)
+        self.assertEqual(runc.binary, "runc")
+
+    def test_resolve_unknown_name_raises(self):
+        with self.assertRaises(IsolationError):
+            resolve_backend("no-such-backend")
+
+    def test_default_backend_is_the_local_unprivileged_backend(self):
+        self.assertEqual(DEFAULT_BACKEND_NAME, "local-unprivileged")
+        self.assertIsInstance(default_backend(), LocalUnprivilegedBackend)
+
+    def test_register_backend_validates_input(self):
+        with self.assertRaises(IsolationError):
+            register_backend("not-a-backend")
+
+        class _Fake(IsolationBackend):
+            name = "fake-test-backend"
+
+            def run(self, spec):
+                return RunResult(status="denied", backend=self.name)
+
+            def describe(self):
+                return {"name": self.name, "available": False}
+
+        register_backend(_Fake())
+        self.addCleanup(_unregister_quietly, "fake-test-backend")
+        self.assertIn("fake-test-backend", backend_names())
+        self.assertIsInstance(resolve_backend("fake-test-backend"), _Fake)
+
+    def test_unregister_backend_removes_and_validates(self):
+        class _Temporary(IsolationBackend):
+            name = "temporary-test-backend"
+
+            def run(self, spec):
+                return RunResult(status="denied", backend=self.name)
+
+            def describe(self):
+                return {"name": self.name, "available": False}
+
+        register_backend(_Temporary())
+        self.addCleanup(_unregister_quietly, "temporary-test-backend")
+        self.assertIn("temporary-test-backend", backend_names())
+        removed = unregister_backend("temporary-test-backend")
+        self.assertIsInstance(removed, _Temporary)
+        self.assertNotIn("temporary-test-backend", backend_names())
+        with self.assertRaises(IsolationError):
+            unregister_backend("temporary-test-backend")
+        with self.assertRaises(IsolationError):
+            unregister_backend("no-such-backend")
+
+
+class TestLocalUnprivilegedDenyByDefault(unittest.TestCase):
+    def _marker_spec(self, directory: Path, **kwargs):
+        marker = directory / "executed-marker"
+        argv = ("touch", str(marker))
+        return marker, RunSpec(argv=argv, **kwargs)
+
+    def test_ungranted_spec_is_denied_and_never_executes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            marker, spec = self._marker_spec(directory)
+            result = resolve_backend("local-unprivileged").run(spec)
+            self.assertEqual(result.status, "denied")
+            self.assertIn("grant", (result.reason or "").lower())
+            self.assertFalse(marker.exists(), "denied spec must never execute")
+
+    def test_network_request_is_denied_even_when_granted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            marker, spec = self._marker_spec(directory, granted=True, network=True)
+            result = resolve_backend("local-unprivileged").run(spec)
+            self.assertEqual(result.status, "denied")
+            self.assertIn("network", (result.reason or "").lower())
+            self.assertFalse(marker.exists(), "network spec must never execute")
+
+    def test_empty_argv_is_denied(self):
+        result = resolve_backend("local-unprivileged").run(
+            RunSpec(argv=(), granted=True)
+        )
+        self.assertEqual(result.status, "denied")
+
+    def test_unknown_limit_key_is_denied(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            marker, spec = self._marker_spec(
+                directory, granted=True, limits={"RLIMIT_BOGUS": 1}
+            )
+            result = resolve_backend("local-unprivileged").run(spec)
+            self.assertEqual(result.status, "denied")
+            self.assertFalse(marker.exists(), "rejected spec must never execute")
+
+    def test_negative_limit_value_is_denied(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            marker, spec = self._marker_spec(
+                directory, granted=True, limits={"RLIMIT_CPU": -1}
+            )
+            result = resolve_backend("local-unprivileged").run(spec)
+            self.assertEqual(result.status, "denied")
+            self.assertFalse(marker.exists(), "rejected spec must never execute")
+
+    def test_missing_cwd_is_denied(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            marker, spec = self._marker_spec(
+                Path(tmp), granted=True, cwd=str(Path(tmp) / "no-such-dir")
+            )
+            result = resolve_backend("local-unprivileged").run(spec)
+            self.assertEqual(result.status, "denied")
+            self.assertFalse(marker.exists())
+
+    def test_granted_spec_executes_with_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = RunSpec(
+                argv=(sys.executable, "-c", "print('hello-isolation')"),
+                cwd=tmp,
+                granted=True,
+            )
+            result = resolve_backend("local-unprivileged").run(spec)
+            self.assertEqual(result.status, "ok")
+            self.assertEqual(result.exit_code, 0)
+            self.assertIn("hello-isolation", result.stdout)
+
+    def test_resource_limit_is_applied_to_the_child(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = RunSpec(
+                argv=(
+                    sys.executable,
+                    "-c",
+                    "import resource; print(resource.getrlimit(resource.RLIMIT_CPU)[0])",
+                ),
+                cwd=tmp,
+                limits={"RLIMIT_CPU": 7},
+                granted=True,
+            )
+            result = resolve_backend("local-unprivileged").run(spec)
+            self.assertEqual(result.status, "ok")
+            self.assertEqual(result.stdout.strip(), "7")
+
+    def test_timeout_fails_closed_with_error_result(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = RunSpec(
+                argv=(sys.executable, "-c", "import time; time.sleep(30)"),
+                cwd=tmp,
+                timeout=0.5,
+                granted=True,
+            )
+            result = resolve_backend("local-unprivileged").run(spec)
+            self.assertEqual(result.status, "error")
+            self.assertTrue(result.details.get("timed_out"))
+            self.assertIsNone(result.exit_code)
+
+
+class TestStubBackendsFailClosed(unittest.TestCase):
+    def test_stub_run_reports_unavailable_and_never_executes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            for name in ("firecracker", "gvisor", "runc"):
+                with self.subTest(backend=name):
+                    marker = directory / f"executed-{name}"
+                    spec = RunSpec(
+                        argv=("touch", str(marker)), granted=True
+                    )
+                    result = resolve_backend(name).run(spec)
+                    self.assertEqual(result.status, "unavailable")
+                    self.assertEqual(result.backend, name)
+                    self.assertFalse(
+                        marker.exists(),
+                        f"{name} stub must never execute, even when granted",
+                    )
+
+    def test_stub_run_never_spawns_a_process(self):
+        # Regression (verifier probe): the stub returns unavailable without
+        # spawning — subprocess.run is patched to raise and must stay uncalled.
+        for name in ("firecracker", "gvisor", "runc"):
+            with self.subTest(backend=name):
+                backend = resolve_backend(name)
+                spec = RunSpec(
+                    argv=(sys.executable, "-c", "print('must-not-run')"),
+                    granted=True,
+                )
+                with mock.patch(
+                    "harness.isolation.backend.subprocess.run",
+                    side_effect=AssertionError("stub must not spawn"),
+                ) as run_mock:
+                    result = backend.run(spec)
+                self.assertEqual(result.status, "unavailable")
+                self.assertEqual(result.backend, name)
+                run_mock.assert_not_called()
+
+    def test_describe_reports_host_availability(self):
+        for name in ("firecracker", "gvisor", "runc"):
+            with self.subTest(backend=name):
+                backend = resolve_backend(name)
+                description = backend.describe()
+                self.assertEqual(description["name"], name)
+                self.assertTrue(description["stub"])
+                self.assertFalse(description["integrates"])
+                self.assertIsInstance(description["available"], bool)
+                self.assertEqual(
+                    description["available"],
+                    shutil.which(backend.binary) is not None,
+                )
+
+    def test_local_backend_describe_is_available_and_default(self):
+        description = default_backend().describe()
+        self.assertEqual(description["name"], "local-unprivileged")
+        self.assertTrue(description["available"])
+        self.assertTrue(description["default"])
+
+
+class TestIsolationBackendAbstraction(unittest.TestCase):
+    def test_interface_cannot_be_instantiated(self):
+        with self.assertRaises(TypeError):
+            IsolationBackend()
+
+    def test_run_result_serializes_to_dict(self):
+        result = RunResult(
+            status="denied", backend="local-unprivileged", reason="no grant"
+        )
+        self.assertEqual(
+            result.to_dict(),
+            {
+                "status": "denied",
+                "backend": "local-unprivileged",
+                "exit_code": None,
+                "stdout": "",
+                "stderr": "",
+                "reason": "no grant",
+                "details": {},
+            },
+        )
+
+
+class TestPackageInvariants(unittest.TestCase):
+    def test_isolation_package_imports_no_network_module(self):
+        sources = sorted(ISOLATION_DIR.glob("*.py"))
+        self.assertTrue(sources, "harness/isolation/ must contain source files")
+        for source in sources:
+            with self.subTest(module=source.name):
+                roots = _imported_roots(source)
+                self.assertFalse(
+                    roots & NETWORK_MODULE_ROOTS,
+                    f"{source.name} imports a network module: "
+                    f"{sorted(roots & NETWORK_MODULE_ROOTS)}",
+                )
+
+    def test_isolation_package_imports_no_runtime_sdk(self):
+        # Regression (verifier probe): no firecracker/gvisor/runc runtime
+        # SDK or client package is imported by the isolation package.
+        sources = sorted(ISOLATION_DIR.glob("*.py"))
+        self.assertTrue(sources, "harness/isolation/ must contain source files")
+        for source in sources:
+            with self.subTest(module=source.name):
+                roots = _imported_roots(source)
+                self.assertFalse(
+                    roots & RUNTIME_SDK_ROOTS,
+                    f"{source.name} imports a runtime SDK: "
+                    f"{sorted(roots & RUNTIME_SDK_ROOTS)}",
+                )
+
+    def test_harness_product_code_has_no_module_level_istari_import(self):
+        # The repo's documented dependency boundary: the harness stays
+        # importable without the istari wizard package, so no module-level
+        # istari import is allowed (lazy function-local imports behind an
+        # explicit operator action are the deliberate exception).
+        for source in sorted(HARNESS_DIR.rglob("*.py")):
+            parts = source.relative_to(HARNESS_DIR).parts
+            if "tests" in parts or "__pycache__" in parts:
+                continue
+            with self.subTest(module=str(source.relative_to(REPO_ROOT))):
+                roots = _module_level_import_roots(source)
+                self.assertNotIn("istari", roots)
+
+
+if __name__ == "__main__":
+    unittest.main()
