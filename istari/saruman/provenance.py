@@ -1,34 +1,64 @@
-"""Saruman provenance gate: designed, inert contract.
+"""Saruman provenance gate: offline verification plus operator-granted
+external verifiers (backlog B4).
 
-This module is a DESIGN record for the planned Saruman provenance/SBOM gate
-(Loop 3 of the self-improvement spec). It defines the shape of a provenance
-record — artifact identity, SBOM presence, signature verification, SLSA
-level — and a deterministic decision function, but it implements nothing
-executable:
+This module is the consumption point for provenance verification. It
+implements two verification layers and composes them deny-only:
 
-- no signing or signature verification is performed; no cosign, Syft,
-  SLSA verifier or GUAC tool is installed or wired;
-- no subprocess is spawned and no external tool is invoked;
-- no network access of any kind;
-- no file is read or written at import time;
-- :func:`evaluate_provenance` only inspects the record it is given and
-  returns a decision; it never executes anything.
+- **Offline verification (standard library only, no external tools):**
+  :func:`verify_digests` verifies recorded SHA-256 digests against the
+  Saruman SBOM manifest produced by :mod:`istari.saruman.sbom`, and
+  :func:`verify_attestation` parses and structurally checks Sigstore/
+  cosign-style bundles or SLSA (in-toto) attestations when present as
+  local files.
+- **Controlled execution (operator-granted only):** external verifiers
+  (cosign, syft, slsa-verifier, guac) are invoked ONLY through an explicit
+  :class:`VerifierGrant` supplied by the operator, carrying the tool path
+  and full command. This module never installs, downloads or auto-runs
+  anything; a missing or unavailable tool is reported as unavailable and
+  never silently passes (fail-closed).
 
-Offline verification with real tooling is a planned extension, recorded in
-the research log; see :func:`describe`.
+Composition is deny-only: :func:`verify_provenance` only ever adds
+blocking reasons — no check can relax another check's reasons, and
+``allowed`` is true only when no reason was produced.
+
+The pure record contract (:class:`Artifact`, :class:`ProvenanceRecord`,
+:func:`evaluate_provenance`) is preserved unchanged: it inspects recorded
+claims and returns a deterministic decision without executing anything.
+
+Boundaries, stated honestly:
+
+- no network access of any kind is performed by this module; a granted
+  verifier command runs with the operator's own privileges and the module
+  adds no network access to it;
+- cosign bundle checks are structural only: cryptographic signature
+  verification requires an operator-granted verifier invocation;
+- no file is read or written at import time, and no process is spawned at
+  import time.
 """
 
 from __future__ import annotations
 
+import json
 import re
+import shutil
+import subprocess
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
+
+from istari.saruman import sbom as _sbom
 
 __all__ = [
     "ProvenanceError",
     "Artifact",
     "ProvenanceRecord",
+    "VerifierGrant",
+    "VERIFIER_TOOLS",
     "evaluate_provenance",
+    "verify_digests",
+    "verify_attestation",
+    "run_verifier",
+    "verify_provenance",
     "describe",
 ]
 
@@ -39,6 +69,35 @@ MIN_SLSA_LEVEL = 0
 MAX_SLSA_LEVEL = 4
 # A record is allowed only at SLSA level 1 or above.
 MIN_ALLOWED_SLSA_LEVEL = 1
+
+#: External verifier tools that may be run, and only when the operator
+#: explicitly grants an invocation via :class:`VerifierGrant`. Nothing in
+#: this module installs, downloads or auto-runs any of them.
+VERIFIER_TOOLS = ("cosign", "syft", "slsa-verifier", "guac")
+
+# in-toto statement types accepted for offline attestation parsing.
+_IN_TOTO_STATEMENT_TYPES = frozenset(
+    {
+        "https://in-toto.io/Statement/v0.1",
+        "https://in-toto.io/Statement/v1",
+    }
+)
+
+# A predicate type is treated as SLSA provenance when its host has an
+# "slsa" label (e.g. slsa.dev) or its path contains an "slsa" segment.
+# Substring matching is deliberately not used: "notslsa" must be denied.
+_SLSA_PREDICATE_SEGMENT = "slsa"
+
+
+def _is_slsa_predicate_type(predicate_type: str) -> bool:
+    """Segment-aware SLSA predicateType detection (no URL library needed)."""
+    lowered = predicate_type.lower()
+    rest = lowered.split("://", 1)[-1]
+    authority, _, path = rest.partition("/")
+    host = authority.rpartition("@")[2].partition(":")[0]
+    if _SLSA_PREDICATE_SEGMENT in host.split("."):
+        return True
+    return _SLSA_PREDICATE_SEGMENT in path.split("/")
 
 
 class ProvenanceError(ValueError):
@@ -111,6 +170,43 @@ class ProvenanceRecord:
         return self
 
 
+@dataclass(frozen=True)
+class VerifierGrant:
+    """One explicit, operator-granted invocation of an external verifier.
+
+    The operator supplies the tool name (one of :data:`VERIFIER_TOOLS`) and
+    the full command as a sequence of argv elements — never a shell string.
+    The module executes the command with ``shell=False`` and the given
+    timeout; it never installs, downloads or auto-runs the tool.
+    """
+
+    tool: str
+    command: tuple[str, ...]
+    timeout_seconds: float = 60.0
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.tool, str) or self.tool not in VERIFIER_TOOLS:
+            raise ProvenanceError(
+                f"tool must be one of {VERIFIER_TOOLS}"
+            )
+        if not isinstance(self.command, (tuple, list)) or not self.command:
+            raise ProvenanceError(
+                "command must be a non-empty sequence of strings"
+            )
+        object.__setattr__(self, "command", tuple(self.command))
+        for index, part in enumerate(self.command):
+            if not isinstance(part, str) or not part:
+                raise ProvenanceError(
+                    f"command[{index}] must be a non-empty string"
+                )
+        if isinstance(self.timeout_seconds, bool) or not isinstance(
+            self.timeout_seconds, (int, float)
+        ):
+            raise ProvenanceError("timeout_seconds must be a positive number")
+        if self.timeout_seconds <= 0:
+            raise ProvenanceError("timeout_seconds must be positive")
+
+
 def evaluate_provenance(record: ProvenanceRecord) -> dict[str, Any]:
     """Return a deterministic decision for one provenance record.
 
@@ -134,20 +230,295 @@ def evaluate_provenance(record: ProvenanceRecord) -> dict[str, Any]:
     }
 
 
+def run_verifier(grant: VerifierGrant) -> dict[str, Any]:
+    """Run one operator-granted verifier command and report the outcome.
+
+    Fail-closed: a missing or unavailable executable is reported as
+    ``unavailable`` with a blocking reason and never silently passes; a
+    non-zero exit is ``failed``; a timeout is ``timeout``. The command runs
+    with ``shell=False`` exactly as granted — argv elements are never
+    shell-split. Nothing is installed or downloaded.
+    """
+    if not isinstance(grant, VerifierGrant):
+        raise ProvenanceError("grant must be a VerifierGrant")
+    result: dict[str, Any] = {
+        "tool": grant.tool,
+        "status": "unavailable",
+        "returncode": None,
+        "stdout": "",
+        "stderr": "",
+        "reasons": [f"verifier_unavailable:{grant.tool}"],
+    }
+    if shutil.which(grant.command[0]) is None:
+        return result
+    try:
+        completed = subprocess.run(
+            list(grant.command),
+            capture_output=True,
+            text=True,
+            timeout=grant.timeout_seconds,
+            shell=False,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        result["status"] = "timeout"
+        result["reasons"] = [f"verifier_timeout:{grant.tool}"]
+        return result
+    except OSError:
+        # The executable vanished or cannot be executed: unavailable,
+        # fail-closed, never a silent pass.
+        return result
+    result["returncode"] = completed.returncode
+    result["stdout"] = completed.stdout
+    result["stderr"] = completed.stderr
+    if completed.returncode == 0:
+        result["status"] = "ok"
+        result["reasons"] = []
+    else:
+        result["status"] = "failed"
+        result["reasons"] = [f"verifier_failed:{grant.tool}"]
+    return result
+
+
+def verify_digests(
+    root: str | Path, manifest_path: str | Path
+) -> dict[str, Any]:
+    """Verify recorded SHA-256 digests against the Saruman SBOM manifest.
+
+    Reuses :func:`istari.saruman.sbom.load_manifest` and
+    :func:`istari.saruman.sbom.verify_root`: the tree is compared against
+    the loaded manifest and every mismatched relative path becomes a
+    blocking ``digest_mismatch:<path>`` reason. A missing or invalid
+    manifest, or an unreadable root, fails closed. Read-only: the verified
+    tree is never modified and no process is spawned.
+    """
+    try:
+        manifest = _sbom.load_manifest(manifest_path)
+    except _sbom.SbomError:
+        return {
+            "allowed": False,
+            "reasons": ["sbom_manifest_invalid"],
+            "mismatches": [],
+        }
+    try:
+        mismatches = _sbom.verify_root(root, manifest)
+    except _sbom.SbomError:
+        return {
+            "allowed": False,
+            "reasons": ["sbom_root_invalid"],
+            "mismatches": [],
+        }
+    reasons = [f"digest_mismatch:{path}" for path in mismatches]
+    return {
+        "allowed": not reasons,
+        "reasons": reasons,
+        "mismatches": mismatches,
+    }
+
+
+def _dedupe(reasons: list[str]) -> list[str]:
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for reason in reasons:
+        if reason not in seen:
+            seen.add(reason)
+            ordered.append(reason)
+    return ordered
+
+
+def _check_slsa_statement(
+    data: dict[str, Any], expected_sha256: str | None
+) -> dict[str, Any]:
+    reasons: list[str] = []
+    subjects = data.get("subjects")
+    if subjects is None:
+        subjects = data.get("subject")
+    if not isinstance(subjects, list) or not subjects:
+        reasons.append("attestation_invalid")
+        subjects = []
+    digests: list[str] = []
+    for subject in subjects:
+        if not isinstance(subject, dict):
+            continue
+        digest = subject.get("digest")
+        if isinstance(digest, dict):
+            for key, value in digest.items():
+                if key.lower() == "sha256" and isinstance(value, str):
+                    digests.append(value.lower())
+    if not digests:
+        reasons.append("attestation_invalid")
+    predicate_type = data.get("predicateType")
+    if not isinstance(predicate_type, str) or not predicate_type:
+        reasons.append("attestation_invalid")
+    elif not _is_slsa_predicate_type(predicate_type):
+        reasons.append("attestation_predicate_not_slsa")
+    if expected_sha256 is not None and digests:
+        if expected_sha256.lower() not in digests:
+            reasons.append("attestation_digest_mismatch")
+    return {
+        "allowed": not reasons,
+        "reasons": _dedupe(reasons),
+        "kind": "slsa-attestation",
+    }
+
+
+def _check_cosign_bundle(data: dict[str, Any]) -> dict[str, Any]:
+    reasons: list[str] = []
+    if not isinstance(data.get("verificationMaterial"), dict):
+        reasons.append("attestation_invalid")
+    return {
+        "allowed": not reasons,
+        "reasons": _dedupe(reasons),
+        "kind": "cosign-bundle",
+    }
+
+
+def verify_attestation(
+    path: str | Path, expected_sha256: str | None = None
+) -> dict[str, Any]:
+    """Parse and check a Sigstore/cosign-style bundle or SLSA attestation
+    offline, when present as a local file.
+
+    Recognises in-toto statements (``_type`` in
+    ``https://in-toto.io/Statement/v0.1`` / ``.../v1``) with an SLSA
+    ``predicateType``, and cosign/Sigstore bundles (``mediaType``
+    mentioning ``sigstore`` or ``cosign``). When ``expected_sha256`` is
+    given, the attestation's subject digest must match it.
+
+    Fail-closed: a missing file, malformed JSON, an unrecognized document,
+    a non-SLSA predicate or a digest mismatch each produce blocking
+    reasons. Bundle checks are structural only: cryptographic signature
+    verification requires an operator-granted verifier invocation. No
+    process is spawned and no network access occurs.
+    """
+    if expected_sha256 is not None and (
+        not isinstance(expected_sha256, str)
+        or not _SHA256_PATTERN.match(expected_sha256)
+    ):
+        raise ProvenanceError(
+            "expected_sha256 must be exactly 64 lowercase hex characters"
+        )
+    file_path = Path(path)
+    if not file_path.is_file():
+        return {
+            "allowed": False,
+            "reasons": ["attestation_missing"],
+            "kind": None,
+        }
+    try:
+        data = json.loads(file_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return {
+            "allowed": False,
+            "reasons": ["attestation_invalid"],
+            "kind": None,
+        }
+    if not isinstance(data, dict):
+        return {
+            "allowed": False,
+            "reasons": ["attestation_invalid"],
+            "kind": None,
+        }
+    if data.get("_type") in _IN_TOTO_STATEMENT_TYPES:
+        return _check_slsa_statement(data, expected_sha256)
+    media_type = data.get("mediaType")
+    if isinstance(media_type, str) and (
+        "sigstore" in media_type.lower() or "cosign" in media_type.lower()
+    ):
+        return _check_cosign_bundle(data)
+    return {
+        "allowed": False,
+        "reasons": ["attestation_unrecognized"],
+        "kind": None,
+    }
+
+
+def verify_provenance(
+    record: ProvenanceRecord,
+    root: str | Path | None = None,
+    manifest_path: str | Path | None = None,
+    attestation_path: str | Path | None = None,
+    grants: Any = (),
+) -> dict[str, Any]:
+    """Compose the full provenance verification for one record.
+
+    Runs, in order: the pure record decision (:func:`evaluate_provenance`),
+    the offline digest verification against the Saruman SBOM manifest (when
+    ``root`` and ``manifest_path`` are given), the offline attestation/bundle
+    check (when ``attestation_path`` is given, with the record's artifact
+    digest as expected value), and every operator-granted verifier
+    (:class:`VerifierGrant`).
+
+    Deny-only composition: reasons only ever accumulate across checks — no
+    check can relax or remove another check's reasons — and ``allowed`` is
+    true only when no reason was produced. A missing or unavailable verifier
+    tool is reported as unavailable and never silently passes.
+    """
+    if not isinstance(record, ProvenanceRecord):
+        raise ProvenanceError("record must be a ProvenanceRecord")
+    record.validate()
+    if manifest_path is not None and root is None:
+        raise ProvenanceError("root is required when manifest_path is given")
+    if grants is None:
+        grants = ()
+    if isinstance(grants, (str, bytes)) or not hasattr(grants, "__iter__"):
+        raise ProvenanceError("grants must be an iterable of VerifierGrant")
+
+    checks: dict[str, Any] = {}
+    record_decision = evaluate_provenance(record)
+    checks["record"] = record_decision
+    reasons: list[str] = list(record_decision["reasons"])
+
+    if manifest_path is not None:
+        digest_result = verify_digests(root, manifest_path)
+        checks["digests"] = digest_result
+        reasons.extend(digest_result["reasons"])
+
+    if attestation_path is not None:
+        attestation_result = verify_attestation(
+            attestation_path, expected_sha256=record.artifact.sha256
+        )
+        checks["attestation"] = attestation_result
+        reasons.extend(attestation_result["reasons"])
+
+    verifier_results = [run_verifier(grant) for grant in grants]
+    if verifier_results:
+        checks["verifiers"] = verifier_results
+        for verifier_result in verifier_results:
+            reasons.extend(verifier_result["reasons"])
+
+    return {
+        "allowed": not reasons,
+        "reasons": reasons,
+        "slsa_level": record.slsa_level,
+        "checks": checks,
+    }
+
+
 def describe() -> dict[str, Any]:
     """Truthfully describe what this module is and is not."""
     return {
         "module": "istari.saruman.provenance",
-        "status": "designed-inert",
+        "status": "implemented",
         "wired_tools": [],
-        "planned_tools": ["cosign", "syft", "slsa-verifier", "guac"],
+        "operator_granted_tools": list(VERIFIER_TOOLS),
         "notes": [
-            "Cosign, Syft, SLSA verifier and GUAC tooling are not "
-            "installed or wired; this is a designed contract only.",
-            "evaluate_provenance inspects recorded claims and returns a "
-            "decision; it never signs, verifies with external tools, spawns "
-            "processes or touches the network.",
-            "Offline verification with real provenance tooling is planned "
-            "as a future extension and is not implemented here.",
+            "Offline verification is implemented with the Python standard "
+            "library only: recorded SHA-256 digests are verified against "
+            "the Saruman SBOM manifest (istari/saruman/sbom.py), and "
+            "Sigstore/cosign-style bundles and SLSA attestations are "
+            "parsed and structurally checked offline when present as local "
+            "files.",
+            "External verifiers (cosign, syft, slsa-verifier, guac) are "
+            "never installed, downloaded or auto-run: they execute only via "
+            "an explicit operator-granted VerifierGrant carrying the tool "
+            "path and command, and a missing or unavailable tool is "
+            "reported as unavailable, never silently passed.",
+            "Verification is fail-closed and deny-only: every failed check "
+            "adds blocking reasons, no check can relax another, and "
+            "allowed is true only when no reason was produced.",
+            "Cosign bundle checks are structural only: cryptographic "
+            "signature verification requires an operator-granted verifier "
+            "invocation.",
         ],
     }

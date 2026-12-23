@@ -15,12 +15,19 @@ paths, byte sizes, SHA-256 digests) with an operator CLI at
 ``python3 -m istari.saruman``. Additionally, :mod:`istari.saruman.cyclonedx`
 builds an offline CycloneDX 1.5 JSON component/dependency SBOM from Python
 ecosystem manifests (requirements.txt, pyproject.toml) with generation and
-verification CLI modes (audit A8). Planned, not wired: external provenance
-tooling (cosign signature verification, Syft SBOM generation, SLSA
-verification, GUAC graph) is recorded in the research log as a planned
-extension; nothing here invokes or wires those tools. The designed, inert
-provenance gate contract lives in :mod:`istari.saruman.provenance` and is
-re-exported below.
+verification CLI modes (audit A8). Provenance verification is implemented
+in :mod:`istari.saruman.provenance`, the consumption point: offline
+SHA-256 digest verification against the Saruman SBOM manifest, offline
+parsing of in-toto/SLSA attestations and cosign/Sigstore bundles
+(structural checks only — cryptographic signature verification requires a
+granted verifier), and external verifier tools (cosign, syft,
+slsa-verifier, guac) that are never auto-installed, downloaded or
+auto-run and execute only via explicit operator-granted invocations
+carrying the tool path/command. Composition is deny-only (failed checks
+only add blocking reasons) and fail-closed: a missing, unavailable or
+timing-out verifier is reported, never silently passed. The record
+contract (:class:`Artifact`, :class:`ProvenanceRecord`,
+:func:`evaluate_provenance`) is re-exported below.
 """
 
 from harness.deterministic.models import (
