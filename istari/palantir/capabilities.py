@@ -507,6 +507,10 @@ class CapabilityPolicy:
             # exception the deny-only check raises: fail closed. The check
             # can only ADD blocking, so an unexpected exception never
             # relaxes an allow and never escapes as a crash.
+            # Deliberately ``Exception``, not ``BaseException``: a
+            # ``KeyboardInterrupt`` (or any other non-Exception base
+            # exception) must propagate, never be swallowed into a
+            # fail-closed decision.
             return Decision(
                 allowed=False,
                 reason=f"standing grant check failed closed: {exc}",
