@@ -13,8 +13,8 @@ nothing marked `designed` or `planned` is installed, active or wired.
 | --- | --- | --- |
 | Bombadil | Sovereign root of the domain; deny-only grant check, never an allow/deny verdict | designed, inert |
 | Gandalf | The trust gate: deterministic security gate with strict/normal/exploratory profiles (deny-only), hardened scanners, SHA-256 integrity, advisory heuristics, local adversarial regression battery | implemented |
-| Radagast | Monitoring: Level-1 sanitize-and-record flow; one-pass local watch with kill switch and lock | implemented; scheduler/daemon planned |
-| Saruman | Acquisition and supply chain: nine-phase pipeline, adversarially validated sandbox, offline SHA-256 SBOM | implemented; provenance tooling designed/planned |
+| Radagast | Monitoring: Level-1 sanitize-and-record flow; one-pass local watch with kill switch and lock; interval scheduler (`run-scheduled`/`emit-launchd`, plist printed never installed) | implemented; resident daemon planned |
+| Saruman | Acquisition and supply chain: nine-phase pipeline, adversarially validated sandbox, offline SHA-256 file-manifest SBOM and offline CycloneDX 1.5 component/dependency SBOM | implemented; provenance tooling designed/planned |
 | Blue Wizards | Exploratory research: evidence-only expedition runner, zero egress by default | implemented; live expeditions planned |
 | palantir | Shared magic: sanitizer, provenance labels, capability-grant policy | implemented; policy activation planned |
 | silmaril (abliterated LLM connector) | Gandalf reasoning support only | designed, disabled |
@@ -43,13 +43,20 @@ Module filenames inside the packages (`magic.py`, `capabilities.py`,
 Honest boundaries (third external audit, hardening pass): the sandbox writes a
 unique per-launch profile (`sandbox-<uuid>.sb`, O_EXCL, mode 0444) in a
 parent-owned directory outside the child's write scope and re-verifies it by
-SHA-256 before, during (every 10 ms) and after each launch, failing closed —
-but a same-user parent-side compromise during execution is outside what the
-sandbox can prevent, and a poison restored between two polls is a theoretical
-detection window; this is not full privilege separation. The offline SBOM is a
-deterministic SHA-256 file manifest, not a component/dependency SBOM and not a
-CycloneDX or SPDX substitute. Capability-policy activation is an operator
-decision: the harness never loads policy files itself.
+SHA-256 before, during (adaptive watcher cadence: 10 ms only in the tight
+launch window, then doubling up to `WATCH_POLL_INTERVAL_MAX` = 250 ms) and
+after each launch, failing closed — but a same-user parent-side compromise
+during execution is outside what the sandbox can prevent, and a poison
+restored between two polls is a theoretical detection window; this is not full
+privilege separation. The offline SBOMs are deterministic and local: a
+SHA-256 file manifest (`istari/saruman/sbom.py`) and an offline CycloneDX 1.5
+component/dependency SBOM (`istari/saruman/cyclonedx.py`, CLI
+`cyclonedx`/`cyclonedx-verify`, a manifest-derived component inventory, not a
+resolved dependency graph); SPDX remains not implemented. Generation and
+verification walk the tree and read files: the manifest is not a
+transactional snapshot of the tree.
+Capability-policy activation is an operator decision: the harness never loads
+policy files itself.
 
 ## Quick start
 
@@ -59,9 +66,17 @@ Operator entry points (stdlib-only Python 3, no installs):
 # Radagast: one-pass local watch (read-only signals, kill switch, single-instance lock)
 python3 -m istari.radagast watch --plan <plan.json> --evidence <file.md> --lock <lock-file> --kill-switch <file>
 
+# Radagast: interval scheduler (launchd plist is printed, never installed)
+python3 -m istari.radagast run-scheduled --interval <seconds> --paths <signal-path>
+python3 -m istari.radagast emit-launchd --interval <seconds> --paths <signal-path>
+
 # Saruman: offline SHA-256 SBOM generation and verification
 python3 -m istari.saruman sbom <directory> --out <manifest.json>
 python3 -m istari.saruman verify <directory> --manifest <manifest.json>
+
+# Saruman: offline CycloneDX 1.5 component/dependency SBOM
+python3 -m istari.saruman cyclonedx <directory> -o <sbom.json>
+python3 -m istari.saruman cyclonedx-verify <directory> <sbom.json>
 
 # Blue Wizards: evidence-only expedition plan (inert without an operator-granted fetcher)
 python3 -m istari.blue plan --scope <scope.json>
