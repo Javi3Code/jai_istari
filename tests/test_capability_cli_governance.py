@@ -594,7 +594,10 @@ class TestDeterministicCliWiring(PolicyFileMixin, unittest.TestCase):
         self.assertIn("--capability-approval-token", stderr.getvalue())
 
     def test_empty_token_with_invalid_policy_still_fails_closed(self):
-        # S2 advisory: policy load precedes the token check; both fail closed.
+        # S2 advisory: an empty token with an invalid policy fails closed;
+        # the token check takes precedence over the policy load (S2 error
+        # precedence, review-15a49d9) — the empty-token usage error is the
+        # one reported, and the run never starts.
         bad = self.base / "bad.json"; bad.write_text("{ not json")
         stderr = io.StringIO()
         with mock.patch.object(self.cli, "default_adapters") as factory, (
@@ -603,6 +606,28 @@ class TestDeterministicCliWiring(PolicyFileMixin, unittest.TestCase):
             self.cli.main(self._base_argv()
                 + ["--capability-policy", str(bad), "--capability-approval-token", ""])
         self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("error: --capability-approval-token", stderr.getvalue())
+        factory.assert_not_called()
+
+    def test_empty_token_precedence_over_policy_load_error(self):
+        # review-15a49d9 S2 error precedence: an empty --capability-approval-
+        # token is rejected BEFORE any governance evaluation, so with an
+        # invalid policy the reported error is the empty-token usage error,
+        # never the policy-load error. Both fail closed; the precedence is
+        # what this test pins.
+        bad = self.base / "bad.json"; bad.write_text("{ not json")
+        stderr = io.StringIO()
+        with mock.patch.object(self.cli, "default_adapters") as factory, (
+            contextlib.redirect_stderr(stderr)
+        ), self.assertRaises(SystemExit) as ctx:
+            self.cli.main(self._base_argv()
+                + ["--capability-policy", str(bad), "--capability-approval-token", ""])
+        self.assertEqual(ctx.exception.code, 2)
+        stderr_text = stderr.getvalue()
+        self.assertIn("error: --capability-approval-token", stderr_text)
+        self.assertIn("empty or whitespace-only", stderr_text)
+        # The policy-load error must NOT be the reported error.
+        self.assertNotIn("error: --capability-policy", stderr_text)
         factory.assert_not_called()
 
     def test_recorded_command_scrubs_the_approval_token(self):
@@ -750,6 +775,33 @@ class TestDeterministicCliWiring(PolicyFileMixin, unittest.TestCase):
             )
         self.assertEqual(ctx.exception.code, 2)
         self.assertIn("istari", stderr.getvalue())
+        factory.assert_not_called()
+
+    def test_loader_side_missing_dependency_is_reported_as_loader_defect(self):
+        # R3-E / R4-POLICY-CLASSIFIER-MISATTRIBUTES-LOADER-IMPORT-FAILURE:
+        # a ModuleNotFoundError raised by load_policy itself (a loader-side
+        # missing transitive dependency) is a LOADER DEFECT, never
+        # mislabelled as an unavailable governance path. The
+        # ModuleNotFoundError handler must wrap ONLY the istari import, not
+        # the load_policy call. Still fails closed (exit 2).
+        policy_path = self.write_policy()
+        stderr = io.StringIO()
+        with mock.patch.object(self.cli, "default_adapters") as factory, (
+            contextlib.redirect_stderr(stderr)
+        ), mock.patch(
+            "istari.palantir.capabilities.load_policy",
+            side_effect=ModuleNotFoundError("No module named 'json5'", name="json5"),
+        ), self.assertRaises(SystemExit) as ctx:
+            self.cli.main(
+                self._base_argv() + ["--capability-policy", str(policy_path)]
+            )
+        self.assertEqual(ctx.exception.code, 2)
+        stderr_text = stderr.getvalue()
+        self.assertIn("loader defect", stderr_text)
+        self.assertIn("ModuleNotFoundError", stderr_text)
+        self.assertIn("json5", stderr_text)
+        # Never mislabelled as an unavailable governance path.
+        self.assertNotIn("istari package is required", stderr_text)
         factory.assert_not_called()
 
 
@@ -1347,6 +1399,107 @@ class TestEvaluateRepoCliWiring(PolicyFileMixin, unittest.TestCase):
         self.assertIn("--capability-approval-token", stderr.getvalue())
         runner.assert_not_called()
 
+    def test_recorded_evidence_scrubs_abbreviated_approval_token(self):
+        # R1-flow-cli-token-exposure pin at the flow CLI: an abbreviated
+        # approval-token flag (e.g. --capability-a) is scrubbed from the
+        # recorded Markdown evidence exactly like the full spelling — the
+        # token never appears in durable evidence.
+        token = "abbrev-flow-secret-token-xyz789"
+        evidence_path = self.base / "evidence.md"
+        stdout = io.StringIO()
+        with mock.patch.object(
+            evaluate_repo, "run_evaluation", return_value=self._fake_result()
+        ), mock.patch.object(
+            evaluate_repo, "probe_scanner_versions", return_value={}
+        ), contextlib.redirect_stdout(stdout):
+            code = evaluate_repo.main(
+                self._base_argv()
+                + [
+                    "--capability-policy",
+                    str(self.write_policy()),
+                    "--capability-wizard",
+                    "gandalf",
+                    "--capability-tool",
+                    "static_scan",
+                    "--capability-a",
+                    token,
+                    "--evidence",
+                    str(evidence_path),
+                ]
+            )
+        self.assertEqual(code, 0)
+        markdown = evidence_path.read_text(encoding="utf-8")
+        self.assertNotIn(token, markdown)
+        self.assertIn("[REDACTED]", markdown)
+
+    def test_recorded_evidence_scrubs_abbreviated_inline_approval_token(self):
+        # R1-flow-cli-token-exposure pin at the flow CLI: the abbreviated
+        # inline --capability-approval-tok=SECRET form is scrubbed as well.
+        token = "abbrev-inline-flow-secret-xyz789"
+        evidence_path = self.base / "evidence.md"
+        stdout = io.StringIO()
+        with mock.patch.object(
+            evaluate_repo, "run_evaluation", return_value=self._fake_result()
+        ), mock.patch.object(
+            evaluate_repo, "probe_scanner_versions", return_value={}
+        ), contextlib.redirect_stdout(stdout):
+            code = evaluate_repo.main(
+                self._base_argv()
+                + [
+                    "--capability-policy",
+                    str(self.write_policy()),
+                    "--capability-wizard",
+                    "gandalf",
+                    "--capability-tool",
+                    "static_scan",
+                    f"--capability-approval-tok={token}",
+                    "--evidence",
+                    str(evidence_path),
+                ]
+            )
+        self.assertEqual(code, 0)
+        markdown = evidence_path.read_text(encoding="utf-8")
+        self.assertNotIn(token, markdown)
+        self.assertIn("[REDACTED]", markdown)
+
+    def test_json_report_never_contains_the_approval_token(self):
+        # R1-flow-cli-token-exposure pin at the flow CLI: the durable JSON
+        # report (stdout and --report file) never contains the approval
+        # token in any form, while the Markdown evidence carries the
+        # scrubbed command line.
+        token = "report-secret-token-xyz789"
+        report_path = self.base / "report.json"
+        evidence_path = self.base / "evidence.md"
+        stdout = io.StringIO()
+        with mock.patch.object(
+            evaluate_repo, "run_evaluation", return_value=self._fake_result()
+        ), mock.patch.object(
+            evaluate_repo, "probe_scanner_versions", return_value={}
+        ), contextlib.redirect_stdout(stdout):
+            code = evaluate_repo.main(
+                self._base_argv()
+                + [
+                    "--capability-policy",
+                    str(self.write_policy()),
+                    "--capability-wizard",
+                    "gandalf",
+                    "--capability-tool",
+                    "static_scan",
+                    "--capability-approval-token",
+                    token,
+                    "--report",
+                    str(report_path),
+                    "--evidence",
+                    str(evidence_path),
+                ]
+            )
+        self.assertEqual(code, 0)
+        self.assertNotIn(token, stdout.getvalue())
+        self.assertNotIn(token, report_path.read_text(encoding="utf-8"))
+        markdown = evidence_path.read_text(encoding="utf-8")
+        self.assertNotIn(token, markdown)
+        self.assertIn("[REDACTED]", markdown)
+
     def test_loader_defect_is_reported_as_such(self):
         # S3 at the flow CLI: a failure of the policy loader itself is a
         # loader defect, reported as such — never conflated with a
@@ -1411,6 +1564,51 @@ class TestEvaluateRepoCliWiring(PolicyFileMixin, unittest.TestCase):
             )
         self.assertEqual(ctx.exception.code, 2)
         self.assertIn("istari", stderr.getvalue())
+        runner.assert_not_called()
+
+    def test_loader_side_missing_dependency_is_reported_as_loader_defect(self):
+        # R3-E / R4-POLICY-CLASSIFIER-MISATTRIBUTES-LOADER-IMPORT-FAILURE
+        # at the flow CLI: a ModuleNotFoundError raised by load_policy
+        # itself (a loader-side missing transitive dependency) is a LOADER
+        # DEFECT, never mislabelled as an unavailable governance path.
+        # Still fails closed (exit 2).
+        policy_path = self.write_policy()
+        stderr = io.StringIO()
+        with mock.patch.object(evaluate_repo, "run_evaluation") as runner, (
+            contextlib.redirect_stderr(stderr)
+        ), mock.patch(
+            "istari.palantir.capabilities.load_policy",
+            side_effect=ModuleNotFoundError("No module named 'json5'", name="json5"),
+        ), self.assertRaises(SystemExit) as ctx:
+            evaluate_repo.main(
+                self._base_argv() + ["--capability-policy", str(policy_path)]
+            )
+        self.assertEqual(ctx.exception.code, 2)
+        stderr_text = stderr.getvalue()
+        self.assertIn("loader defect", stderr_text)
+        self.assertIn("ModuleNotFoundError", stderr_text)
+        self.assertIn("json5", stderr_text)
+        # Never mislabelled as an unavailable governance path.
+        self.assertNotIn("istari package is required", stderr_text)
+        runner.assert_not_called()
+
+    def test_empty_token_precedence_over_policy_load_error(self):
+        # review-15a49d9 S2 error precedence at the flow CLI: an empty
+        # --capability-approval-token is rejected BEFORE any governance
+        # evaluation, so with an invalid policy the reported error is the
+        # empty-token usage error, never the policy-load error.
+        bad = self.base / "bad.json"; bad.write_text("{ not json")
+        stderr = io.StringIO()
+        with mock.patch.object(evaluate_repo, "run_evaluation") as runner, (
+            contextlib.redirect_stderr(stderr)
+        ), self.assertRaises(SystemExit) as ctx:
+            evaluate_repo.main(self._base_argv()
+                + ["--capability-policy", str(bad), "--capability-approval-token", ""])
+        self.assertEqual(ctx.exception.code, 2)
+        stderr_text = stderr.getvalue()
+        self.assertIn("error: --capability-approval-token", stderr_text)
+        self.assertIn("empty or whitespace-only", stderr_text)
+        self.assertNotIn("error: --capability-policy", stderr_text)
         runner.assert_not_called()
 
     def test_symlink_into_repository_is_rejected(self):
