@@ -33,7 +33,6 @@ from typing import Any
 
 from istari.bombadil.domain_root import (
     DomainRoot,
-    DomainRootError,
     evaluate_grant_request,
 )
 
@@ -503,8 +502,11 @@ class CapabilityPolicy:
             )
         try:
             result = evaluate_grant_request(self.domain_root, resource, tool)
-        except DomainRootError as exc:
-            # Malformed root or hostile domain shape: fail closed.
+        except Exception as exc:
+            # Malformed root, hostile domain shape, or any arbitrary
+            # exception the deny-only check raises: fail closed. The check
+            # can only ADD blocking, so an unexpected exception never
+            # relaxes an allow and never escapes as a crash.
             return Decision(
                 allowed=False,
                 reason=f"standing grant check failed closed: {exc}",

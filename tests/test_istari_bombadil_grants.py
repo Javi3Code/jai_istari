@@ -328,6 +328,68 @@ class HarnessBoundaryTests(unittest.TestCase):
         self.assertEqual(offenders, [], f"top-level istari imports in harness/: {offenders}")
 
 
+class ArbitraryExceptionFailClosedTests(unittest.TestCase):
+    """The deny-only check may raise arbitrary exceptions; the consumer
+    fails closed instead of letting them escape ``evaluate`` (S4 advisory:
+    the ``except DomainRootError`` was narrower than the exceptions the
+    deny-only check can raise).
+    """
+
+    def test_root_raising_arbitrary_exception_fails_closed(self):
+        class HostileRoot(DomainRoot):
+            # Skip construction-time validation; the hostility is in
+            # ``validate``, which the grant check calls on every request.
+            def __post_init__(self) -> None:
+                pass
+
+            def validate(self):
+                raise RuntimeError("hostile root")
+
+        policy = CapabilityPolicy(
+            {"gandalf": (_grant("read"),)}, domain_root=HostileRoot()
+        )
+        decision = policy.evaluate("gandalf", "read", resource="docs/x")
+        self.assertFalse(decision.allowed)
+        self.assertIn("failed closed", decision.reason)
+
+    def test_hostile_grant_shape_fails_closed(self):
+        class HostileGrant(StandingGrant):
+            # A grant shape that passes construction but carries a
+            # non-string domain: the deny-only check raises AttributeError
+            # while matching the domain.
+            def __post_init__(self) -> None:
+                pass
+
+            def validate(self):
+                return self
+
+        hostile = HostileGrant(domain=123, capabilities=())
+        root = DomainRoot(name="bombadil", grants=(hostile,))
+        policy = CapabilityPolicy(
+            {"gandalf": (_grant("read"),)}, domain_root=root
+        )
+        decision = policy.evaluate("gandalf", "read", resource="docs/x")
+        self.assertFalse(decision.allowed)
+        self.assertIn("failed closed", decision.reason)
+
+
+class TrailingNewlineTests(unittest.TestCase):
+    """Files touched by the grants-consumer work end with a trailing
+    newline (S4 advisory)."""
+
+    def test_touched_files_end_with_trailing_newline(self):
+        for rel in (
+            "istari/palantir/capabilities.py",
+            "tests/test_istari_bombadil_grants.py",
+        ):
+            with self.subTest(path=rel):
+                text = (ROOT / rel).read_text(encoding="utf-8")
+                self.assertTrue(
+                    text.endswith("\n"),
+                    f"{rel} lacks a trailing newline",
+                )
+
+
 class VerifierProbesTests(unittest.TestCase):
     """Regression pins for the fail-closed behaviors the independent verifier
     probed manually (post-implementation pins; they pass against the current
