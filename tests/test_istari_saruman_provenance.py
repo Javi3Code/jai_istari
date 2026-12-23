@@ -769,6 +769,18 @@ class VerifyProvenanceTests(TempDirTestCase):
                 make_record(), verifier_deadline_seconds=True
             )
 
+    def test_nonfinite_verifier_deadline_rejected(self):
+        # Advisory R3-VERIFIER-DEADLINE-NONFINITE: float('inf') makes the
+        # aggregate deadline effectively unbounded and float('nan')
+        # disables the remaining <=0 guard; both must be rejected like
+        # non-numeric and <=0 values.
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(verifier_deadline_seconds=bad):
+                with self.assertRaises(ProvenanceError):
+                    verify_provenance(
+                        make_record(), verifier_deadline_seconds=bad
+                    )
+
 
 # ---------------------------------------------------------------------------
 # Truthful description and import hygiene (S2, S4).

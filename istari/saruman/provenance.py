@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import os
 import re
 import shutil
@@ -622,10 +623,11 @@ def verify_provenance(
     if (
         isinstance(verifier_deadline_seconds, bool)
         or not isinstance(verifier_deadline_seconds, (int, float))
+        or not math.isfinite(verifier_deadline_seconds)
         or verifier_deadline_seconds <= 0
     ):
         raise ProvenanceError(
-            "verifier_deadline_seconds must be a positive number"
+            "verifier_deadline_seconds must be a positive finite number"
         )
 
     checks: dict[str, Any] = {}
