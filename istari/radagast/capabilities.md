@@ -24,15 +24,21 @@ status_vocabulary:
   minimum interval floor, an atomically written state file and graceful
   SIGINT/SIGTERM stop; `emit-launchd` only prints a launchd plist
   (LaunchAgents, `StartInterval`) and never installs it or runs
-  `launchctl` — installation stays the operator's decision; no resident
-  daemon exists
+  `launchctl` — installation stays the operator's decision; plus the
+  resident daemon (`istari/radagast/daemon.py`, operator CLI
+  `python3 -m istari.radagast daemon`): it repeatedly runs the one-pass
+  watch at a fixed interval, checks the kill-switch and lock gates before
+  every pass (skipping and recording why when either is set) and stops
+  cleanly on SIGINT/SIGTERM; it is explicit only — it never auto-starts
+  and never installs a system service
 - denied_by_default: network; execution of external code; installation;
   automatic remediation; automatic promotion of advisory findings to blocking
 - approval_required: any schedule enablement (kill switch and single-instance
   lock proven first); any network need (scope change); any remediation outside
   an explicit written allowlist
 - evidence_path: sanitized Level-1 evidence Markdown; append-only sanitized
-  watch records (`istari/radagast/watch.py`); planned append-only
+  watch records (`istari/radagast/watch.py`); daemon state records (runs,
+  skips, last skip reason, `istari/radagast/daemon.py`); planned append-only
   audit log of the P2 pilot
 - status:
   - implemented: Level-1 sanitize-and-record flow; one-pass local watch
@@ -41,18 +47,25 @@ status_vocabulary:
     (`istari/radagast/scheduler.py`, CLI `python3 -m istari.radagast
     run-scheduled` / `emit-launchd`,
     `tests/test_istari_radagast_scheduler.py`) — an operator-run loop over
-    the one-pass watch, not a kernel-level watcher
-  - designed: `istari/radagast/monitor_plan.py` — inert schedule plan, no
-    scheduler, no wired consumer
-  - planned: resident daemon operation (continuous monitoring beyond the
-    operator-run scheduler loop), Tetragon/Falco eBPF (Linux only),
-    Sigma/DRL-1.1, MITRE ATT&CK Navigator offline, Suricata
+    the one-pass watch, not a kernel-level watcher; resident daemon
+    (`istari/radagast/daemon.py`, CLI `python3 -m istari.radagast daemon`,
+    `tests/test_istari_radagast_daemon.py`) — an explicit operator-run
+    resident loop over the one-pass watch with pre-pass kill-switch/lock
+    gate checks; never auto-starts, never installs a service
+  - designed: `istari/radagast/monitor_plan.py` — inert schedule plan; the
+    plan builders (`build_monitoring_plan`, `MonitorSchedule`) have no
+    wired consumer, while its `MIN_INTERVAL_SECONDS` floor is a shared
+    constant consumed by `scheduler.py` and `daemon.py`
+  - planned: Tetragon/Falco eBPF (Linux only), Sigma/DRL-1.1, MITRE ATT&CK
+    Navigator offline, Suricata
 
 ## refs — code anchors
 
 - `istari/radagast/watch.py` — the one-pass local watch cited above.
 - `istari/radagast/scheduler.py` — the interval scheduler cited above.
+- `istari/radagast/daemon.py` — the resident daemon cited above.
 - `istari/radagast/monitor_plan.py` — the inert schedule plan cited above.
 - `istari/radagast/__init__.py` — package entry.
 - Tests: `tests/test_istari_radagast_watch.py`,
-  `tests/test_istari_radagast_scheduler.py`.
+  `tests/test_istari_radagast_scheduler.py`,
+  `tests/test_istari_radagast_daemon.py`.
