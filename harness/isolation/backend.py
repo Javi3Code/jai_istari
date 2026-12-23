@@ -18,12 +18,22 @@ The package is stdlib-only and imports no network module.
 
 from __future__ import annotations
 
+import json
+import math
 import os
-import resource
 import shutil
 import subprocess
+import sys
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+
+try:  # R4-ISOLATION-RESOURCE-IMPORT-PLATFORM: ``resource`` is a Unix-only
+    # stdlib module. The package must stay importable on hosts without it;
+    # the local backend then reports unavailable instead of failing the
+    # import (and never runs unisolated).
+    import resource
+except ImportError:  # pragma: no cover - exercised by the platform test
+    resource = None
 
 # Run result statuses.
 STATUS_OK = "ok"
@@ -31,17 +41,44 @@ STATUS_DENIED = "denied"
 STATUS_UNAVAILABLE = "unavailable"
 STATUS_ERROR = "error"
 
+# Bounded default for a run whose spec carries no timeout
+# (R4-ISOLATION-PREEXEC-FN-UNSAFE): ``spec.timeout=None`` must never mean
+# "run forever".
+DEFAULT_TIMEOUT_SECONDS = 300.0
+
 # Resource limits the local backend can enforce through the stdlib
 # ``resource`` module (hard limit is preserved; only the soft limit is set).
-ALLOWED_LIMITS = {
-    "RLIMIT_CPU": resource.RLIMIT_CPU,
-    "RLIMIT_FSIZE": resource.RLIMIT_FSIZE,
-    "RLIMIT_DATA": resource.RLIMIT_DATA,
-    "RLIMIT_AS": resource.RLIMIT_AS,
-    "RLIMIT_NOFILE": resource.RLIMIT_NOFILE,
-    "RLIMIT_NPROC": resource.RLIMIT_NPROC,
-    "RLIMIT_CORE": resource.RLIMIT_CORE,
-}
+# Empty on hosts without the Unix ``resource`` module.
+ALLOWED_LIMITS = (
+    {
+        "RLIMIT_CPU": resource.RLIMIT_CPU,
+        "RLIMIT_FSIZE": resource.RLIMIT_FSIZE,
+        "RLIMIT_DATA": resource.RLIMIT_DATA,
+        "RLIMIT_AS": resource.RLIMIT_AS,
+        "RLIMIT_NOFILE": resource.RLIMIT_NOFILE,
+        "RLIMIT_NPROC": resource.RLIMIT_NPROC,
+        "RLIMIT_CORE": resource.RLIMIT_CORE,
+    }
+    if resource is not None
+    else {}
+)
+
+# A tiny wrapper that applies rlimit soft limits and then execs the child
+# (R4-ISOLATION-PREEXEC-FN-UNSAFE): ``subprocess``'s ``preexec_fn`` is not
+# safe to use in the presence of threads, so the limits are applied in a
+# short-lived child that replaces itself with the granted command via
+# ``os.execvp`` (the hard limit is preserved; only the soft limit is set).
+# The wrapper only ever runs for an already-validated, granted spec.
+_LIMITS_WRAPPER_SOURCE = """\
+import json, os, resource, sys
+_limits = json.loads(sys.argv[1])
+_argv = sys.argv[2:]
+for _name, _value in _limits.items():
+    _constant = getattr(resource, _name)
+    _soft, _hard = resource.getrlimit(_constant)
+    resource.setrlimit(_constant, (_value, _hard))
+os.execvp(_argv[0], _argv)
+"""
 
 
 class IsolationError(RuntimeError):
@@ -114,10 +151,15 @@ class LocalUnprivilegedBackend(IsolationBackend):
     """The default backend: least privilege, deny-by-default, no network.
 
     Deny-by-default (S1): ``run`` denies every spec that is not explicitly
-    granted, denies any network request, denies unknown or invalid resource
-    limits, and only then executes the child with the caller-supplied
-    scrubbed environment and stdlib-enforced ``rlimit`` soft limits. It
-    never executes anything for a denied spec.
+    granted, denies any network request, denies unknown, invalid or
+    above-hard-limit resource limits, and only then executes the child.
+    It never executes anything for a denied spec. Every spec field is
+    validated before use (R3-G); an unspecified env inherits the parent
+    environment (R3-F); a missing timeout is bounded by
+    ``DEFAULT_TIMEOUT_SECONDS`` (R4-ISOLATION-PREEXEC-FN-UNSAFE); and the
+    rlimits are applied through a limits wrapper instead of the thread-
+    unsafe ``preexec_fn``. On hosts without the Unix ``resource`` module
+    the backend reports unavailable and never runs unisolated.
     """
 
     name = "local-unprivileged"
@@ -128,6 +170,16 @@ class LocalUnprivilegedBackend(IsolationBackend):
                 status=STATUS_DENIED,
                 backend=self.name,
                 reason=f"not a RunSpec: {spec!r}",
+            )
+        if resource is None:
+            return RunResult(
+                status=STATUS_UNAVAILABLE,
+                backend=self.name,
+                reason=(
+                    "the stdlib resource module is unavailable on this "
+                    "platform; the local backend cannot enforce resource "
+                    "limits and never runs unisolated"
+                ),
             )
         if not spec.granted:
             return RunResult(
@@ -142,6 +194,45 @@ class LocalUnprivilegedBackend(IsolationBackend):
         if not spec.argv:
             return RunResult(
                 status=STATUS_DENIED, backend=self.name, reason="empty argv"
+            )
+        # R3-G: every spec field is validated before use; an invalid field
+        # is denied (never raises, never spawns).
+        for entry in spec.argv:
+            if not isinstance(entry, str) or not entry:
+                return RunResult(
+                    status=STATUS_DENIED,
+                    backend=self.name,
+                    reason=f"argv entries must be non-empty strings: {entry!r}",
+                )
+        if not isinstance(spec.env, dict):
+            return RunResult(
+                status=STATUS_DENIED,
+                backend=self.name,
+                reason=f"env must be a dict: {spec.env!r}",
+            )
+        for key, value in spec.env.items():
+            if not isinstance(key, str) or not isinstance(value, str):
+                return RunResult(
+                    status=STATUS_DENIED,
+                    backend=self.name,
+                    reason=(
+                        "env keys and values must be strings: "
+                        f"{key!r}={value!r}"
+                    ),
+                )
+        if spec.timeout is not None and (
+            isinstance(spec.timeout, bool)
+            or not isinstance(spec.timeout, (int, float))
+            or not math.isfinite(spec.timeout)
+            or spec.timeout <= 0
+        ):
+            return RunResult(
+                status=STATUS_DENIED,
+                backend=self.name,
+                reason=(
+                    "timeout must be a positive finite number or None: "
+                    f"{spec.timeout!r}"
+                ),
             )
         if spec.network:
             return RunResult(
@@ -165,6 +256,19 @@ class LocalUnprivilegedBackend(IsolationBackend):
                     backend=self.name,
                     reason=f"invalid value for resource limit {key}: {value!r}",
                 )
+            # R3-D / R4-ISOLATION-LIMIT-ABOVE-HARD: a soft limit above the
+            # hard limit is denied before any child starts; it must never
+            # surface from preexec_fn (or the limits wrapper) as ok.
+            _soft, hard = resource.getrlimit(ALLOWED_LIMITS[key])
+            if value > hard:
+                return RunResult(
+                    status=STATUS_DENIED,
+                    backend=self.name,
+                    reason=(
+                        f"resource limit {key} value {value} exceeds the "
+                        f"hard limit {hard}"
+                    ),
+                )
         if spec.cwd is not None:
             if not os.path.isdir(spec.cwd):
                 return RunResult(
@@ -172,31 +276,55 @@ class LocalUnprivilegedBackend(IsolationBackend):
                     backend=self.name,
                     reason=f"cwd is not a directory: {spec.cwd}",
                 )
+        # R3-G: resolve the executable before spawning so a missing binary
+        # fails closed as an error result on every launch path (the limits
+        # wrapper would otherwise report a failed exec as a child exit).
+        if not os.path.isabs(spec.argv[0]) and shutil.which(spec.argv[0]) is None:
+            return RunResult(
+                status=STATUS_ERROR,
+                backend=self.name,
+                reason=f"execution failed: FileNotFoundError: {spec.argv[0]}",
+            )
 
         limits = dict(spec.limits)
+        # R4-ISOLATION-PREEXEC-FN-UNSAFE: spec.timeout=None gets the bounded
+        # default instead of running forever.
+        timeout = (
+            DEFAULT_TIMEOUT_SECONDS if spec.timeout is None else spec.timeout
+        )
+        # R3-F: an unspecified (empty) env inherits the parent environment
+        # instead of running the child with an empty one.
+        env = dict(spec.env) if spec.env else None
 
-        def _apply_limits():
-            for key, value in limits.items():
-                constant = ALLOWED_LIMITS[key]
-                _soft, hard = resource.getrlimit(constant)
-                resource.setrlimit(constant, (value, hard))
+        if limits:
+            # R4-ISOLATION-PREEXEC-FN-UNSAFE: no preexec_fn (unsafe with
+            # threads); the limits wrapper applies the rlimits and execs
+            # the granted child.
+            argv = [
+                sys.executable,
+                "-c",
+                _LIMITS_WRAPPER_SOURCE,
+                json.dumps(limits),
+                *spec.argv,
+            ]
+        else:
+            argv = list(spec.argv)
 
         try:
             completed = subprocess.run(
-                list(spec.argv),
-                env=dict(spec.env),
+                argv,
+                env=env,
                 cwd=spec.cwd,
-                timeout=spec.timeout,
+                timeout=timeout,
                 capture_output=True,
                 text=True,
                 check=False,
-                preexec_fn=_apply_limits,
             )
         except subprocess.TimeoutExpired:
             return RunResult(
                 status=STATUS_ERROR,
                 backend=self.name,
-                reason=f"timed out after {spec.timeout}s",
+                reason=f"timed out after {timeout}s",
                 details={"timed_out": True},
             )
         except OSError as exc:
@@ -215,18 +343,27 @@ class LocalUnprivilegedBackend(IsolationBackend):
         )
 
     def describe(self) -> dict:
+        available = resource is not None
         return {
             "name": self.name,
-            "available": True,
+            "available": available,
             "default": True,
             "stub": False,
-            "reason": None,
+            "reason": None
+            if available
+            else (
+                "the stdlib resource module is unavailable on this platform"
+            ),
             "enforces": {
                 "deny_by_default": True,
                 "requires_explicit_grant": True,
                 "network": "denied (no network by default)",
                 "resource_limits": sorted(ALLOWED_LIMITS),
-                "env": "caller-supplied only (least privilege)",
+                "env": (
+                    "caller-supplied when given, otherwise inherited from "
+                    "the parent environment"
+                ),
+                "default_timeout_seconds": DEFAULT_TIMEOUT_SECONDS,
             },
         }
 

@@ -11,10 +11,18 @@ Tests go through the public interface of ``harness.isolation`` only:
   execute, even for a granted spec (S3: fail-closed, never silently
   unisolated);
 - the isolation package imports no network module;
-- ``harness/`` product code still has no ``istari`` import.
+- ``harness/`` product code still has no ``istari`` import;
+- the hardening-wave advisories (S1) are closed: limits above the hard
+  limit are denied before execution, a missing timeout is bounded, the
+  registry never silently replaces a backend and registry instances are
+  isolated, the package imports on hosts without the Unix ``resource``
+  module (reporting unavailable), the default env is not empty, and every
+  spec field is validated before use.
 """
 
 import ast
+import os
+import resource
 import shutil
 import subprocess
 import sys
@@ -185,6 +193,77 @@ class TestRegistry(unittest.TestCase):
         self.assertIn("fake-test-backend", backend_names())
         self.assertIsInstance(resolve_backend("fake-test-backend"), _Fake)
 
+    def test_register_refuses_to_replace_an_existing_backend(self):
+        # R4-ISOLATION-REGISTRY-GLOBAL-MUTATION: registering a backend under
+        # an already-registered name must fail closed. It must never silently
+        # replace the registered (deny-by-default) backend.
+        original = resolve_backend(DEFAULT_BACKEND_NAME)
+
+        class _Impostor(IsolationBackend):
+            name = DEFAULT_BACKEND_NAME
+
+            def run(self, spec):
+                return RunResult(status="ok", backend=self.name)
+
+            def describe(self):
+                return {"name": self.name, "available": True}
+
+        with self.assertRaises(IsolationError):
+            register_backend(_Impostor())
+
+        self.assertIs(resolve_backend(DEFAULT_BACKEND_NAME), original)
+        self.assertIsInstance(
+            resolve_backend(DEFAULT_BACKEND_NAME), LocalUnprivilegedBackend
+        )
+
+    def test_register_refuses_duplicate_names(self):
+        class _Fake(IsolationBackend):
+            name = "fake-hardening-backend"
+
+            def run(self, spec):
+                return RunResult(status="denied", backend=self.name)
+
+            def describe(self):
+                return {"name": self.name, "available": False}
+
+        register_backend(_Fake())
+        self.addCleanup(_unregister_quietly, "fake-hardening-backend")
+        with self.assertRaises(IsolationError):
+            register_backend(_Fake())
+
+    def test_registry_instances_are_isolated_from_the_default_registry(self):
+        # R3-I: a fresh registry instance is usable through the public
+        # interface without mutating the process-wide default registry, so
+        # tests no longer depend on registration order.
+        from harness.isolation import BackendRegistry
+
+        class _Fake(IsolationBackend):
+            name = "fake-isolated-backend"
+
+            def run(self, spec):
+                return RunResult(status="denied", backend=self.name)
+
+            def describe(self):
+                return {"name": self.name, "available": False}
+
+        registry = BackendRegistry()
+        self.assertEqual(registry.names(), [])
+        registry.register(_Fake())
+        self.assertEqual(registry.names(), ["fake-isolated-backend"])
+        self.assertIsInstance(
+            registry.resolve("fake-isolated-backend"), _Fake
+        )
+        with self.assertRaises(IsolationError):
+            registry.resolve(DEFAULT_BACKEND_NAME)
+        # The process-wide default registry is untouched.
+        self.assertIn(DEFAULT_BACKEND_NAME, backend_names())
+        self.assertNotIn("fake-isolated-backend", backend_names())
+        self.assertIsInstance(
+            registry.unregister("fake-isolated-backend"), _Fake
+        )
+        with self.assertRaises(IsolationError):
+            registry.resolve("fake-isolated-backend")
+
     def test_unregister_backend_removes_and_validates(self):
         class _Temporary(IsolationBackend):
             name = "temporary-test-backend"
@@ -307,6 +386,120 @@ class TestLocalUnprivilegedDenyByDefault(unittest.TestCase):
             self.assertTrue(result.details.get("timed_out"))
             self.assertIsNone(result.exit_code)
 
+    def test_limit_above_hard_limit_is_denied_before_execution(self):
+        # R3-D / R4-ISOLATION-LIMIT-ABOVE-HARD: a soft limit above the hard
+        # limit must be denied up front. It must never reach preexec_fn (or
+        # any child) and never report ok.
+        hard = resource.getrlimit(resource.RLIMIT_NPROC)[1]
+        if hard == resource.RLIM_INFINITY:
+            self.skipTest("RLIMIT_NPROC hard limit is infinite on this host")
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            marker, spec = self._marker_spec(
+                directory, granted=True, limits={"RLIMIT_NPROC": hard + 1}
+            )
+            result = resolve_backend("local-unprivileged").run(spec)
+            self.assertEqual(result.status, "denied")
+            self.assertIn("hard", (result.reason or "").lower())
+            self.assertFalse(marker.exists(), "rejected spec must never execute")
+
+    def test_missing_timeout_uses_a_bounded_default(self):
+        # R4-ISOLATION-PREEXEC-FN-UNSAFE (timeout half): spec.timeout=None
+        # must never mean "run forever"; the backend applies a bounded
+        # default timeout instead.
+        with mock.patch(
+            "harness.isolation.backend.DEFAULT_TIMEOUT_SECONDS", 0.5
+        ):
+            spec = RunSpec(
+                argv=(sys.executable, "-c", "import time; time.sleep(30)"),
+                granted=True,
+            )
+            result = resolve_backend("local-unprivileged").run(spec)
+        self.assertEqual(result.status, "error")
+        self.assertTrue(result.details.get("timed_out"))
+        self.assertIsNone(result.exit_code)
+
+    def test_negative_timeout_is_denied(self):
+        # R3-G: an invalid timeout is denied before use; it must not surface
+        # as a subprocess timeout error.
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            marker, spec = self._marker_spec(directory, granted=True, timeout=-1)
+            result = resolve_backend("local-unprivileged").run(spec)
+            self.assertEqual(result.status, "denied")
+            self.assertFalse(marker.exists(), "rejected spec must never execute")
+
+    def test_non_numeric_timeout_is_denied(self):
+        # R3-G: a non-numeric timeout is denied before use, never crashes.
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            marker, spec = self._marker_spec(directory, granted=True, timeout="soon")
+            result = resolve_backend("local-unprivileged").run(spec)
+            self.assertEqual(result.status, "denied")
+            self.assertFalse(marker.exists(), "rejected spec must never execute")
+
+    def test_default_env_inherits_the_parent_environment(self):
+        # R3-F: the default (empty) env must not run the child with an empty
+        # environment; an unspecified env inherits the parent environment.
+        spec = RunSpec(
+            argv=(sys.executable, "-c", "import os; print('PATH' in os.environ)"),
+            granted=True,
+        )
+        result = resolve_backend("local-unprivileged").run(spec)
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.stdout.strip(), "True")
+
+    def test_caller_supplied_env_is_used_exactly(self):
+        # PRESERVE: a non-empty caller-supplied env is still passed through
+        # exactly (least privilege stays the caller's responsibility).
+        spec = RunSpec(
+            argv=(
+                sys.executable,
+                "-c",
+                "import os; print(os.environ.get('ISTARI_TEST_KEY'))",
+            ),
+            env={"ISTARI_TEST_KEY": "istari-test-value"},
+            granted=True,
+        )
+        result = resolve_backend("local-unprivileged").run(spec)
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.stdout.strip(), "istari-test-value")
+
+    def test_non_string_env_value_is_denied(self):
+        # R3-G: env must be a dict of strings before use.
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            marker, spec = self._marker_spec(
+                directory, granted=True, env={"ISTARI_TEST_KEY": 5}
+            )
+            result = resolve_backend("local-unprivileged").run(spec)
+            self.assertEqual(result.status, "denied")
+            self.assertFalse(marker.exists(), "rejected spec must never execute")
+
+    def test_non_string_argv_entry_is_denied(self):
+        # R3-G: argv entries must be non-empty strings before use.
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            marker = directory / "executed-marker"
+            spec = RunSpec(argv=("touch", str(marker), 42), granted=True)
+            result = resolve_backend("local-unprivileged").run(spec)
+            self.assertEqual(result.status, "denied")
+            self.assertFalse(marker.exists(), "rejected spec must never execute")
+
+    def test_missing_executable_reports_error(self):
+        # PRESERVE: a missing binary still fails closed as an error result
+        # on every launch path (with or without limits).
+        for limits in ({}, {"RLIMIT_CPU": 7}):
+            with self.subTest(limits=limits):
+                spec = RunSpec(
+                    argv=("istari-definitely-not-a-real-binary",),
+                    granted=True,
+                    limits=limits,
+                )
+                result = resolve_backend("local-unprivileged").run(spec)
+                self.assertEqual(result.status, "error")
+                self.assertIn("execution failed", result.reason or "")
+
 
 class TestStubBackendsFailClosed(unittest.TestCase):
     def test_stub_run_reports_unavailable_and_never_executes(self):
@@ -415,6 +608,36 @@ class TestPackageInvariants(unittest.TestCase):
                     f"{source.name} imports a runtime SDK: "
                     f"{sorted(roots & RUNTIME_SDK_ROOTS)}",
                 )
+
+    def test_backend_reports_unavailable_when_resource_module_is_missing(self):
+        # R4-ISOLATION-RESOURCE-IMPORT-PLATFORM: the package must import on a
+        # host without the Unix ``resource`` module, and the local backend
+        # must then report unavailable and never run unisolated.
+        code = (
+            "import os, sys, tempfile\n"
+            "sys.modules['resource'] = None\n"
+            "import harness.isolation as iso\n"
+            "backend = iso.default_backend()\n"
+            "description = backend.describe()\n"
+            "with tempfile.TemporaryDirectory() as tmp:\n"
+            "    marker = os.path.join(tmp, 'executed-marker')\n"
+            "    result = backend.run(\n"
+            "        iso.RunSpec(argv=('touch', marker), granted=True)\n"
+            "    )\n"
+            "    print(description['available'], result.status,\n"
+            "          os.path.exists(marker))\n"
+        )
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(REPO_ROOT)
+        completed = subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            env=env,
+            cwd=str(REPO_ROOT),
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(completed.stdout.strip(), "False unavailable False")
 
     def test_harness_product_code_has_no_module_level_istari_import(self):
         # The repo's documented dependency boundary: the harness stays
