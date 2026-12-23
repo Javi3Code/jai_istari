@@ -1,13 +1,38 @@
 # Istari
 
-A zero-trust defensive-security agent system: a deterministic security gate, a
-nine-phase repository-acquisition pipeline, local monitoring, exploratory research,
-and evidence-backed verdicts.
+![Python 3](https://img.shields.io/badge/python-3-blue)
+![Stdlib only, no dependencies](https://img.shields.io/badge/deps-stdlib_only-lightgrey)
+[![License: Apache 2.0-NC](https://img.shields.io/badge/license-Apache_2.0--NC-lightgrey)](LICENSE.md)
 
-## The canon
+Istari is a zero-trust defensive-security agent system for AI agent security: a
+deterministic security gate with static-analysis scanners and prompt-injection
+defense, a nine-phase repository-acquisition pipeline with sandboxed execution,
+offline SBOM (CycloneDX 1.5) generation and provenance verification, local
+monitoring with a kill switch, evidence-only exploratory research, and
+evidence-backed verdicts — stdlib-only Python 3, no dependencies.
+
+## Contents
+
+- [The wizard roles (zero-trust canon)](#the-wizard-roles-zero-trust-canon)
+- [Migration note — Tolkien module rename (clean break)](#migration-note--tolkien-module-rename-clean-break)
+- [Quick start — run the Istari security agent](#quick-start--run-the-istari-security-agent)
+- [Install from source (stdlib-only Python 3)](#install-from-source-stdlib-only-python-3)
+- [Repository layout](#repository-layout)
+- [Testing](#testing)
+- [Further reading](#further-reading)
+
+## The wizard roles (zero-trust canon)
 
 One sovereign, four voices, one conductor. Statuses are truthful to the repository:
 nothing marked `designed` or `planned` is installed, active or wired.
+
+Each wizard maps to a capability of the defensive-security agent: Gandalf is the
+trust gate — the only allow/deny authority — with hardened static-analysis
+scanners and SHA-256 integrity; the probabilistic layer adds prompt-injection
+defense so untrusted content stays data, never instructions; Radagast provides
+local monitoring with a kill switch; Saruman owns repository acquisition, offline
+SBOM (CycloneDX 1.5) generation and provenance verification; the Blue Wizards run
+evidence-only expeditions with zero egress by default.
 
 | Role | Job | Status |
 | --- | --- | --- |
@@ -58,7 +83,7 @@ transactional snapshot of the tree.
 Capability-policy activation is an operator decision: the harness never loads
 policy files itself.
 
-## Quick start
+## Quick start — run the Istari security agent
 
 Operator entry points (stdlib-only Python 3, no installs):
 
@@ -69,6 +94,9 @@ python3 -m istari.radagast watch --plan <plan.json> --evidence <file.md> --lock 
 # Radagast: interval scheduler (launchd plist is printed, never installed)
 python3 -m istari.radagast run-scheduled --interval <seconds> --paths <signal-path>
 python3 -m istari.radagast emit-launchd --interval <seconds> --paths <signal-path>
+
+# Radagast: resident daemon (explicit only; never auto-starts, never installs a service)
+python3 -m istari.radagast daemon
 
 # Saruman: offline SHA-256 SBOM generation and verification
 python3 -m istari.saruman sbom <directory> --out <manifest.json>
@@ -98,7 +126,7 @@ never presented as verified test execution; tests that ran and passed, a
 repository without tests, and tests not executed because of a problem stay
 distinguishable in the evidence.
 
-## Install / from source
+## Install from source (stdlib-only Python 3)
 
 Istari is stdlib-only Python 3: there are no dependencies to install. Run it
 straight from a checkout of this repository:
@@ -125,9 +153,18 @@ from-source `PYTHONPATH=. python3 -m ...` command above.
 | [agents/](agents/README.md) | Bounded agent/subagent task briefs under `briefs/` and their index |
 | [tests/](tests/README.md) | Package test suite |
 
-## Tests
+## Testing
 
 ```bash
 PYTHONPATH=. python3 -m unittest discover -s tests -t tests -v
 python3 -m unittest discover -s harness -t . -v
 ```
+
+The `-t tests` form is required because `tests/` has no `__init__.py`; use
+`-t .` for `harness/`.
+
+## Further reading
+
+- [istari/CAPABILITIES.md](istari/CAPABILITIES.md) — canonical capability manifest: canon order, status vocabulary and the shared grant rule
+- [workflows/](workflows/README.md) — loadable workflow definitions (Level 1 Research, Level 2 Execution)
+- [agents/](agents/README.md) — bounded agent/subagent task briefs
