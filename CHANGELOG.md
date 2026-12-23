@@ -10,14 +10,17 @@ and evidence-backed verdicts.
 
 | Release | Date | One-liner |
 | --- | --- | --- |
-| [Unreleased](#unreleased) | — | The audit absorption wave: capability governance exposed at the CLI entry points, its resolver deduplicated and hardened, and the secondary docs aligned with the implemented state. |
+| [Unreleased](#unreleased) | — | The audit absorption and backlog waves: capability governance exposed at the CLI entry points, its resolver deduplicated and hardened, the secondary docs aligned with the implemented state, and the wave-2 wizard capabilities — Bombadil grants consumer, Saruman provenance verification, isolation backend spike, Radagast resident daemon, and governance hardening. |
 | [1.0.0](#100---2026-12-22) | 2026-12-22 | The founding body of work: zero-trust architecture, trust gate, nine-phase pipeline, sandbox, wizard capabilities, and release tooling. |
 
 ## [Unreleased]
 
 The audit absorption wave: capability governance is exposed at the CLI entry points, its
 resolver is deduplicated and hardened, and the secondary docs are aligned with the implemented
-state.
+state. The backlog wave completes the wizard capabilities: the Bombadil standing-grant check
+gains a deny-only consumer, Saruman provenance verification is implemented, the isolation
+backend abstraction lands deny-by-default, the Radagast resident daemon joins the monitoring
+toolkit, and capability-governance token handling is hardened.
 
 > **Highlight** — the fail-closed capability governance is now exposed at the public CLI entry
 > points: an operator-supplied policy outside the repository tree gates the run before any
@@ -27,10 +30,19 @@ state.
 ### Added
 
 - **CLI capability governance** — the fail-closed capability policy is now exposed at the public entry points (`harness.deterministic` CLI and `run_evaluation()`): governance acts before any phase, and no policy is ever loaded automatically (`cdc63cf`).
+- **Bombadil grants consumer** — the deny-only standing-grant check is wired as a consumer in the Palantir capability path: a request that widens beyond the declared standing grants adds a blocking reason and denies at the policy layer; the check can only add blocking, never relaxes an allow, and the deterministic gate keeps verdict authority (`5c0a3c8`).
+- **Saruman provenance verification** — deny-only offline verification of SHA-256 digests against the SBOM manifest plus structural parsing of in-toto/SLSA and cosign/Sigstore attestations, with a fail-closed shell-free verifier that runs operator-granted tools only through an explicit grant and never installs or auto-runs anything (`99b2ace`).
+- **Isolation backend spike** — `harness/isolation/` adds an `IsolationBackend` interface with a deny-by-default unprivileged local backend, a name registry, and deny-by-default stubs for firecracker/gvisor/runc; Firecracker is the recommended backend for the next phase (`b519dce`).
+- **Radagast resident daemon** — a gated resident watch loop (`istari/radagast/daemon.py`, CLI `python3 -m istari.radagast daemon`) that reuses the one-pass watch, checks the kill-switch and lock gates before every pass, enforces a 60-second interval floor, shuts down cleanly on SIGINT/SIGTERM, and is explicit-only: never auto-starts, never installs a service (`73ef81b`).
 
 ### Changed
 
 - **Governance resolver deduplicated and hardened** — the fail-closed resolver moves to `harness/deterministic/capability_governance.py`, shared by both CLIs so a deny-rule change can never be applied one-sided; policy-load failures and empty request values become exit-2 usage errors, and the approval token is scrubbed from the recorded command line (`bbd206f`).
+
+### Fixed
+
+- **Capability-governance hardening** — one shared approval-token scrub is used by both CLIs and the evaluate flow, empty approval tokens fail closed as usage errors, load failures are classified into distinct exception classes, and the `istari` import lives inside the fail-closed try (`15a49d9`).
+- **Approval-token abbreviation leak** — the scrub now also matches argparse-abbreviated approval-token flags in both space-separated and inline forms, so an abbreviated flag can no longer leak the token verbatim into the durable JSON report (`082ea99`).
 
 ### Docs
 
@@ -40,6 +52,7 @@ state.
 ### Tests
 
 - **Capability governance coverage** — 30 end-to-end tests exercise governance through the public CLI and flow interface (`cdc63cf`), and 15 resolver hardening tests bring the module to 45 (`bbd206f`); the full suites pass (tests/ 469, harness/ 649, 1 skipped).
+- **Wave-2 capability coverage** — the Bombadil consumer, Saruman provenance verification, the Radagast daemon and the governance hardening are covered through the public interfaces and CLI; the full suites pass (tests/ 596, harness/ 649, 1 skipped).
 
 ---
 

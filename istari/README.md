@@ -10,12 +10,12 @@ live next to their code at `istari/<wizard>/capabilities.md`.
 
 | Module | Public surface | Status |
 | --- | --- | --- |
-| `bombadil/` | `domain_root.py` — deny-only grant check (`in_domain`, `widens`, `human_authorization_required`) | designed, inert |
+| `bombadil/` | `domain_root.py` — deny-only grant check (`in_domain`, `widens`, `human_authorization_required`) | designed, inert; deny-only check wired as a consumer in `palantir/capabilities.py` |
 | `gandalf/` | Gate facade: `evaluate_gate`, `DeterministicSecurityGate`, scanner wrappers, SHA-256 helpers, advisory heuristics, local regression | implemented |
-| `radagast/` | Sanitize-and-record facade; `watch.py` one-pass local watch; `scheduler.py` interval scheduler; `monitor_plan.py` inert schedule plan | watch and interval scheduler implemented; monitor plan designed; resident daemon planned |
-| `saruman/` | Pipeline/integrity/normalization facade; `sbom.py` offline SHA-256 SBOM; `cyclonedx.py` offline CycloneDX 1.5 SBOM; `provenance.py` inert gate contract | SHA-256 SBOM and CycloneDX SBOM implemented; provenance designed |
+| `radagast/` | Sanitize-and-record facade; `watch.py` one-pass local watch; `scheduler.py` interval scheduler; `daemon.py` resident daemon; `monitor_plan.py` inert schedule plan | watch, interval scheduler and resident daemon implemented; monitor plan designed |
+| `saruman/` | Pipeline/integrity/normalization facade; `sbom.py` offline SHA-256 SBOM; `cyclonedx.py` offline CycloneDX 1.5 SBOM; `provenance.py` offline provenance verification (deny-only, fail-closed) | SHA-256 SBOM, CycloneDX SBOM and provenance verification implemented |
 | `blue/` | `runner.py` evidence-only expedition runner; `fetcher.py` operator-granted fetchers; `expedition.py` inert policy | runner/fetcher implemented; expedition policy designed |
-| `palantir/` | `magic.py` shared primitives (sanitizer, provenance labels); `capabilities.py` deny-only grant wiring point | implemented; capability policy has no default loader |
+| `palantir/` | `magic.py` shared primitives (sanitizer, provenance labels); `capabilities.py` deny-only grant policy composing the Bombadil standing-grant check | implemented; capability policy has no default loader |
 | `silmaril/` | `abliterated.py` connector design (Gandalf reasoning support only) | designed, disabled by default |
 
 ## Operator entry points
