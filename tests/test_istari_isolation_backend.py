@@ -21,6 +21,7 @@ Tests go through the public interface of ``harness.isolation`` only:
 """
 
 import ast
+import collections.abc
 import os
 import resource
 import shutil
@@ -81,6 +82,26 @@ RUNTIME_SDK_ROOTS = frozenset(
         "kubernetes",
     }
 )
+
+
+class _LimitsMapping(collections.abc.Mapping):
+    """A non-dict ``collections.abc.Mapping`` of resource limits.
+
+    R4-LIMITS-DICT-NARROW: the baseline duck-typed ``.items()`` acceptance
+    was intended, so any Mapping (not just a strict dict) must be accepted.
+    """
+
+    def __init__(self, data: dict):
+        self._data = dict(data)
+
+    def __getitem__(self, key):
+        return self._data[key]
+
+    def __iter__(self):
+        return iter(self._data)
+
+    def __len__(self):
+        return len(self._data)
 
 
 def _unregister_quietly(name: str) -> None:
@@ -538,9 +559,10 @@ class TestLocalUnprivilegedDenyByDefault(unittest.TestCase):
             ]["strict_env"]
         )
 
-    def test_non_dict_limits_is_denied(self):
-        # Follow-up (S1): a non-dict ``limits`` must fail closed (deny)
-        # instead of raising AttributeError.
+    def test_non_mapping_limits_is_denied(self):
+        # Follow-up (S1) / R4-LIMITS-DICT-NARROW: a non-Mapping ``limits``
+        # must fail closed (deny) with a clear reason instead of raising
+        # AttributeError.
         for limits in ("RLIMIT_CPU", 42, ["RLIMIT_CPU"], None):
             with self.subTest(limits=limits):
                 with tempfile.TemporaryDirectory() as tmp:
@@ -551,9 +573,55 @@ class TestLocalUnprivilegedDenyByDefault(unittest.TestCase):
                     result = resolve_backend("local-unprivileged").run(spec)
                     self.assertEqual(result.status, "denied")
                     self.assertIn("limits", (result.reason or "").lower())
+                    self.assertIn("mapping", (result.reason or "").lower())
                     self.assertFalse(
                         marker.exists(), "rejected spec must never execute"
                     )
+
+    def test_mapping_limits_is_accepted(self):
+        # R4-LIMITS-DICT-NARROW: the baseline duck-typed ``.items()``
+        # acceptance was intended; any ``collections.abc.Mapping`` of
+        # limits is accepted, not just a strict dict.
+        limits = _LimitsMapping({"RLIMIT_CPU": 7})
+        self.assertNotIsInstance(limits, dict)
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = RunSpec(
+                argv=(
+                    sys.executable,
+                    "-c",
+                    "import resource; print(resource.getrlimit(resource.RLIMIT_CPU)[0])",
+                ),
+                cwd=tmp,
+                limits=limits,
+                granted=True,
+            )
+            result = resolve_backend("local-unprivileged").run(spec)
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.stdout.strip(), "7")
+
+    def test_strict_env_scrubs_child_env_on_the_limits_wrapper_path(self):
+        # F2/T1 probe: strict-env scrubbing (R1-001 /
+        # R3-ENV-INHERIT-LEAST-PRIVILEGE) must also hold on the limits
+        # wrapper launch path (R4-ISOLATION-PREEXEC-FN-UNSAFE): when
+        # limits are supplied and strict_env is on, the child still runs
+        # with a scrubbed (empty) environment.
+        backend = LocalUnprivilegedBackend(strict_env=True)
+        spec = RunSpec(
+            argv=(
+                sys.executable,
+                "-c",
+                "import os; print('ISTARI_PARENT_SECRET' in os.environ,"
+                " 'PATH' in os.environ)",
+            ),
+            limits={"RLIMIT_CPU": 7},
+            granted=True,
+        )
+        with mock.patch.dict(
+            os.environ, {"ISTARI_PARENT_SECRET": "istari-parent-secret"}
+        ):
+            result = backend.run(spec)
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.stdout.strip(), "False False")
 
     def test_missing_executable_reports_error(self):
         # PRESERVE: a missing binary still fails closed as an error result
