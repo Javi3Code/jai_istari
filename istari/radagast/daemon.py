@@ -10,7 +10,11 @@ the one-pass watch at a fixed interval:
   checked before each pass (:func:`check_gates`). When either is set the
   daemon skips the pass (the watch never runs) and records why in the
   state file (``last_skip``) plus one stderr line; no pass runs while
-  the kill-switch is active;
+  the kill-switch is active. While the gate stays blocked the wait
+  backs off exponentially (capped at ``SKIP_BACKOFF_MAX_SECONDS``) and
+  the state write is throttled (only on a reason change or when the
+  skip count is a power of two), so a long block never rewrites the
+  full state on every interval;
 - **Reuse, never reimplement**: the default pass delegates to
   :func:`istari.radagast.watch.run_watch` via
   :func:`make_watch_pass_runner`; the daemon adds only the gate check,
@@ -20,10 +24,20 @@ the one-pass watch at a fixed interval:
   with :class:`IntervalBelowFloorError` — no hot loops;
 - **State file**: the scheduler's atomic state record (temp file +
   ``os.replace``) extended with the daemon's ``skips`` counter and
-  ``last_skip`` reason;
+  ``last_skip`` reason. Every in-loop write is best-effort: a write
+  failure is reported on stderr and the daemon keeps running instead of
+  aborting;
+- **Pass failure containment**: a pass that raises is contained — the
+  error is recorded in the state (``last_status`` ``error`` and
+  ``last_error``) and on stderr and the loop survives; the attempt
+  counts like any other. ``KeyboardInterrupt``/``SystemExit`` still
+  propagate;
 - **Clean shutdown**: SIGINT/SIGTERM set a stop event; the loop finishes
-  the current attempt, records the state and exits with the most recent
-  executed pass's exit code (0 when that pass succeeded or no pass ran);
+  the current attempt, records the state — including when it stops
+  before any attempt — and exits with the most recent executed pass's
+  exit code (0 when that pass succeeded or no pass ran). The CLI
+  restores the previous process-wide signal handlers on exit, so
+  library callers never inherit the daemon's handlers;
 - **Explicit, never silent**: the daemon runs only when the operator
   starts it (``python3 -m istari.radagast daemon``). It does not
   auto-start, does not install a system service and does not spawn
@@ -35,7 +49,13 @@ and ``run-scheduled`` subcommands are unchanged):
 - ``python3 -m istari.radagast daemon --plan PLAN --evidence EVIDENCE
   --lock LOCK --kill-switch KS --interval N [--state FILE]
   [--max-passes N]`` — run the resident loop. ``--max-passes`` bounds
-  the total number of pass attempts (runs and skips) for a bounded run.
+  the total number of pass attempts (runs and skips) for a bounded run;
+  it must be >= 1 (a zero or negative bound is refused, never runs a
+  pass).
+
+Exit codes: 0 success; 6 interval below the floor; 7 state file
+unreadable or malformed; 8 other daemon input refused (e.g. an invalid
+``--max-passes``).
 
 The clock and the per-pass runner are injectable, so tests never sleep
 for real. No thread or process is started at import time.
@@ -44,6 +64,7 @@ for real. No thread or process is started at import time.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import signal
 import sys
@@ -71,6 +92,8 @@ __all__ = [
     "DEFAULT_STATE_FILENAME",
     "EXIT_REFUSED_INTERVAL",
     "EXIT_REFUSED_STATE",
+    "EXIT_REFUSED_INPUT",
+    "SKIP_BACKOFF_MAX_SECONDS",
     "SKIP_REASON_KILL_SWITCH",
     "SKIP_REASON_LOCK",
     "Clock",
@@ -86,6 +109,17 @@ __all__ = [
 ]
 
 DEFAULT_STATE_FILENAME = "radagast-daemon-state.json"
+
+# Daemon-local exit code for a non-interval input refusal (e.g. an
+# invalid --max-passes); the interval floor keeps 6 and the state file
+# keeps 7 (R3-J: a non-interval SchedulerError is not an interval
+# refusal).
+EXIT_REFUSED_INPUT = 8
+
+# Cap on the blocked-gate backoff wait: however long the kill switch or
+# lock stays set, the daemon never waits longer than this between
+# attempts.
+SKIP_BACKOFF_MAX_SECONDS = 3600
 
 # Skip reasons mirror the one-pass watch's refusal wording
 # (istari.radagast.watch.KILL_SWITCH_REFUSAL / LOCK_REFUSAL).
@@ -151,6 +185,43 @@ def _validate_interval(interval_seconds: int) -> None:
         )
 
 
+def _validate_max_passes(max_passes: int | None) -> None:
+    """Refuse a bounded run of zero or negative attempts (R3-A).
+
+    ``--max-passes 0`` (or a negative bound) must never run a pass: it
+    is an input violation, refused with :class:`SchedulerError` before
+    any state is read or written.
+    """
+    if max_passes is None:
+        return
+    if not isinstance(max_passes, int) or isinstance(max_passes, bool):
+        raise SchedulerError("max_passes must be an int")
+    if max_passes < 1:
+        raise SchedulerError(
+            f"max_passes must be >= 1 (a bounded run of zero or "
+            f"negative attempts runs nothing), got {max_passes}"
+        )
+
+
+def _is_power_of_two(value: int) -> bool:
+    return value > 0 and (value & (value - 1)) == 0
+
+
+def _write_state(state_path: Path, state: dict) -> bool:
+    """Best-effort state write (R4-DAEMON-STATE-WRITE-ABORTS-LOOP).
+
+    A state-write failure is reported on stderr and swallowed: the
+    daemon keeps running instead of aborting on a transient write
+    error. Returns True when the record was written.
+    """
+    try:
+        write_state_atomic(state_path, state)
+        return True
+    except StateError as exc:
+        sys.stderr.write(f"daemon state write failed: {exc}\n")
+        return False
+
+
 def _stopped(stop_event: threading.Event | None) -> bool:
     return stop_event is not None and stop_event.is_set()
 
@@ -194,15 +265,24 @@ def run_daemon(
     Before every pass the kill-switch and lock gates are checked
     (:func:`check_gates`): when either is set the pass is skipped (the
     watch never runs) and the reason is recorded in the state file and
-    on stderr. Otherwise the pass runs through ``runner`` (default: the
-    real one-pass watch). ``max_passes`` bounds the total number of pass
-    attempts (runs and skips); a bounded run returns the most recent
+    on stderr. While the gate stays blocked the wait backs off
+    exponentially (capped at :data:`SKIP_BACKOFF_MAX_SECONDS`) and the
+    state write is throttled, so a long block is cheap. Otherwise the
+    pass runs through ``runner`` (default: the real one-pass watch); a
+    pass that raises is contained (recorded as ``last_status``
+    ``error`` and reported on stderr) and the loop survives.
+    ``max_passes`` bounds the total number of pass attempts (runs and
+    skips) and must be >= 1; a bounded run returns the most recent
     executed pass's exit code, so a failing final pass surfaces its
     failure code. In continuous mode a failed pass is recorded and the
-    loop continues; a graceful stop returns the most recent executed
-    pass's exit code (0 when that pass succeeded or no pass ran).
+    loop continues; a graceful stop — including one that arrives before
+    any attempt — records the final state and returns the most recent
+    executed pass's exit code (0 when that pass succeeded or no pass
+    ran). Every in-loop state write is best-effort: a write failure is
+    reported on stderr and never aborts the daemon.
     """
     _validate_interval(interval_seconds)
+    _validate_max_passes(max_passes)
     if clock is None:
         clock = SystemClock(stop_event=stop_event)
     if runner is None:
@@ -225,8 +305,14 @@ def run_daemon(
         passes = 0
     attempts = 0
     last_code = EXIT_OK
+    consecutive_skips = 0
+    last_skip_reason: str | None = None
     while True:
         if _stopped(stop_event):
+            # R3-B: record the final state even when the loop stops
+            # before any attempt (a stop event set before the first one).
+            state["next_due"] = None
+            _write_state(state_path, state)
             break
         attempts += 1
         bounded = max_passes is not None and attempts >= max_passes
@@ -235,40 +321,85 @@ def run_daemon(
         )
         if reason is not None:
             # Gate set: skip the pass (the watch never runs) and record
-            # why before waiting for the next attempt.
+            # why. While the gate stays blocked the wait backs off
+            # exponentially (capped) and the state write is throttled
+            # (R4-DAEMON-SKIP-STATE-REWRITES-EVERY-INTERVAL).
             _record_skip(state, reason)
+            consecutive_skips += 1
             sys.stderr.write(f"daemon skip: {reason}\n")
+            wait_seconds = min(
+                interval_seconds * (2 ** (consecutive_skips - 1)),
+                SKIP_BACKOFF_MAX_SECONDS,
+            )
+            write_now = reason != last_skip_reason or _is_power_of_two(
+                state["skips"]
+            )
+            last_skip_reason = reason
         else:
-            code = runner(passes)
-            last_code = code
-            passes += 1
-            state["runs"] = passes
-            state["last_run"] = _utc_now_iso()
-            state["last_exit_code"] = code
-            state["last_status"] = "ok" if code == EXIT_OK else f"exit {code}"
+            try:
+                code = runner(passes)
+            except Exception as exc:
+                # R4-DAEMON-PASS-EXCEPTION-BOUNDARY: a pass that raises
+                # is contained — the error is recorded in the state and
+                # on stderr and the loop survives; the attempt counts
+                # like any other. KeyboardInterrupt/SystemExit
+                # (BaseException) still propagate.
+                sys.stderr.write(f"daemon pass error: {exc}\n")
+                passes += 1
+                state["runs"] = passes
+                state["last_run"] = _utc_now_iso()
+                state["last_exit_code"] = None
+                state["last_status"] = "error"
+                state["last_error"] = str(exc)
+            else:
+                last_code = code
+                passes += 1
+                state["runs"] = passes
+                state["last_run"] = _utc_now_iso()
+                state["last_exit_code"] = code
+                state["last_status"] = (
+                    "ok" if code == EXIT_OK else f"exit {code}"
+                )
+                state["last_error"] = None
+            consecutive_skips = 0
+            last_skip_reason = None
+            wait_seconds = interval_seconds
+            write_now = True
         if bounded:
             state["next_due"] = None
-            write_state_atomic(state_path, state)
+            _write_state(state_path, state)
             return last_code
-        next_due = clock.now() + interval_seconds
-        state["next_due"] = next_due
-        write_state_atomic(state_path, state)
-        _wait_until(clock, next_due, stop_event)
+        state["next_due"] = clock.now() + wait_seconds
+        if write_now:
+            _write_state(state_path, state)
+        _wait_until(clock, state["next_due"], stop_event)
         if _stopped(stop_event):
             state["next_due"] = None
-            write_state_atomic(state_path, state)
+            _write_state(state_path, state)
             break
     return last_code
 
 
-def _install_signal_handlers(stop_event: threading.Event) -> None:
-    """SIGINT/SIGTERM set the stop event; the loop stops gracefully."""
+@contextlib.contextmanager
+def _managed_signal_handlers(stop_event: threading.Event):
+    """Install SIGINT/SIGTERM stop handlers; restore the previous ones.
+
+    The handlers are process-wide, so a library caller of ``main`` must
+    not inherit the daemon's: the previous handlers are captured and
+    restored on exit (R3-C).
+    """
 
     def _handler(signum, frame) -> None:
         stop_event.set()
 
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(sig, _handler)
+    previous: dict = {}
+    try:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            previous[sig] = signal.signal(sig, _handler)
+        yield
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -335,7 +466,8 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         help=(
             "Bound the total number of pass attempts (runs and skips) "
-            "and exit; for bounded/smoke runs."
+            "and exit; for bounded/smoke runs. Must be >= 1: a zero or "
+            "negative bound is refused (exit 8), never runs a pass."
         ),
     )
     return parser
@@ -346,32 +478,34 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "daemon":
         stop_event = threading.Event()
-        _install_signal_handlers(stop_event)
-        state_path = (
-            Path(args.state)
-            if args.state
-            else Path(DEFAULT_STATE_FILENAME)
-        )
-        try:
-            return run_daemon(
-                plan_path=Path(args.plan),
-                evidence_path=Path(args.evidence),
-                lock_path=Path(args.lock),
-                kill_switch_path=Path(args.kill_switch),
-                interval_seconds=args.interval,
-                state_path=state_path,
-                max_passes=args.max_passes,
-                stop_event=stop_event,
+        with _managed_signal_handlers(stop_event):
+            state_path = (
+                Path(args.state)
+                if args.state
+                else Path(DEFAULT_STATE_FILENAME)
             )
-        except IntervalBelowFloorError as exc:
-            sys.stderr.write(f"daemon refused: {exc}\n")
-            return EXIT_REFUSED_INTERVAL
-        except StateError as exc:
-            sys.stderr.write(f"daemon refused: {exc}\n")
-            return EXIT_REFUSED_STATE
-        except SchedulerError as exc:
-            sys.stderr.write(f"daemon refused: {exc}\n")
-            return EXIT_REFUSED_INTERVAL
+            try:
+                return run_daemon(
+                    plan_path=Path(args.plan),
+                    evidence_path=Path(args.evidence),
+                    lock_path=Path(args.lock),
+                    kill_switch_path=Path(args.kill_switch),
+                    interval_seconds=args.interval,
+                    state_path=state_path,
+                    max_passes=args.max_passes,
+                    stop_event=stop_event,
+                )
+            except IntervalBelowFloorError as exc:
+                sys.stderr.write(f"daemon refused: {exc}\n")
+                return EXIT_REFUSED_INTERVAL
+            except StateError as exc:
+                sys.stderr.write(f"daemon refused: {exc}\n")
+                return EXIT_REFUSED_STATE
+            except SchedulerError as exc:
+                # R3-J: a non-interval scheduler refusal is not an
+                # interval refusal; it gets its own exit code.
+                sys.stderr.write(f"daemon refused: {exc}\n")
+                return EXIT_REFUSED_INPUT
     parser.error(f"unknown command: {args.command}")
     raise SystemExit(2)  # Unreachable: parser.error exits 2.
 
