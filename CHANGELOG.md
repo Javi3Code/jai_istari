@@ -10,8 +10,35 @@ and evidence-backed verdicts.
 
 | Release | Date | One-liner |
 | --- | --- | --- |
+| [Unreleased](#unreleased) | unreleased | The advisory hardening wave: the isolation backend, the Radagast resident daemon, the capability-governance CLI path, the Bombadil grants consumer, and the Saruman provenance verifier are hardened against their audit advisories, with new coverage for each. |
 | [1.1.0](#110---2026-12-23) | 2026-12-23 | The audit absorption and backlog waves: capability governance exposed at the CLI entry points, its resolver deduplicated and hardened, the secondary docs aligned with the implemented state, and the wave-2 wizard capabilities — Bombadil grants consumer, Saruman provenance verification, isolation backend spike, Radagast resident daemon, and governance hardening. |
 | [1.0.0](#100---2026-12-22) | 2026-12-22 | The founding body of work: zero-trust architecture, trust gate, nine-phase pipeline, sandbox, wizard capabilities, and release tooling. |
+
+## [Unreleased]
+
+The advisory hardening wave: five fixes since 1.1.0 close the audit advisories on the already-shipped
+capabilities — the isolation backend, the Radagast resident daemon, the capability-governance CLI
+path, the Bombadil grants consumer, and the Saruman provenance verifier — each with new regression
+coverage through the public interfaces.
+
+> **Highlight** — the isolation backend is hardened before execution: a limit above the hard limit
+> is refused before anything runs, resource limits are applied through a thread-safe exec wrapper
+> instead of the thread-unsafe `preexec_fn`, and the backend registry refuses to replace an
+> existing entry (`d25ca16`).
+
+### Fixed
+
+- **Isolation backend hardening** — the local unprivileged backend now validates its spec fields and refuses a limit above the hard limit before execution, applies rlimits via a thread-safe exec wrapper instead of the thread-unsafe `preexec_fn`, bounds a missing timeout, inherits the parent environment on empty env, guards the Unix resource import so a non-Unix platform reports unavailable, isolates registry instances, and refuses duplicate or replacing backend registration (`d25ca16`).
+- **Radagast resident daemon hardening** — the daemon refuses `max_passes < 1` before any state access, records a final state on the top-of-loop stop, restores process signal handlers for library callers, contains a pass exception so the loop survives, backs off and throttles skip state writes, makes state writes best-effort so a write failure does not abort the loop, and maps a non-interval `SchedulerError` to exit 8 (`be04e92`).
+- **Capability-governance CLI hardening** — the approval-token flag is derived from the single constant, an empty token is rejected before any governance evaluation, and a loader-side `ModuleNotFoundError` is classified as a loader defect rather than `CapabilityGovernanceUnavailable`; the base-only flow-CLI token exposure is verified already fixed and pinned (`2d08156`).
+- **Bombadil grants consumer fail-closed** — the grants-consumer catch is widened from `DomainRootError` to `Exception`, so a hostile shape fails closed with the deny-only behaviour preserved; the missing trailing newlines are added (`677266b`).
+- **Saruman provenance verifier hardening** — the verifier process group is killed on timeout while partial output is kept, an aggregate verifier deadline bounds sequential grants, and verifier output capture is bounded (`ba2e3ba`).
+
+### Tests
+
+- **Advisory hardening coverage** — new regression tests pin every fix through the public interfaces and CLI: isolation backend 37, Radagast daemon 40, capability governance 73, Bombadil grants consumer 19, and Saruman provenance 58, each focused suite passing (`d25ca16`, `be04e92`, `2d08156`, `677266b`, `ba2e3ba`).
+
+---
 
 ## [1.1.0] - 2026-12-23
 
@@ -128,4 +155,4 @@ release workflow.
 
 ---
 
-*Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html). All merged work is listed under [1.1.0](#110---2026-12-23).*
+*Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html). All merged work is listed under [Unreleased](#unreleased) and [1.1.0](#110---2026-12-23).*
