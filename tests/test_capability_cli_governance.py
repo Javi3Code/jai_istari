@@ -47,6 +47,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from harness.deterministic.capability_governance import (
+    TOKEN_REDACTED,
+    scrub_capability_approval_token,
+)
 from harness.deterministic.models import (
     Candidate,
     CapabilityRequest,
@@ -640,6 +644,47 @@ class TestDeterministicCliWiring(PolicyFileMixin, unittest.TestCase):
         )
         self.assertNotIn(token, json.dumps(report))
         self.assertIn("--capability-approval-token=", report["command"])
+        self.assertIn("[REDACTED]", report["command"])
+
+    def test_recorded_command_scrubs_abbreviated_approval_token(self):
+        # R1-approval-token-abbrev-exposure: argparse accepts unambiguous
+        # long-option abbreviations, so an abbreviated approval-token flag
+        # (e.g. --capability-a) must be scrubbed in the durable report
+        # exactly like the full spelling — the secret never appears.
+        token = "abbrev-secret-token-xyz789"
+        report = self._run_capturing_report(
+            self._base_argv()
+            + [
+                "--capability-policy",
+                str(self.write_policy()),
+                "--capability-wizard",
+                "gandalf",
+                "--capability-tool",
+                "static_scan",
+                "--capability-a",
+                token,
+            ]
+        )
+        self.assertNotIn(token, json.dumps(report))
+        self.assertIn("[REDACTED]", report["command"])
+
+    def test_recorded_command_scrubs_abbreviated_inline_approval_token(self):
+        # R1-approval-token-abbrev-exposure: the abbreviated inline
+        # --capability-approval-tok=SECRET form is scrubbed as well.
+        token = "abbrev-inline-secret-token-xyz789"
+        report = self._run_capturing_report(
+            self._base_argv()
+            + [
+                "--capability-policy",
+                str(self.write_policy()),
+                "--capability-wizard",
+                "gandalf",
+                "--capability-tool",
+                "static_scan",
+                f"--capability-approval-tok={token}",
+            ]
+        )
+        self.assertNotIn(token, json.dumps(report))
         self.assertIn("[REDACTED]", report["command"])
 
     def test_loader_defect_is_reported_as_such(self):
@@ -1398,6 +1443,79 @@ class TestEvaluateRepoCliWiring(PolicyFileMixin, unittest.TestCase):
             "--capability-approval-token",
         ):
             self.assertIn(flag, help_text)
+
+
+class TestApprovalTokenScrubAbbreviations(unittest.TestCase):
+    """R1-approval-token-abbrev-exposure: the shared scrub helper must
+    redact the approval-token value for ANY argparse-acceptable
+    abbreviation of the flag, not just the exact spelling. argparse
+    accepts unambiguous long-option abbreviations, so ``--capability-a
+    SECRET`` and ``--capability-approval-tok=SECRET`` reach the CLI and
+    the recorded command line must never echo the token."""
+
+    def test_abbreviated_flag_space_form_redacts_value(self):
+        # --capability-a is a unique prefix of the approval-token flag;
+        # its value must be redacted.
+        self.assertEqual(
+            scrub_capability_approval_token(["--capability-a", "SECRET"]),
+            ["--capability-a", TOKEN_REDACTED],
+        )
+
+    def test_abbreviated_flag_inline_form_redacts_value(self):
+        self.assertEqual(
+            scrub_capability_approval_token(["--capability-approval-tok=SECRET"]),
+            ["--capability-approval-tok=" + TOKEN_REDACTED],
+        )
+
+    def test_full_flag_forms_still_redacted(self):
+        # Regression: the exact spellings keep their existing behavior.
+        self.assertEqual(
+            scrub_capability_approval_token(
+                ["--capability-approval-token", "SECRET"]
+            ),
+            ["--capability-approval-token", TOKEN_REDACTED],
+        )
+        self.assertEqual(
+            scrub_capability_approval_token(["--capability-approval-token=SECRET"]),
+            ["--capability-approval-token=" + TOKEN_REDACTED],
+        )
+
+    def test_bare_end_of_options_marker_is_not_a_flag(self):
+        # "--" is the end-of-options marker, not a flag prefix: it must
+        # never consume the following value as a token.
+        self.assertEqual(
+            scrub_capability_approval_token(["--", "SECRET"]),
+            ["--", "SECRET"],
+        )
+
+    def test_other_capability_flag_values_are_kept(self):
+        # The other capability flags are NOT prefixes of the approval-token
+        # flag: their values are kept verbatim.
+        parts = [
+            "--capability-policy",
+            "/p.json",
+            "--capability-wizard",
+            "gandalf",
+            "--capability-tool",
+            "semgrep",
+            "--capability-resource",
+            "repo",
+        ]
+        self.assertEqual(scrub_capability_approval_token(parts), parts)
+
+    def test_non_capability_arguments_are_kept(self):
+        parts = ["--owner", "o", "--repo", "r"]
+        self.assertEqual(scrub_capability_approval_token(parts), parts)
+
+    def test_mixed_command_only_token_redacted(self):
+        # An abbreviated approval token among other args: only the token
+        # value is redacted, everything else stays verbatim.
+        self.assertEqual(
+            scrub_capability_approval_token(
+                ["--owner", "o", "--capability-a", "SECRET", "--repo", "r"]
+            ),
+            ["--owner", "o", "--capability-a", TOKEN_REDACTED, "--repo", "r"],
+        )
 
 
 if __name__ == "__main__":
