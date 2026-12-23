@@ -27,8 +27,13 @@ status_vocabulary:
   `human_authorization_required` (`tests/test_istari_bombadil.py`);
   never an allow/deny verdict
 - status:
-  - designed: `istari/bombadil/domain_root.py` — inert domain-root grant
-    check, no wired consumer
+  - designed: `istari/bombadil/domain_root.py` — inert, pure deny-only
+    grant check; now has a wired consumer: the deny-only standing-grant
+    check in `istari/palantir/capabilities.py` (phase-5 consumption
+    point, `CapabilityPolicy.domain_root` composed in `evaluate`). The
+    module itself stays inert and pure — no root is configured by
+    default, it never widens grants, and the deterministic gate keeps
+    verdict authority
 
 ## refs — code anchors
 
