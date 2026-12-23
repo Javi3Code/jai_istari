@@ -64,8 +64,17 @@ status_vocabulary:
     (container, microvm) but wires no launch adapter, so requesting an
     unavailable tier fails closed with recorded evidence; the default
     Seatbelt path is unchanged and no new hard dependency is introduced
-  - designed: `istari/saruman/provenance.py` — inert provenance gate contract,
-    no cosign/Syft/GUAC wired
+  - implemented: provenance verification (`istari/saruman/provenance.py`,
+    `tests/test_istari_saruman_provenance.py`) — offline SHA-256 digest
+    verification against the Saruman SBOM manifest and offline
+    in-toto/SLSA + cosign/Sigstore structural parsing, standard library
+    only; external verifiers (cosign, syft, slsa-verifier, guac) run only
+    through an explicit operator-granted `VerifierGrant` and are never
+    installed, downloaded or auto-run; deny-only composition, fail-closed
+    (a missing or unavailable tool is reported as unavailable, never
+    silently passed); cosign bundle checks are structural only —
+    cryptographic signature verification requires an operator-granted
+    verifier invocation
   - planned: gVisor default with Firecracker/Kata escalation, cosign offline
     signature verification, SLSA, Syft SBOM, SPDX SBOM, OSV-Scanner
     `--offline`, GUAC; GRYPE offline and SLSA v1.2 details unconfirmed
@@ -74,8 +83,9 @@ status_vocabulary:
 
 - `istari/saruman/sbom.py` — the offline SHA-256 SBOM cited above.
 - `istari/saruman/cyclonedx.py` — the offline CycloneDX SBOM cited above.
-- `istari/saruman/provenance.py` — the inert provenance gate contract cited
-  above.
+- `istari/saruman/provenance.py` — the implemented provenance verification
+  cited above.
 - `istari/saruman/__init__.py` — package entry.
 - Tests: `tests/test_istari_saruman_sbom.py`,
-  `tests/test_istari_saruman_cyclonedx.py`.
+  `tests/test_istari_saruman_cyclonedx.py`,
+  `tests/test_istari_saruman_provenance.py`.
