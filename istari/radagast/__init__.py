@@ -17,6 +17,14 @@ with a minimum interval floor, an atomically written state file and
 graceful SIGINT/SIGTERM stop. ``python3 -m istari.radagast emit-launchd``
 prints a launchd plist (LaunchAgents, ``StartInterval``) but never installs
 it and never runs launchctl — installation stays the operator's decision.
+
+A resident daemon is implemented (``istari.radagast.daemon``, operator CLI
+``python3 -m istari.radagast daemon``): it repeatedly runs the one-pass
+watch at a fixed interval, checks the kill-switch and lock gates before
+every pass (skipping and recording why when either is set) and stops
+cleanly on SIGINT/SIGTERM. It is explicit only: it never auto-starts and
+never installs a system service.
+
 See :data:`planned_monitoring` for the status marker. No scheduler or
 daemon is started at import.
 """
@@ -30,6 +38,14 @@ from harness.flows.sanitize_evidence import (
     build_parser,
     build_sanitized_evidence,
     main,
+)
+from istari.radagast.daemon import (
+    DEFAULT_STATE_FILENAME as DAEMON_STATE_FILENAME,
+    SKIP_REASON_KILL_SWITCH,
+    SKIP_REASON_LOCK,
+    check_gates,
+    make_watch_pass_runner,
+    run_daemon,
 )
 from istari.radagast.monitor_plan import (
     LocalSignal,
@@ -81,12 +97,18 @@ planned_monitoring: dict = {
         "graceful SIGINT/SIGTERM stop. emit-launchd only prints a "
         "launchd plist (LaunchAgents, StartInterval); it never installs "
         "the plist and never runs launchctl — installation stays the "
-        "operator's decision. eBPF-based runtime detection (e.g. "
-        "Tetragon/Falco/Sigma, Suricata, MITRE ATT&CK Navigator "
-        "offline) and a resident daemon remain planned: the scheduler "
-        "is an operator-run loop over the one-pass watch, not a "
-        "kernel-level watcher, and nothing runs between passes unless "
-        "the operator started the loop."
+        "operator's decision. A resident daemon is implemented "
+        "(istari.radagast.daemon; CLI 'python3 -m istari.radagast "
+        "daemon'): it repeatedly runs the one-pass local watch at a "
+        "fixed interval, checks the kill-switch and lock gates before "
+        "every pass (skipping and recording why when either is set) and "
+        "stops cleanly on SIGINT/SIGTERM; it is explicit only — it "
+        "never auto-starts and never installs a system service. Both "
+        "loops are operator-run loops over the one-pass watch, not "
+        "kernel-level watchers, and nothing runs between passes unless "
+        "the operator started the loop. eBPF-based runtime detection "
+        "(e.g. Tetragon/Falco/Sigma, Suricata, MITRE ATT&CK Navigator "
+        "offline) remains planned."
     ),
 }
 
@@ -131,4 +153,11 @@ __all__ = [
     "make_watch_runner",
     "run_scheduled",
     "write_state_atomic",
+    "daemon",
+    "run_daemon",
+    "check_gates",
+    "make_watch_pass_runner",
+    "DAEMON_STATE_FILENAME",
+    "SKIP_REASON_KILL_SWITCH",
+    "SKIP_REASON_LOCK",
 ]
