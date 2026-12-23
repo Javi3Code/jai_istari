@@ -8,7 +8,12 @@ and never widens his own grants: any widening stays a human scope
 decision.
 
 Designed-inert anchor: ``istari/bombadil/domain_root.py`` — a pure,
-deny-only, fail-closed grant check with no wired runtime consumer.
+deny-only, fail-closed grant check. The module stays inert and pure: no
+root is configured by default, it never widens grants, and the
+deterministic gate keeps verdict authority. It now has a wired consumer:
+the deny-only standing-grant check in ``istari/palantir/capabilities.py``
+(``CapabilityPolicy.domain_root``, composed in ``evaluate``), which can
+only add blocking and never carries an allow/deny verdict of its own.
 """
 
 SOVEREIGN: bool = True
@@ -16,7 +21,8 @@ TRUST_LEVEL: str = "research"
 STATUS: str = "designed"
 AUTHORITY: str = "none"
 
-# Designed-inert grant-check anchor (no runtime consumer).
+# Designed-inert grant-check anchor; deny-only consumer in
+# istari/palantir/capabilities.py (CapabilityPolicy.domain_root).
 DOMAIN_ROOT_POLICY = "istari/bombadil/domain_root.py"
 
 __all__ = [
