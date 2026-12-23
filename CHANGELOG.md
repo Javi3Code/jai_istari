@@ -10,21 +10,22 @@ and evidence-backed verdicts.
 
 | Release | Date | One-liner |
 | --- | --- | --- |
-| [Unreleased](#unreleased) | unreleased | The advisory hardening wave: the isolation backend, the Radagast resident daemon, the capability-governance CLI path, the Bombadil grants consumer, and the Saruman provenance verifier are hardened against their audit advisories, with new coverage for each. |
+| [1.2.0](#120---2026-12-23) | 2026-12-23 | The advisory hardening wave and its follow-up: the isolation backend, the Radagast resident daemon, the capability-governance CLI path, the Bombadil grants consumer, and the Saruman provenance verifier are hardened against their audit advisories, and the follow-up wave closes the remaining items — opt-in strict-env isolation, a non-zero daemon exit on error, non-finite verifier deadline refusal, and pinned propagation contracts. |
 | [1.1.0](#110---2026-12-23) | 2026-12-23 | The audit absorption and backlog waves: capability governance exposed at the CLI entry points, its resolver deduplicated and hardened, the secondary docs aligned with the implemented state, and the wave-2 wizard capabilities — Bombadil grants consumer, Saruman provenance verification, isolation backend spike, Radagast resident daemon, and governance hardening. |
 | [1.0.0](#100---2026-12-22) | 2026-12-22 | The founding body of work: zero-trust architecture, trust gate, nine-phase pipeline, sandbox, wizard capabilities, and release tooling. |
 
-## [Unreleased]
+## [1.2.0] - 2026-12-23
 
-The advisory hardening wave: five fixes since 1.1.0 close the audit advisories on the already-shipped
-capabilities — the isolation backend, the Radagast resident daemon, the capability-governance CLI
-path, the Bombadil grants consumer, and the Saruman provenance verifier — each with new regression
-coverage through the public interfaces.
+The advisory hardening wave and its follow-up: five fixes since 1.1.0 close the audit advisories
+on the already-shipped capabilities — the isolation backend, the Radagast resident daemon, the
+capability-governance CLI path, the Bombadil grants consumer, and the Saruman provenance verifier —
+each with new regression coverage through the public interfaces, and the follow-up wave closes the
+remaining hardening items with pinned propagation contracts.
 
 > **Highlight** — the isolation backend is hardened before execution: a limit above the hard limit
 > is refused before anything runs, resource limits are applied through a thread-safe exec wrapper
-> instead of the thread-unsafe `preexec_fn`, and the backend registry refuses to replace an
-> existing entry (`d25ca16`).
+> instead of the thread-unsafe `preexec_fn`, and a follow-up adds an opt-in strict-env mode that
+> fails closed on non-dict limits (`d25ca16`, `4dd7763`).
 
 ### Fixed
 
@@ -33,10 +34,14 @@ coverage through the public interfaces.
 - **Capability-governance CLI hardening** — the approval-token flag is derived from the single constant, an empty token is rejected before any governance evaluation, and a loader-side `ModuleNotFoundError` is classified as a loader defect rather than `CapabilityGovernanceUnavailable`; the base-only flow-CLI token exposure is verified already fixed and pinned (`2d08156`).
 - **Bombadil grants consumer fail-closed** — the grants-consumer catch is widened from `DomainRootError` to `Exception`, so a hostile shape fails closed with the deny-only behaviour preserved; the missing trailing newlines are added (`677266b`).
 - **Saruman provenance verifier hardening** — the verifier process group is killed on timeout while partial output is kept, an aggregate verifier deadline bounds sequential grants, and verifier output capture is bounded (`ba2e3ba`).
+- **Isolation strict-env mode** — the local unprivileged backend gains an opt-in strict-env mode and fails closed on non-dict limit values (`4dd7763`).
+- **Radagast daemon error exit** — the daemon exits non-zero when a pass errors, and SystemExit propagation is pinned (`f1ff436`).
+- **Saruman non-finite deadline refusal** — the provenance verifier rejects non-finite (NaN/inf) verifier deadlines (`a057847`).
 
 ### Tests
 
 - **Advisory hardening coverage** — new regression tests pin every fix through the public interfaces and CLI: isolation backend 37, Radagast daemon 40, capability governance 73, Bombadil grants consumer 19, and Saruman provenance 58, each focused suite passing (`d25ca16`, `be04e92`, `2d08156`, `677266b`, `ba2e3ba`).
+- **Follow-up wave coverage** — the Bombadil grants consumer pins KeyboardInterrupt propagation (`fe0b552`), and the governance test_pipeline test module no longer imports istari at module level (`16f14a6`).
 
 ---
 
@@ -155,4 +160,4 @@ release workflow.
 
 ---
 
-*Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html). All merged work is listed under [Unreleased](#unreleased) and [1.1.0](#110---2026-12-23).*
+*Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html). All merged work is listed under [1.2.0](#120---2026-12-23) and [1.1.0](#110---2026-12-23).*
