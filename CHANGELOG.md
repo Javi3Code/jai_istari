@@ -10,9 +10,39 @@ and evidence-backed verdicts.
 
 | Release | Date | One-liner |
 | --- | --- | --- |
+| [1.3.0](#130---2026-12-23) | 2026-12-23 | The follow-up wave 2: fail-closed numeric guards on the Saruman provenance verifier, the restored Mapping contract for isolation resource limits, the Radagast error-exit re-export with a CLI-level pin, the governance import invariant, and durable verifier-proposed regression probes. |
 | [1.2.0](#120---2026-12-23) | 2026-12-23 | The advisory hardening wave and its follow-up: the isolation backend, the Radagast resident daemon, the capability-governance CLI path, the Bombadil grants consumer, and the Saruman provenance verifier are hardened against their audit advisories, and the follow-up wave closes the remaining items — opt-in strict-env isolation, a non-zero daemon exit on error, non-finite verifier deadline refusal, and pinned propagation contracts. |
 | [1.1.0](#110---2026-12-23) | 2026-12-23 | The audit absorption and backlog waves: capability governance exposed at the CLI entry points, its resolver deduplicated and hardened, the secondary docs aligned with the implemented state, and the wave-2 wizard capabilities — Bombadil grants consumer, Saruman provenance verification, isolation backend spike, Radagast resident daemon, and governance hardening. |
 | [1.0.0](#100---2026-12-22) | 2026-12-22 | The founding body of work: zero-trust architecture, trust gate, nine-phase pipeline, sandbox, wizard capabilities, and release tooling. |
+
+## [1.3.0] - 2026-12-23
+
+The follow-up wave 2: the Saruman provenance verifier gains fail-closed numeric guards, the
+isolation backend restores its duck-typed Mapping contract for resource limits, Radagast
+re-exports its error exit code with a CLI-level pin, and the governance import invariant is
+enforced by an AST test — every closed item proved by durable verifier-proposed probes.
+
+> **Highlight** — the fail-closed numeric guards and the restored Mapping limits contract: the
+> Saruman verifier rejects non-finite (inf/NaN) timeouts and huge integers without leaking
+> `OverflowError`, and the isolation backend accepts any `Mapping` for resource limits again —
+> both proved by durable regression probes (`c4c5b94`, `d4be77b`, `d4f8115`, `a0203ad`).
+
+### Added
+
+- **Radagast error-exit re-export** — `EXIT_PASS_ERROR` is re-exported from the Radagast package, and a CLI-level probe pins return code 9 for an all-error bounded run (`5d78ab7`).
+
+### Fixed
+
+- **Saruman non-finite timeout guards** — the provenance verifier rejects non-finite (inf/NaN) verifier timeouts and huge integers that leaked `OverflowError` through `math.isfinite`; both numeric guards now fail closed with `ProvenanceError` through an overflow-safe finiteness check (`c4c5b94`).
+- **Isolation limits Mapping contract** — the local backend accepts any `Mapping` for resource limits again, restoring the baseline duck-typed shape; non-Mapping limits still fail closed and per-key validation is unchanged (`d4be77b`).
+
+### Tests
+
+- **Governance import invariant** — an AST-based test enforces that `harness/` never imports `istari/` at module level, with a non-vacuity detector and a walker self-check over more than 50 files (`1025e6a`).
+- **Saruman timeout-guard probes** — durable verifier-proposed regression probes pin the exact non-finite timeout message, the unchanged type/sign rejection messages, rejection of `10**400` without `OverflowError`, and no-loosening acceptance (`d4f8115`).
+- **Isolation limits probes** — durable probes recast as unittest cover Mapping/MappingProxyType/empty acceptance, non-Mapping denial, per-key validation through a Mapping, and strict-env scrub on the limits-wrapper path with a non-strict control (`a0203ad`).
+
+---
 
 ## [1.2.0] - 2026-12-23
 
@@ -160,4 +190,4 @@ release workflow.
 
 ---
 
-*Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html). All merged work is listed under [1.2.0](#120---2026-12-23) and [1.1.0](#110---2026-12-23).*
+*Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html). All merged work is listed under [1.3.0](#130---2026-12-23), [1.2.0](#120---2026-12-23) and [1.1.0](#110---2026-12-23).*
