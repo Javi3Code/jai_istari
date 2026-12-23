@@ -673,6 +673,8 @@ class PassExceptionBoundaryTests(DaemonTestBase):
         self.assertIsNone(state["last_error"])
 
     def test_pass_exception_recorded_in_state(self):
+        from istari.radagast import daemon
+
         def runner(pass_index: int) -> int:
             raise RuntimeError("boom")
 
@@ -681,12 +683,64 @@ class PassExceptionBoundaryTests(DaemonTestBase):
             code = self.run_daemon(
                 clock=FakeClock(), runner=runner, max_passes=2
             )
-        self.assertEqual(code, 0)
+        # R3-DAEMON-ALL-ERROR-EXIT-ZERO: every pass errored, so the
+        # run must not report success.
+        self.assertNotEqual(code, 0)
+        self.assertEqual(code, daemon.EXIT_PASS_ERROR)
         state = self.read_state()
         self.assertEqual(state["runs"], 2)
         self.assertEqual(state["last_status"], "error")
         self.assertEqual(state["last_error"], "boom")
         self.assertIsNone(state["last_exit_code"])
+
+    def test_bounded_run_all_passes_error_exits_non_zero(self):
+        """R3-DAEMON-ALL-ERROR-EXIT-ZERO: when every pass of a bounded
+        run raises, the process must not report success: the exit code
+        is non-zero (EXIT_PASS_ERROR) while the failure is still
+        recorded in the state file and on stderr."""
+        from istari.radagast import daemon
+
+        def runner(pass_index: int) -> int:
+            raise RuntimeError("boom")
+
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = self.run_daemon(
+                clock=FakeClock(), runner=runner, max_passes=3
+            )
+        self.assertNotEqual(code, 0)
+        self.assertEqual(code, daemon.EXIT_PASS_ERROR)
+        state = self.read_state()
+        self.assertEqual(state["runs"], 3)
+        self.assertEqual(state["last_status"], "error")
+        self.assertEqual(state["last_error"], "boom")
+        self.assertIsNone(state["last_exit_code"])
+        self.assertIn("daemon pass error: boom", err.getvalue())
+
+    def test_bounded_run_error_after_success_surfaces_error_code(self):
+        """The most recent executed pass owns the exit code: a pass that
+        raises after a successful one surfaces EXIT_PASS_ERROR instead
+        of the stale success code."""
+        from istari.radagast import daemon
+
+        calls: list[int] = []
+
+        def runner(pass_index: int) -> int:
+            calls.append(pass_index)
+            if len(calls) == 2:
+                raise RuntimeError("boom")
+            return 0
+
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = self.run_daemon(
+                clock=FakeClock(), runner=runner, max_passes=2
+            )
+        self.assertEqual(code, daemon.EXIT_PASS_ERROR)
+        self.assertEqual(calls, [0, 1])
+        state = self.read_state()
+        self.assertEqual(state["runs"], 2)
+        self.assertEqual(state["last_status"], "error")
 
     def test_keyboard_interrupt_still_propagates(self):
         """Containment must not swallow Ctrl-C: KeyboardInterrupt is a
@@ -699,6 +753,20 @@ class PassExceptionBoundaryTests(DaemonTestBase):
             self.run_daemon(
                 clock=FakeClock(), runner=runner, max_passes=2
             )
+
+    def test_system_exit_still_propagates(self):
+        """Containment must not swallow SystemExit: like KeyboardInterrupt
+        it is a BaseException and still stops the daemon, with its exit
+        code intact."""
+
+        def runner(pass_index: int) -> int:
+            raise SystemExit(3)
+
+        with self.assertRaises(SystemExit) as ctx:
+            self.run_daemon(
+                clock=FakeClock(), runner=runner, max_passes=2
+            )
+        self.assertEqual(ctx.exception.code, 3)
 
 
 class StateWriteFailureTests(DaemonTestBase):
