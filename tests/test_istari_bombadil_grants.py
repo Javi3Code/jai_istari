@@ -373,6 +373,63 @@ class ArbitraryExceptionFailClosedTests(unittest.TestCase):
         self.assertIn("failed closed", decision.reason)
 
 
+class KeyboardInterruptPropagationTests(unittest.TestCase):
+    """The grants-consumer must not swallow a ``KeyboardInterrupt``
+    (S4 follow-up, ``odd/tasks/istari-followup-wave.md``).
+
+    ``KeyboardInterrupt`` is a ``BaseException``, not an ``Exception``, so
+    the deny-only fail-closed handler in ``_apply_standing_grant_check``
+    (``except Exception``) must never catch it: it propagates out of
+    ``evaluate`` like any other non-Exception base exception, instead of
+    being converted into a fail-closed ``Decision``.
+    """
+
+    def test_keyboard_interrupt_from_grant_check_propagates(self):
+        class InterruptingRoot(DomainRoot):
+            # Skip construction-time validation; the interruption happens
+            # inside the deny-only grant check the consumer calls.
+            def __post_init__(self) -> None:
+                pass
+
+            def validate(self):
+                raise KeyboardInterrupt
+
+        policy = CapabilityPolicy(
+            {"gandalf": (_grant("read"),)}, domain_root=InterruptingRoot()
+        )
+        with self.assertRaises(KeyboardInterrupt):
+            policy.evaluate("gandalf", "read", resource="docs/x")
+
+    def test_keyboard_interrupt_from_approval_validator_propagates(self):
+        def interrupting_validator(token: str, wizard: str, tool: str) -> bool:
+            raise KeyboardInterrupt
+
+        policy = CapabilityPolicy(
+            {"gandalf": (_grant("publish", risk="HIGH"),)},
+            approval_validator=interrupting_validator,
+        )
+        with self.assertRaises(KeyboardInterrupt):
+            policy.evaluate("gandalf", "publish", approval_token="tok")
+
+    def test_regular_exceptions_still_fail_closed(self):
+        # PRESERVE: the fail-closed handler still converts ordinary
+        # exceptions into a denial; only non-Exception base exceptions
+        # propagate.
+        class RaisingRoot(DomainRoot):
+            def __post_init__(self) -> None:
+                pass
+
+            def validate(self):
+                raise RuntimeError("hostile root")
+
+        policy = CapabilityPolicy(
+            {"gandalf": (_grant("read"),)}, domain_root=RaisingRoot()
+        )
+        decision = policy.evaluate("gandalf", "read", resource="docs/x")
+        self.assertFalse(decision.allowed)
+        self.assertIn("failed closed", decision.reason)
+
+
 class TrailingNewlineTests(unittest.TestCase):
     """Files touched by the grants-consumer work end with a trailing
     newline (S4 advisory)."""
