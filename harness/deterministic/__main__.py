@@ -14,12 +14,17 @@ is ever loaded automatically, and the CLI never writes or modifies the
 policy. A policy without a --capability-wizard/--capability-tool request
 denies the run fail closed before any phase; a capability request without a
 policy is a usage error.
+
+The JSON report records the command line with the capability-approval-token
+value scrubbed through the single shared scrub helper (W4 S1), so the token
+never appears in the durable report.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import shutil
 import sys
 import tempfile
@@ -34,6 +39,7 @@ from .adapters import (
 from .capability_governance import (
     add_capability_arguments,
     resolve_capability_governance,
+    scrub_capability_approval_token,
 )
 from .models import Candidate
 from .pipeline import Pipeline
@@ -73,6 +79,20 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _command_line(argv: list[str] | None) -> str:
+    """Builds the recorded command line with the approval token scrubbed.
+
+    Uses the single shared scrub helper from the capability-governance
+    module (W4 S1), so the token never appears in the recorded evidence and
+    the flag spelling cannot drift between the entry points.
+    """
+    parts = ["python3", "-m", "harness.deterministic"]
+    parts.extend(sys.argv[1:] if argv is None else argv)
+    return " ".join(
+        shlex.quote(part) for part in scrub_capability_approval_token(parts)
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -100,6 +120,9 @@ def main(argv: list[str] | None = None) -> int:
             capability_request=capability_request,
         )
         report = result.to_dict()
+        # W4 S1: the recorded command line carries the scrubbed approval
+        # token, so the token never appears in the durable report.
+        report["command"] = _command_line(argv)
         text = json.dumps(report, indent=2, sort_keys=True)
         if args.report:
             path = Path(args.report)

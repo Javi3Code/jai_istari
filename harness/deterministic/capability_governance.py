@@ -17,6 +17,15 @@ explicitly empty request field is a usage error instead of being silently
 dropped, and a capability request requires a policy and a complete
 wizard/tool pair. Any invalid combination is a usage error (exit 2) before
 the run starts.
+
+W4 hardening (S2/S3/S4): an explicitly empty or whitespace-only
+``--capability-approval-token`` is a usage error rejected fail closed
+before any governance evaluation; every policy-load failure is classified
+into a distinct exception class — governance denial vs loader defect vs
+unavailable governance path — so a loader defect is never conflated with a
+denial (all fail closed); and the istari import lives inside the
+fail-closed try, so a missing istari package yields a clean fail-closed
+error instead of a raw ModuleNotFoundError traceback.
 """
 
 from __future__ import annotations
@@ -30,6 +39,135 @@ if TYPE_CHECKING:
     # Concrete type of the loaded policy (S9); imported for typing only so
     # the runtime dependency stays lazy (see resolve_capability_governance).
     from istari.palantir.capabilities import CapabilityPolicy
+
+# The single literal spelling of the approval-token flag (W4 S1): every
+# scrub path derives from this constant, so the flag spelling exists in
+# exactly one place and can never drift between the entry points that
+# share the scrub.
+CAPABILITY_APPROVAL_TOKEN_FLAG = "--capability-approval-token"
+
+# Placeholder that replaces the approval token value in recorded command
+# lines, so the token never appears in durable evidence, matching the
+# --capability-approval-token help-text claim.
+TOKEN_REDACTED = "[REDACTED]"
+
+
+class CapabilityPolicyLoadError(Exception):
+    """Base class: loading the operator policy failed; always fail closed.
+
+    The governance resolver never lets a policy-load failure escape as an
+    unhandled exception: every failure is classified into one of the
+    distinct subclasses below and reported as a fail-closed usage error.
+    """
+
+
+class CapabilityPolicyDenial(CapabilityPolicyLoadError):
+    """Governance denial: the operator policy content is invalid or denied.
+
+    Raised when the istari policy loader rejects the operator-supplied
+    policy (malformed JSON, unreadable file, in-tree path, unsupported
+    version, ...). The run fails closed with the documented exit-2 usage
+    error carrying the loader's own message.
+    """
+
+
+class CapabilityPolicyLoaderDefect(CapabilityPolicyLoadError):
+    """Loader defect: the policy loader itself failed.
+
+    Raised when loading fails for a reason that is NOT invalid operator
+    content — a bug or unexpected error inside the loader. Reported as a
+    loader defect, never conflated with a governance denial, and the run
+    still fails closed.
+    """
+
+
+class CapabilityGovernanceUnavailable(CapabilityPolicyLoadError):
+    """The istari package the governance path needs is unavailable.
+
+    Raised when the function-local istari import fails because the package
+    is missing (W4 S4): the import lives inside the fail-closed try, so a
+    missing istari yields a clean fail-closed error instead of a raw
+    ModuleNotFoundError traceback (exit 1).
+    """
+
+
+def scrub_capability_approval_token(parts: list[str]) -> list[str]:
+    """Replaces every approval-token value in ``parts`` with a placeholder.
+
+    The single shared scrub helper (W4 S1) used by BOTH CLI entry points
+    (``harness.deterministic.__main__`` and ``harness.flows.evaluate_repo``)
+    so the token-scrub logic exists in exactly one place. It matches the
+    token value regardless of which of the two literal flag spellings
+    carries it — ``--capability-approval-token TOKEN`` and
+    ``--capability-approval-token=TOKEN`` (both derived from
+    :data:`CAPABILITY_APPROVAL_TOKEN_FLAG`, the only place the literal flag
+    spelling exists) — and never echoes the token: every matched value is
+    replaced by :data:`TOKEN_REDACTED`. Every other part is kept verbatim.
+    """
+    flag = CAPABILITY_APPROVAL_TOKEN_FLAG
+    scrubbed: list[str] = []
+    index = 0
+    while index < len(parts):
+        part = parts[index]
+        if part == flag:
+            scrubbed.append(part)
+            if index + 1 < len(parts):
+                scrubbed.append(TOKEN_REDACTED)
+                index += 1
+        elif part.startswith(flag + "="):
+            scrubbed.append(flag + "=" + TOKEN_REDACTED)
+        else:
+            scrubbed.append(part)
+        index += 1
+    return scrubbed
+
+
+def _load_operator_policy(path: str) -> CapabilityPolicy:
+    """Loads the operator policy from ``path``, classifying every failure.
+
+    Fail closed and never conflated (W4 S3/S4):
+
+    - :class:`CapabilityPolicyDenial` — the istari policy loader rejected
+      the operator policy content (a governance denial);
+    - :class:`CapabilityPolicyLoaderDefect` — the loader itself failed for
+      a reason that is not invalid operator content (a loader defect);
+    - :class:`CapabilityGovernanceUnavailable` — the istari package the
+      governance path needs is unavailable (the import lives inside the
+      fail-closed try, so a missing istari yields a clean fail-closed
+      error instead of a raw ModuleNotFoundError traceback).
+
+    The istari import is function-local (deliberate dependency-boundary
+    decision, S10) AND inside the fail-closed try (W4 S4): the
+    deterministic harness stays importable without the istari wizard
+    package, and a missing package never escapes as an unhandled
+    exception.
+    """
+    try:
+        from istari.palantir.capabilities import (
+            CapabilityPolicyError,
+            load_policy,
+        )
+
+        try:
+            return load_policy(path)
+        except CapabilityPolicyError as exc:
+            # W4 S3: governance denial — the loader rejected the operator
+            # policy content. Fail closed, reported as a denial.
+            raise CapabilityPolicyDenial(str(exc)) from exc
+    except ModuleNotFoundError as exc:
+        # W4 S4: the istari package is unavailable — clean fail-closed
+        # error instead of a raw ModuleNotFoundError traceback.
+        raise CapabilityGovernanceUnavailable(
+            f"the istari package is required to load a capability policy: {exc}"
+        ) from exc
+    except CapabilityPolicyLoadError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - anything else is a loader defect
+        # W4 S3: a loader defect — a failure of the loader itself, never
+        # conflated with a governance denial. Still fail closed.
+        raise CapabilityPolicyLoaderDefect(
+            f"{type(exc).__name__}: {exc}"
+        ) from exc
 
 
 def add_capability_arguments(parser: argparse.ArgumentParser) -> None:
@@ -82,7 +220,8 @@ def add_capability_arguments(parser: argparse.ArgumentParser) -> None:
         metavar="TOKEN",
         help=(
             "Optional approval token for the capability request; its value "
-            "is scrubbed from the recorded evidence."
+            "is scrubbed from the recorded evidence and an empty value is "
+            "rejected fail closed."
         ),
     )
 
@@ -106,6 +245,13 @@ def resolve_capability_governance(
     denial (S8). A capability request requires a policy and a complete
     wizard/tool pair. Any invalid combination is a usage error (exit 2)
     before the run starts.
+
+    W4 hardening: an explicitly empty or whitespace-only
+    ``--capability-approval-token`` is a usage error (exit 2) rejected
+    before any governance evaluation (S2); every policy-load failure is
+    classified into a distinct exception class — governance denial vs
+    loader defect vs unavailable governance path — so a loader defect is
+    never conflated with a denial and all three fail closed (S3/S4).
     """
     policy = None
     if args.capability_policy is not None:
@@ -115,21 +261,38 @@ def resolve_capability_governance(
                 "omit the argument to run without a policy"
             )
         # Deliberate dependency-boundary decision (S10): the policy loader
-        # is imported function-locally so the deterministic harness stays
-        # importable without the istari wizard package; the loader is only
-        # touched when the operator explicitly supplies --capability-policy.
-        from istari.palantir.capabilities import load_policy
-
+        # is imported function-locally inside _load_operator_policy so the
+        # deterministic harness stays importable without the istari wizard
+        # package; the loader is only touched when the operator explicitly
+        # supplies --capability-policy. W4 S3/S4: every load failure is
+        # classified into a distinct exception class — governance denial vs
+        # loader defect vs unavailable governance path — so a loader defect
+        # is never conflated with a denial; all three fail closed as the
+        # documented exit-2 usage error.
         try:
-            policy = load_policy(args.capability_policy)
-        except Exception as exc:
-            # S7: ANY load failure is the documented exit-2 usage error,
-            # fail closed — not only CapabilityPolicyError.
+            policy = _load_operator_policy(args.capability_policy)
+        except CapabilityPolicyDenial as exc:
+            # S3: governance denial — the operator policy content is
+            # invalid; fail closed with the loader's own message.
+            parser.error(f"--capability-policy: {exc}")
+        except CapabilityPolicyLoaderDefect as exc:
+            # S3: a loader defect is reported as such — never conflated
+            # with a governance denial — and still fails closed.
+            parser.error(
+                f"--capability-policy: capability policy loader defect: {exc}"
+            )
+        except CapabilityGovernanceUnavailable as exc:
+            # S4: the istari package is unavailable; clean fail-closed
+            # error instead of a raw ModuleNotFoundError traceback.
             parser.error(f"--capability-policy: {exc}")
     for flag, value in (
         ("--capability-wizard", args.capability_wizard),
         ("--capability-tool", args.capability_tool),
         ("--capability-resource", args.capability_resource),
+        # S2: an explicitly empty (or whitespace-only) approval token is a
+        # usage error, rejected fail closed before any governance
+        # evaluation — never silently accepted.
+        ("--capability-approval-token", args.capability_approval_token),
     ):
         # S8: an explicitly empty (or whitespace-only) request field is a
         # usage error, consistent with the empty-policy check; it is never
