@@ -348,7 +348,8 @@ class ShutdownTests(DaemonTestBase):
         self.assertEqual(state["runs"], 2)
         self.assertIsNone(state["next_due"])
 
-    def test_preset_stop_event_runs_no_pass_and_writes_no_state(self):
+    def test_preset_stop_event_runs_no_pass_and_records_final_state(self):
+        """R3-B: the top-of-loop stop break records the final state."""
         stop_event = threading.Event()
         stop_event.set()
         runner = CountingRunner()
@@ -357,7 +358,9 @@ class ShutdownTests(DaemonTestBase):
         )
         self.assertEqual(code, 0)
         self.assertEqual(runner.calls, [])
-        self.assertFalse(self.state_path.exists())
+        state = self.read_state()
+        self.assertEqual(state["runs"], 0)
+        self.assertIsNone(state["next_due"])
 
     def test_bounded_run_returns_last_pass_exit_code(self):
         codes = iter([0, 5])
@@ -571,6 +574,295 @@ class GracefulSignalTests(DaemonTestBase):
         state = self.read_state()
         self.assertEqual(state["runs"], 1)
         self.assertIsNone(state["next_due"])
+
+
+class MaxPassesValidationTests(DaemonTestBase):
+    """R3-A / R4-DAEMON-MAX-PASSES-ZERO-RUNS-A-PASS: --max-passes 0 or
+    negative is refused before any pass runs; the refusal is not mapped
+    to the interval exit code (R3-J)."""
+
+    def test_library_refuses_max_passes_zero(self):
+        from istari.radagast.scheduler import SchedulerError
+
+        runner = CountingRunner()
+        with self.assertRaises(SchedulerError) as ctx:
+            self.run_daemon(
+                clock=FakeClock(), runner=runner, max_passes=0
+            )
+        self.assertIn("max_passes", str(ctx.exception))
+        # Refusal happens before any pass and before any state is written.
+        self.assertEqual(runner.calls, [])
+        self.assertFalse(self.state_path.exists())
+
+    def test_library_refuses_negative_max_passes(self):
+        from istari.radagast.scheduler import SchedulerError
+
+        runner = CountingRunner()
+        with self.assertRaises(SchedulerError) as ctx:
+            self.run_daemon(
+                clock=FakeClock(), runner=runner, max_passes=-3
+            )
+        self.assertIn("max_passes", str(ctx.exception))
+        self.assertEqual(runner.calls, [])
+        self.assertFalse(self.state_path.exists())
+
+    def test_cli_max_passes_zero_refused_exit_8(self):
+        result = run_cli(
+            *self.daemon_args("--interval", "60", "--max-passes", "0")
+        )
+        # R3-J: a non-interval SchedulerError is not an interval refusal.
+        self.assertEqual(result.returncode, 8, result.stderr)
+        self.assertIn("daemon refused", result.stderr)
+        self.assertIn("max_passes", result.stderr)
+        # No pass ran and no state was written.
+        self.assertFalse(self.evidence_path.exists())
+        self.assertFalse(self.state_path.exists())
+
+    def test_cli_max_passes_negative_refused_exit_8(self):
+        result = run_cli(
+            *self.daemon_args("--interval", "60", "--max-passes", "-3")
+        )
+        self.assertEqual(result.returncode, 8, result.stderr)
+        self.assertIn("daemon refused", result.stderr)
+        self.assertIn("max_passes", result.stderr)
+        self.assertFalse(self.evidence_path.exists())
+        self.assertFalse(self.state_path.exists())
+
+
+class SignalHandlerRestoreTests(DaemonTestBase):
+    """R3-C: main() restores the process-wide signal handlers it took."""
+
+    def test_main_restores_sigint_sigterm_handlers(self):
+        from istari.radagast import daemon
+
+        before_int = signal.getsignal(signal.SIGINT)
+        before_term = signal.getsignal(signal.SIGTERM)
+        code = daemon.main(
+            self.daemon_args("--interval", "60", "--max-passes", "1")
+        )
+        self.assertEqual(code, 0)
+        self.assertIs(signal.getsignal(signal.SIGINT), before_int)
+        self.assertIs(signal.getsignal(signal.SIGTERM), before_term)
+
+
+class PassExceptionBoundaryTests(DaemonTestBase):
+    """R4-DAEMON-PASS-EXCEPTION-BOUNDARY: a pass exception is contained;
+    the loop survives and the error is recorded in the state."""
+
+    def test_pass_exception_contained_loop_continues(self):
+        calls: list[int] = []
+
+        def runner(pass_index: int) -> int:
+            calls.append(pass_index)
+            if len(calls) == 1:
+                raise RuntimeError("boom")
+            return 0
+
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = self.run_daemon(
+                clock=FakeClock(), runner=runner, max_passes=3
+            )
+        self.assertEqual(code, 0)
+        # The loop survived the failing pass and ran the remaining ones.
+        self.assertEqual(calls, [0, 1, 2])
+        self.assertIn("daemon pass error: boom", err.getvalue())
+        state = self.read_state()
+        self.assertEqual(state["runs"], 3)
+        self.assertEqual(state["last_status"], "ok")
+        self.assertIsNone(state["last_error"])
+
+    def test_pass_exception_recorded_in_state(self):
+        def runner(pass_index: int) -> int:
+            raise RuntimeError("boom")
+
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = self.run_daemon(
+                clock=FakeClock(), runner=runner, max_passes=2
+            )
+        self.assertEqual(code, 0)
+        state = self.read_state()
+        self.assertEqual(state["runs"], 2)
+        self.assertEqual(state["last_status"], "error")
+        self.assertEqual(state["last_error"], "boom")
+        self.assertIsNone(state["last_exit_code"])
+
+    def test_keyboard_interrupt_still_propagates(self):
+        """Containment must not swallow Ctrl-C: KeyboardInterrupt is a
+        BaseException and still stops the daemon."""
+
+        def runner(pass_index: int) -> int:
+            raise KeyboardInterrupt()
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_daemon(
+                clock=FakeClock(), runner=runner, max_passes=2
+            )
+
+
+class StateWriteFailureTests(DaemonTestBase):
+    """R4-DAEMON-STATE-WRITE-ABORTS-LOOP: a state-write failure is
+    reported and the daemon keeps running."""
+
+    def test_state_write_failure_does_not_abort_loop(self):
+        from istari.radagast import daemon
+
+        real_write = daemon.write_state_atomic
+        calls = {"n": 0}
+
+        def flaky_write(state_path, state):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise daemon.StateError("state unwritable: simulated")
+            real_write(state_path, state)
+
+        daemon.write_state_atomic = flaky_write
+        try:
+            runner = CountingRunner()
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code = self.run_daemon(
+                    clock=FakeClock(), runner=runner, max_passes=2
+                )
+        finally:
+            daemon.write_state_atomic = real_write
+        self.assertEqual(code, 0)
+        # The loop survived the failed write and ran both passes.
+        self.assertEqual(runner.calls, [0, 1])
+        self.assertIn("daemon state write failed", err.getvalue())
+        state = self.read_state()
+        self.assertEqual(state["runs"], 2)
+
+    def test_state_write_failure_on_stop_break_does_not_abort(self):
+        from istari.radagast import daemon
+
+        def failing_write(state_path, state):
+            raise daemon.StateError("state unwritable: simulated")
+
+        original = daemon.write_state_atomic
+        daemon.write_state_atomic = failing_write
+        try:
+            stop_event = threading.Event()
+            stop_event.set()
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code = self.run_daemon(
+                    clock=FakeClock(),
+                    runner=CountingRunner(),
+                    stop_event=stop_event,
+                )
+        finally:
+            daemon.write_state_atomic = original
+        self.assertEqual(code, 0)
+        self.assertIn("daemon state write failed", err.getvalue())
+        self.assertFalse(self.state_path.exists())
+
+
+class SkipBackoffTests(DaemonTestBase):
+    """R4-DAEMON-SKIP-STATE-REWRITES-EVERY-INTERVAL: a blocked gate
+    backs off with a capped exponential wait and throttles state writes
+    instead of rewriting the full state on every interval."""
+
+    def _run_blocked(self, max_passes: int):
+        from istari.radagast import daemon
+
+        self.kill_switch_path.write_text("halt\n", encoding="utf-8")
+        writes: list[dict] = []
+        real_write = daemon.write_state_atomic
+
+        def counting_write(state_path, state):
+            writes.append(json.loads(json.dumps(state)))
+            real_write(state_path, state)
+
+        daemon.write_state_atomic = counting_write
+        try:
+            clock = FakeClock()
+            runner = CountingRunner()
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code = self.run_daemon(
+                    clock=clock, runner=runner, max_passes=max_passes
+                )
+        finally:
+            daemon.write_state_atomic = real_write
+        return code, clock, runner, writes
+
+    def test_skip_streak_backs_off_and_throttles_state_writes(self):
+        code, clock, runner, writes = self._run_blocked(max_passes=8)
+        self.assertEqual(code, 0)
+        # The watch never runs while the kill switch is active.
+        self.assertEqual(runner.calls, [])
+        # Capped exponential backoff between blocked attempts.
+        self.assertEqual(
+            clock.slept,
+            [60.0, 120.0, 240.0, 480.0, 960.0, 1920.0, 3600.0],
+        )
+        # State writes are throttled: skips 1, 2 and 4 (powers of two)
+        # plus the bounded final record — not one full rewrite per skip.
+        self.assertEqual(len(writes), 4)
+        state = self.read_state()
+        self.assertEqual(state["skips"], 8)
+        self.assertEqual(state["runs"], 0)
+        self.assertEqual(state["last_skip"]["reason"], SKIP_KILL_SWITCH)
+        self.assertIsNone(state["next_due"])
+
+    def test_skip_backoff_is_capped(self):
+        code, clock, runner, writes = self._run_blocked(max_passes=10)
+        self.assertEqual(code, 0)
+        self.assertEqual(runner.calls, [])
+        # The wait never exceeds the cap, however long the block lasts.
+        self.assertEqual(
+            clock.slept,
+            [60.0, 120.0, 240.0, 480.0, 960.0, 1920.0,
+             3600.0, 3600.0, 3600.0],
+        )
+        self.assertEqual(self.read_state()["skips"], 10)
+
+    def test_skip_reason_change_forces_state_write(self):
+        from istari.radagast import daemon
+
+        self.kill_switch_path.write_text("halt\n", encoding="utf-8")
+        # Pre-seed the skip counter: skip 1 lands on 4 (a power of two,
+        # written anyway), skip 2 lands on 5 — not a power of two — so
+        # only the reason change can force that mid-streak write.
+        self.state_path.write_text(
+            json.dumps({"skips": 3, "runs": 0}), encoding="utf-8"
+        )
+
+        def swap_gates():
+            if self.kill_switch_path.exists():
+                self.kill_switch_path.unlink()
+            self.lock_path.write_text("12345\n", encoding="utf-8")
+
+        writes: list[dict] = []
+        real_write = daemon.write_state_atomic
+
+        def counting_write(state_path, state):
+            writes.append(json.loads(json.dumps(state)))
+            real_write(state_path, state)
+
+        daemon.write_state_atomic = counting_write
+        try:
+            clock = FakeClock(on_sleep=swap_gates)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code = self.run_daemon(
+                    clock=clock, runner=CountingRunner(), max_passes=3
+                )
+        finally:
+            daemon.write_state_atomic = real_write
+        self.assertEqual(code, 0)
+        # Skip 1 (kill switch, count 4) writes; skip 2 (lock, count 5)
+        # writes because the reason changed even though the count is not
+        # a power of two; skip 3 (count 6, same reason) does not write;
+        # the bounded end writes the final record.
+        self.assertEqual(len(writes), 3)
+        self.assertEqual(writes[0]["last_skip"]["reason"], SKIP_KILL_SWITCH)
+        self.assertEqual(writes[1]["last_skip"]["reason"], SKIP_LOCK)
+        state = self.read_state()
+        self.assertEqual(state["skips"], 6)
+        self.assertEqual(state["last_skip"]["reason"], SKIP_LOCK)
 
 
 class NoAutoStartTests(DaemonTestBase):
