@@ -97,25 +97,41 @@ def scrub_capability_approval_token(parts: list[str]) -> list[str]:
     The single shared scrub helper (W4 S1) used by BOTH CLI entry points
     (``harness.deterministic.__main__`` and ``harness.flows.evaluate_repo``)
     so the token-scrub logic exists in exactly one place. It matches the
-    token value regardless of which of the two literal flag spellings
-    carries it — ``--capability-approval-token TOKEN`` and
-    ``--capability-approval-token=TOKEN`` (both derived from
-    :data:`CAPABILITY_APPROVAL_TOKEN_FLAG`, the only place the literal flag
-    spelling exists) — and never echoes the token: every matched value is
-    replaced by :data:`TOKEN_REDACTED`. Every other part is kept verbatim.
+    token value for the full flag spelling AND for any argparse-acceptable
+    abbreviation of it — argparse accepts unambiguous long-option
+    abbreviations, so a part is treated as the approval-token flag when it
+    starts with ``--``, is not the bare end-of-options marker ``--``, and
+    is a prefix of :data:`CAPABILITY_APPROVAL_TOKEN_FLAG` (the only place
+    the literal flag spelling exists). Both forms are handled: the
+    space-separated ``PREFIX VALUE`` form redacts the following value, and
+    the inline ``PREFIX=VALUE`` form splits on the first ``=`` and redacts
+    the value. The token is never echoed: every matched value is replaced
+    by :data:`TOKEN_REDACTED`. Every other part — including values of the
+    other capability flags and any non-capability argument — is kept
+    verbatim.
     """
     flag = CAPABILITY_APPROVAL_TOKEN_FLAG
     scrubbed: list[str] = []
     index = 0
     while index < len(parts):
         part = parts[index]
-        if part == flag:
-            scrubbed.append(part)
-            if index + 1 < len(parts):
-                scrubbed.append(TOKEN_REDACTED)
-                index += 1
-        elif part.startswith(flag + "="):
-            scrubbed.append(flag + "=" + TOKEN_REDACTED)
+        # Split on the first '=' so both the space-separated form (no '=')
+        # and the inline PREFIX=VALUE form are handled from one check.
+        name, sep, _ = part.partition("=")
+        if (
+            name.startswith("--")
+            and name != "--"  # the bare end-of-options marker is not a flag
+            and flag.startswith(name)
+        ):
+            if sep:
+                # Inline form: PREFIX=VALUE -> redact the value.
+                scrubbed.append(name + "=" + TOKEN_REDACTED)
+            else:
+                # Space-separated form: PREFIX VALUE -> redact the value.
+                scrubbed.append(part)
+                if index + 1 < len(parts):
+                    scrubbed.append(TOKEN_REDACTED)
+                    index += 1
         else:
             scrubbed.append(part)
         index += 1
