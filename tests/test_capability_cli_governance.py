@@ -1,11 +1,12 @@
 """End-to-end tests for capability governance at the public CLI entry points.
 
-T2/S4 of ``odd/tasks/istari-capability-cli-governance.md``: the capability
-policy governance that ``Pipeline.run()`` already implements must be exposed
-through the public CLI entry points — ``harness.deterministic.__main__``
+The capability policy governance that ``Pipeline.run()`` implements must be
+exposed through the public CLI entry points — ``harness.deterministic.__main__``
 (CLI arguments) and ``harness.flows.evaluate_repo.run_evaluation()``
 (``capability_policy`` / ``capability_request`` parameters) — fail closed,
-with no automatic policy loading (S1/S5).
+with no automatic policy loading: the policy path comes only from explicit
+operator-supplied external configuration (S1/S5), and the CLI path preserves
+the deny-before-any-phase semantics end to end (S2/S3).
 
 Every test goes through the public interface (CLI ``main()`` invocations and
 ``run_evaluation()``), never internal storage. No network, no sandbox, no
@@ -336,12 +337,157 @@ class TestDeterministicCliWiring(PolicyFileMixin, unittest.TestCase):
         self.assertIn("empty or whitespace-only", stderr.getvalue())
         factory.assert_not_called()
 
+    def test_malformed_policy_file_is_rejected(self):
+        # S7: ANY failure while loading the operator policy path becomes the
+        # documented exit-2 usage error, fail closed — not only
+        # CapabilityPolicyError. Malformed JSON is one such failure.
+        policy_path = self.base / "malformed-policy.json"
+        policy_path.write_text("{ this is not valid JSON", encoding="utf-8")
+        stderr = io.StringIO()
+        with mock.patch.object(self.cli, "default_adapters") as factory, (
+            contextlib.redirect_stderr(stderr)
+        ), self.assertRaises(SystemExit) as ctx:
+            self.cli.main(
+                self._base_argv() + ["--capability-policy", str(policy_path)]
+            )
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("--capability-policy", stderr.getvalue())
+        factory.assert_not_called()
+
+    def test_unreadable_policy_file_is_rejected(self):
+        # S7: an unreadable policy path (here: a directory) fails closed with
+        # the same exit-2 usage error.
+        unreadable = self.base / "a-directory"
+        unreadable.mkdir()
+        stderr = io.StringIO()
+        with mock.patch.object(self.cli, "default_adapters") as factory, (
+            contextlib.redirect_stderr(stderr)
+        ), self.assertRaises(SystemExit) as ctx:
+            self.cli.main(
+                self._base_argv() + ["--capability-policy", str(unreadable)]
+            )
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("--capability-policy", stderr.getvalue())
+        factory.assert_not_called()
+
+    def test_non_utf8_policy_file_is_rejected(self):
+        # S7: non-policy content (invalid UTF-8) is the same exit-2 usage
+        # error; the load failure never escapes as an unhandled exception.
+        policy_path = self.base / "binary-policy.json"
+        policy_path.write_bytes(b"\xff\xfe\x00 not utf-8 at all")
+        stderr = io.StringIO()
+        with mock.patch.object(self.cli, "default_adapters") as factory, (
+            contextlib.redirect_stderr(stderr)
+        ), self.assertRaises(SystemExit) as ctx:
+            self.cli.main(
+                self._base_argv() + ["--capability-policy", str(policy_path)]
+            )
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("--capability-policy", stderr.getvalue())
+        factory.assert_not_called()
+
+    def test_empty_wizard_value_is_rejected(self):
+        # S8: an explicitly empty --capability-wizard is a usage error
+        # (exit 2), consistent with the empty-policy check — never silently
+        # dropped into an ungoverned run.
+        policy_path = self.write_policy()
+        stderr = io.StringIO()
+        with mock.patch.object(self.cli, "default_adapters") as factory, (
+            contextlib.redirect_stderr(stderr)
+        ), self.assertRaises(SystemExit) as ctx:
+            self.cli.main(
+                self._base_argv()
+                + [
+                    "--capability-policy",
+                    str(policy_path),
+                    "--capability-wizard",
+                    "",
+                    "--capability-tool",
+                    "static_scan",
+                ]
+            )
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("--capability-wizard", stderr.getvalue())
+        factory.assert_not_called()
+
+    def test_empty_tool_value_is_rejected(self):
+        # S8: the same usage error for an explicitly empty --capability-tool.
+        policy_path = self.write_policy()
+        stderr = io.StringIO()
+        with mock.patch.object(self.cli, "default_adapters") as factory, (
+            contextlib.redirect_stderr(stderr)
+        ), self.assertRaises(SystemExit) as ctx:
+            self.cli.main(
+                self._base_argv()
+                + [
+                    "--capability-policy",
+                    str(policy_path),
+                    "--capability-wizard",
+                    "gandalf",
+                    "--capability-tool",
+                    "",
+                ]
+            )
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("--capability-tool", stderr.getvalue())
+        factory.assert_not_called()
+
+    def test_empty_resource_value_is_rejected(self):
+        # S8: the same usage error for an explicitly empty
+        # --capability-resource, even inside an otherwise complete request.
+        policy_path = self.write_policy()
+        stderr = io.StringIO()
+        with mock.patch.object(self.cli, "default_adapters") as factory, (
+            contextlib.redirect_stderr(stderr)
+        ), self.assertRaises(SystemExit) as ctx:
+            self.cli.main(
+                self._base_argv()
+                + [
+                    "--capability-policy",
+                    str(policy_path),
+                    "--capability-wizard",
+                    "gandalf",
+                    "--capability-tool",
+                    "static_scan",
+                    "--capability-resource",
+                    "",
+                ]
+            )
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("--capability-resource", stderr.getvalue())
+        factory.assert_not_called()
+
+    def test_whitespace_only_wizard_value_is_rejected(self):
+        # S8: whitespace-only is the same usage error as empty, consistent
+        # with the empty-policy check.
+        policy_path = self.write_policy()
+        stderr = io.StringIO()
+        with mock.patch.object(self.cli, "default_adapters") as factory, (
+            contextlib.redirect_stderr(stderr)
+        ), self.assertRaises(SystemExit) as ctx:
+            self.cli.main(
+                self._base_argv()
+                + [
+                    "--capability-policy",
+                    str(policy_path),
+                    "--capability-wizard",
+                    "   ",
+                    "--capability-tool",
+                    "static_scan",
+                ]
+            )
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("--capability-wizard", stderr.getvalue())
+        factory.assert_not_called()
+
     def test_symlink_into_repository_is_rejected(self):
         # Advisory 2: a symlink from outside the repo pointing INTO the
         # repository working tree is rejected by load_policy's resolve():
         # the resolved target is agent-writable, so the run never starts.
+        # The anchor is this test module itself — a file this candidate owns,
+        # stable in a fresh clone (S13).
         link = self.base / "policy-link.json"
-        link.symlink_to(REPO_ROOT / "AGENTS.md")
+        link.symlink_to(Path(__file__).resolve())
         stderr = io.StringIO()
         with mock.patch.object(self.cli, "default_adapters") as factory, (
             contextlib.redirect_stderr(stderr)
@@ -766,10 +912,153 @@ class TestEvaluateRepoCliWiring(PolicyFileMixin, unittest.TestCase):
         self.assertIn("empty or whitespace-only", stderr.getvalue())
         runner.assert_not_called()
 
+    def test_malformed_policy_file_is_rejected(self):
+        # S7 at the flow CLI: ANY policy-load failure is the exit-2 usage
+        # error, fail closed.
+        policy_path = self.base / "malformed-policy.json"
+        policy_path.write_text("{ this is not valid JSON", encoding="utf-8")
+        stderr = io.StringIO()
+        with mock.patch.object(evaluate_repo, "run_evaluation") as runner, (
+            contextlib.redirect_stderr(stderr)
+        ), self.assertRaises(SystemExit) as ctx:
+            evaluate_repo.main(
+                self._base_argv() + ["--capability-policy", str(policy_path)]
+            )
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("--capability-policy", stderr.getvalue())
+        runner.assert_not_called()
+
+    def test_unreadable_policy_file_is_rejected(self):
+        # S7 at the flow CLI: an unreadable policy path fails closed.
+        unreadable = self.base / "a-directory"
+        unreadable.mkdir()
+        stderr = io.StringIO()
+        with mock.patch.object(evaluate_repo, "run_evaluation") as runner, (
+            contextlib.redirect_stderr(stderr)
+        ), self.assertRaises(SystemExit) as ctx:
+            evaluate_repo.main(
+                self._base_argv() + ["--capability-policy", str(unreadable)]
+            )
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("--capability-policy", stderr.getvalue())
+        runner.assert_not_called()
+
+    def test_non_utf8_policy_file_is_rejected(self):
+        # S7 at the flow CLI: non-policy content never escapes as an
+        # unhandled exception.
+        policy_path = self.base / "binary-policy.json"
+        policy_path.write_bytes(b"\xff\xfe\x00 not utf-8 at all")
+        stderr = io.StringIO()
+        with mock.patch.object(evaluate_repo, "run_evaluation") as runner, (
+            contextlib.redirect_stderr(stderr)
+        ), self.assertRaises(SystemExit) as ctx:
+            evaluate_repo.main(
+                self._base_argv() + ["--capability-policy", str(policy_path)]
+            )
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("--capability-policy", stderr.getvalue())
+        runner.assert_not_called()
+
+    def test_empty_wizard_value_is_rejected(self):
+        # S8 at the flow CLI: an explicitly empty request field is a usage
+        # error, never silently dropped.
+        policy_path = self.write_policy()
+        stderr = io.StringIO()
+        with mock.patch.object(evaluate_repo, "run_evaluation") as runner, (
+            contextlib.redirect_stderr(stderr)
+        ), self.assertRaises(SystemExit) as ctx:
+            evaluate_repo.main(
+                self._base_argv()
+                + [
+                    "--capability-policy",
+                    str(policy_path),
+                    "--capability-wizard",
+                    "",
+                    "--capability-tool",
+                    "static_scan",
+                ]
+            )
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("--capability-wizard", stderr.getvalue())
+        runner.assert_not_called()
+
+    def test_empty_tool_value_is_rejected(self):
+        # S8 at the flow CLI.
+        policy_path = self.write_policy()
+        stderr = io.StringIO()
+        with mock.patch.object(evaluate_repo, "run_evaluation") as runner, (
+            contextlib.redirect_stderr(stderr)
+        ), self.assertRaises(SystemExit) as ctx:
+            evaluate_repo.main(
+                self._base_argv()
+                + [
+                    "--capability-policy",
+                    str(policy_path),
+                    "--capability-wizard",
+                    "gandalf",
+                    "--capability-tool",
+                    "",
+                ]
+            )
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("--capability-tool", stderr.getvalue())
+        runner.assert_not_called()
+
+    def test_empty_resource_value_is_rejected(self):
+        # S8 at the flow CLI.
+        policy_path = self.write_policy()
+        stderr = io.StringIO()
+        with mock.patch.object(evaluate_repo, "run_evaluation") as runner, (
+            contextlib.redirect_stderr(stderr)
+        ), self.assertRaises(SystemExit) as ctx:
+            evaluate_repo.main(
+                self._base_argv()
+                + [
+                    "--capability-policy",
+                    str(policy_path),
+                    "--capability-wizard",
+                    "gandalf",
+                    "--capability-tool",
+                    "static_scan",
+                    "--capability-resource",
+                    "",
+                ]
+            )
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("--capability-resource", stderr.getvalue())
+        runner.assert_not_called()
+
+    def test_recorded_command_line_scrubs_the_approval_token(self):
+        # S11: the approval token never appears in the recorded command line.
+        token = "super-secret-token-xyz789"
+        argv = self._base_argv() + [
+            "--capability-policy",
+            "/tmp/operator-policy.json",
+            "--capability-wizard",
+            "gandalf",
+            "--capability-tool",
+            "static_scan",
+            "--capability-approval-token",
+            token,
+        ]
+        line = evaluate_repo._command_line(argv)
+        self.assertNotIn(token, line)
+        self.assertIn("--capability-approval-token", line)
+
+    def test_recorded_command_line_scrubs_inline_approval_token(self):
+        # S11: the --flag=value form is scrubbed as well.
+        token = "inline-secret-token-xyz789"
+        argv = self._base_argv() + [f"--capability-approval-token={token}"]
+        line = evaluate_repo._command_line(argv)
+        self.assertNotIn(token, line)
+        self.assertIn("--capability-approval-token", line)
+
     def test_symlink_into_repository_is_rejected(self):
         # Advisory 2 at the flow CLI: the same resolve()-based rejection.
+        # The anchor is this test module itself — a file this candidate owns,
+        # stable in a fresh clone (S13).
         link = self.base / "policy-link.json"
-        link.symlink_to(REPO_ROOT / "AGENTS.md")
+        link.symlink_to(Path(__file__).resolve())
         stderr = io.StringIO()
         with mock.patch.object(evaluate_repo, "run_evaluation") as runner, (
             contextlib.redirect_stderr(stderr)
