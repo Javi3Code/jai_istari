@@ -20,7 +20,6 @@ from harness.deterministic.models import (
 )
 from harness.deterministic.phases import PHASES
 from harness.deterministic.pipeline import ADAPTER_NAMES, PhaseAdapters, Pipeline
-from istari.palantir.capabilities import load_policy
 
 EXPECTED_PHASES = [
     (1, "search", "Search for the repository", "URL identified"),
@@ -717,6 +716,9 @@ class TestCapabilityGovernance(unittest.TestCase):
         """Exercise the REAL ``check_capability`` with a real policy built via
         the ``istari.palantir.capabilities`` public API: the recorded
         governance outcome must match the real evaluator's decision shape."""
+        # Imported lazily: harness/ must not import istari/ at module level.
+        from istari.palantir.capabilities import load_policy
+
         policy = load_policy(
             self._write_policy(
                 {
@@ -764,6 +766,9 @@ class TestCapabilityGovernance(unittest.TestCase):
         """Every real-policy denial path records the real evaluator's
         ``Decision.reason`` normalized into the ``allow``/``reasons`` shape the
         production reader consumes, and blocks the run before any phase."""
+        # Imported lazily: harness/ must not import istari/ at module level.
+        from istari.palantir.capabilities import load_policy
+
         policy = load_policy(
             self._write_policy(
                 {
@@ -840,6 +845,9 @@ class TestCapabilityGovernance(unittest.TestCase):
     def test_real_policy_approval_grant_with_valid_token_is_allowed(self):
         """The approval path of the real policy flows through the pipeline:
         a valid token grants, an invalid one denies with the real reason."""
+        # Imported lazily: harness/ must not import istari/ at module level.
+        from istari.palantir.capabilities import load_policy
+
         policy = load_policy(
             self._write_policy(
                 {
