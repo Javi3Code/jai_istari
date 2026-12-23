@@ -30,7 +30,10 @@ the one-pass watch at a fixed interval:
 - **Pass failure containment**: a pass that raises is contained — the
   error is recorded in the state (``last_status`` ``error`` and
   ``last_error``) and on stderr and the loop survives; the attempt
-  counts like any other. ``KeyboardInterrupt``/``SystemExit`` still
+  counts like any other. An errored pass owns the exit code as
+  ``EXIT_PASS_ERROR`` (non-zero), so a run whose most recent pass
+  errored — including a bounded run where every pass errors — never
+  reports success. ``KeyboardInterrupt``/``SystemExit`` still
   propagate;
 - **Clean shutdown**: SIGINT/SIGTERM set a stop event; the loop finishes
   the current attempt, records the state — including when it stops
@@ -55,7 +58,8 @@ and ``run-scheduled`` subcommands are unchanged):
 
 Exit codes: 0 success; 6 interval below the floor; 7 state file
 unreadable or malformed; 8 other daemon input refused (e.g. an invalid
-``--max-passes``).
+``--max-passes``); 9 the most recent executed pass errored (a pass
+that raised).
 
 The clock and the per-pass runner are injectable, so tests never sleep
 for real. No thread or process is started at import time.
@@ -93,6 +97,7 @@ __all__ = [
     "EXIT_REFUSED_INTERVAL",
     "EXIT_REFUSED_STATE",
     "EXIT_REFUSED_INPUT",
+    "EXIT_PASS_ERROR",
     "SKIP_BACKOFF_MAX_SECONDS",
     "SKIP_REASON_KILL_SWITCH",
     "SKIP_REASON_LOCK",
@@ -115,6 +120,12 @@ DEFAULT_STATE_FILENAME = "radagast-daemon-state.json"
 # keeps 7 (R3-J: a non-interval SchedulerError is not an interval
 # refusal).
 EXIT_REFUSED_INPUT = 8
+
+# Daemon-local exit code for a pass that raised: the most recent
+# executed pass errored, so the daemon must not report success
+# (R3-DAEMON-ALL-ERROR-EXIT-ZERO). The error itself is recorded in
+# the state file (last_status/last_error) and on stderr.
+EXIT_PASS_ERROR = 9
 
 # Cap on the blocked-gate backoff wait: however long the kill switch or
 # lock stays set, the daemon never waits longer than this between
@@ -274,7 +285,11 @@ def run_daemon(
     ``max_passes`` bounds the total number of pass attempts (runs and
     skips) and must be >= 1; a bounded run returns the most recent
     executed pass's exit code, so a failing final pass surfaces its
-    failure code. In continuous mode a failed pass is recorded and the
+    failure code. A pass that raises has no exit code of its own: it
+    surfaces :data:`EXIT_PASS_ERROR` as the most recent executed
+    pass's code, so a bounded run where every pass errors never
+    reports success (the error is still recorded in the state file
+    and on stderr). In continuous mode a failed pass is recorded and the
     loop continues; a graceful stop — including one that arrives before
     any attempt — records the final state and returns the most recent
     executed pass's exit code (0 when that pass succeeded or no pass
@@ -345,6 +360,10 @@ def run_daemon(
                 # like any other. KeyboardInterrupt/SystemExit
                 # (BaseException) still propagate.
                 sys.stderr.write(f"daemon pass error: {exc}\n")
+                # R3-DAEMON-ALL-ERROR-EXIT-ZERO: an errored pass owns
+                # the exit code; a run whose passes all error must not
+                # report success.
+                last_code = EXIT_PASS_ERROR
                 passes += 1
                 state["runs"] = passes
                 state["last_run"] = _utc_now_iso()
