@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   release:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
@@ -31,7 +31,7 @@ jobs:
         run: |
           git archive --format=tar.gz --prefix="istari-${GITHUB_REF_NAME}/" \
             -o "istari-${GITHUB_REF_NAME}.tar.gz" HEAD
-          shasum -a 256 "istari-${GITHUB_REF_NAME}.tar.gz" > SHA-256SUMS
+          sha256sum "istari-${GITHUB_REF_NAME}.tar.gz" > SHA-256SUMS
 
       - name: Publish release
         env:
