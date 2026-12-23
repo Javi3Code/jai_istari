@@ -25,6 +25,7 @@ import shutil
 import subprocess
 import sys
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 try:  # R4-ISOLATION-RESOURCE-IMPORT-PLATFORM: ``resource`` is a Unix-only
@@ -252,13 +253,16 @@ class LocalUnprivilegedBackend(IsolationBackend):
                     "backend (no network by default)"
                 ),
             )
-        if not isinstance(spec.limits, dict):
-            # Follow-up (S1): a non-dict limits fails closed (deny) instead
-            # of raising AttributeError from the validation loop below.
+        if not isinstance(spec.limits, Mapping):
+            # Follow-up (S1) / R4-LIMITS-DICT-NARROW: any
+            # ``collections.abc.Mapping`` is accepted (the baseline
+            # duck-typed ``.items()`` shape was intended); a non-Mapping
+            # fails closed (deny) instead of raising AttributeError from
+            # the validation loop below.
             return RunResult(
                 status=STATUS_DENIED,
                 backend=self.name,
-                reason=f"limits must be a dict: {spec.limits!r}",
+                reason=f"limits must be a mapping: {spec.limits!r}",
             )
         for key, value in spec.limits.items():
             if key not in ALLOWED_LIMITS:
