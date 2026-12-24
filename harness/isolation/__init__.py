@@ -5,6 +5,9 @@ Public interface:
 - ``IsolationBackend`` — the interface (``run(spec) -> RunResult``,
   ``describe()``).
 - ``LocalUnprivilegedBackend`` — the deny-by-default local backend.
+- ``SandboxMcpBackend`` — the jai_sandbox MCP boundary backend: one
+  isolated exec through the shared ``JAI_SANDBOX_MCP_BIN`` convention,
+  fail-closed (consumer-integration T1, S2-S4).
 - ``StubBackend`` — the deny-by-default stub for host-dependent runtimes
   (firecracker/gvisor/runc): reports availability, never executes.
 - ``RunSpec`` / ``RunResult`` — the request/outcome contracts.
@@ -29,6 +32,10 @@ from harness.isolation.backend import (
     RunSpec,
     StubBackend,
 )
+from harness.isolation.mcp_backend import (
+    PROTOCOL_VERSION,
+    SandboxMcpBackend,
+)
 from harness.isolation.registry import (
     DEFAULT_BACKEND_NAME,
     BackendRegistry,
@@ -42,6 +49,7 @@ from harness.isolation.registry import (
 __all__ = [
     "ALLOWED_LIMITS",
     "DEFAULT_BACKEND_NAME",
+    "PROTOCOL_VERSION",
     "BackendRegistry",
     "STATUS_DENIED",
     "STATUS_ERROR",
@@ -52,6 +60,7 @@ __all__ = [
     "LocalUnprivilegedBackend",
     "RunResult",
     "RunSpec",
+    "SandboxMcpBackend",
     "StubBackend",
     "backend_names",
     "default_backend",
