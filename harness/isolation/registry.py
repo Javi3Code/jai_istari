@@ -17,6 +17,9 @@ The default backend is the deny-by-default ``LocalUnprivilegedBackend``.
 Built-in registrations (process-wide default registry):
 
 - ``local-unprivileged`` — the default, deny-by-default local backend.
+- ``jai-sandbox-mcp`` — the jai_sandbox MCP boundary backend: one isolated
+  exec through the shared ``JAI_SANDBOX_MCP_BIN`` convention, fail-closed
+  (consumer-integration T1, S2-S4).
 - ``firecracker`` / ``gvisor`` / ``runc`` — deny-by-default stubs that
   report host availability and never execute (S2/S3).
 """
@@ -29,6 +32,7 @@ from harness.isolation.backend import (
     LocalUnprivilegedBackend,
     StubBackend,
 )
+from harness.isolation.mcp_backend import SandboxMcpBackend
 
 DEFAULT_BACKEND_NAME = "local-unprivileged"
 
@@ -108,6 +112,7 @@ class BackendRegistry:
 def _builtin_backends() -> list[IsolationBackend]:
     return [
         LocalUnprivilegedBackend(),
+        SandboxMcpBackend(),
         StubBackend(
             name="firecracker",
             binary="firecracker",

@@ -165,9 +165,17 @@ def _module_level_import_roots(path: Path) -> set[str]:
 
 class TestRegistry(unittest.TestCase):
     def test_builtin_names_are_registered(self):
+        # The jai_sandbox MCP boundary backend (consumer-integration T1)
+        # is registered alongside the default and the host-dependent stubs.
         self.assertEqual(
             backend_names(),
-            ["firecracker", "gvisor", "local-unprivileged", "runc"],
+            [
+                "firecracker",
+                "gvisor",
+                "jai-sandbox-mcp",
+                "local-unprivileged",
+                "runc",
+            ],
         )
 
     def test_resolve_returns_the_registered_backend(self):

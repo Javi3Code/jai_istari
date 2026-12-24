@@ -67,3 +67,31 @@ Mapping notes (mapping only — never new sections):
   reasoning — has no manifest section of its own; the designed connector
   section is its designed, inert piece. Never invent a silmaril section.
 
+## Isolation backends (harness/isolation) — not wizard roles
+
+The Level-2 execution backends are registered by name in the fail-closed
+registry `harness/isolation/registry.py`. They are not wizard roles, never
+appear in the canon order, and the status vocabulary above applies to each;
+none of them is active unless its code anchor exists in this repository and
+the host supports it (`describe()` reports host support, pure detection).
+
+- `local-unprivileged` — implemented: the default deny-by-default backend
+  (`harness/isolation/backend.py`).
+- `jai-sandbox-mcp` — implemented: runs one isolated exec through the
+  jai_sandbox MCP boundary (`harness/isolation/mcp_backend.py`, tests
+  `tests/test_istari_isolation_mcp_backend.py`). It spawns the prebuilt
+  server binary named by the shared `JAI_SANDBOX_MCP_BIN` convention (never
+  built or vendored here), performs the `initialize` handshake
+  (protocolVersion 2025-06-18) and calls `tools/call sandbox_exec`. Honest
+  limitation: at runtime it needs that binary plus the microsandbox `msb`
+  CLI on PATH; without them it reports unavailable and never runs. It is
+  fail-closed: a deny result, a JSON-RPC error, a timeout, transport loss,
+  unexpected EOF or an unexpected result shape is denied, and only a
+  complete, well-formed success result is ok. The egress policy is derived
+  server-side from the `allow` list only, and this backend always sends an
+  empty allow-list (no egress); a client-supplied policy is never sent.
+  Integration tests skip cleanly when the binary or `msb` is absent.
+- `firecracker` / `gvisor` / `runc` — designed: deny-by-default stubs that
+  report host availability and never execute a spec (no real integration
+  ships in this repository).
+
