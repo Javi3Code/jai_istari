@@ -15,6 +15,7 @@ evidence-backed verdicts — stdlib-only Python 3, no dependencies.
 
 - [The wizard roles (zero-trust canon)](#the-wizard-roles-zero-trust-canon)
 - [Migration note — Tolkien module rename (clean break)](#migration-note--tolkien-module-rename-clean-break)
+- [Isolation boundaries](#isolation-boundaries)
 - [Quick start — run the Istari security agent](#quick-start--run-the-istari-security-agent)
 - [Install from source (stdlib-only Python 3)](#install-from-source-stdlib-only-python-3)
 - [Repository layout](#repository-layout)
@@ -36,12 +37,12 @@ evidence-only expeditions with zero egress by default.
 
 | Role | Job | Status |
 | --- | --- | --- |
-| Bombadil | Sovereign root of the domain; deny-only grant check, never an allow/deny verdict | designed, inert |
-| Gandalf | The trust gate: deterministic security gate with strict/normal/exploratory profiles (deny-only), hardened scanners, SHA-256 integrity, advisory heuristics, local adversarial regression battery | implemented |
-| Radagast | Monitoring: Level-1 sanitize-and-record flow; one-pass local watch with kill switch and lock; interval scheduler (`run-scheduled`/`emit-launchd`, plist printed never installed) | implemented; resident daemon planned |
-| Saruman | Acquisition and supply chain: nine-phase pipeline, adversarially validated sandbox, offline SHA-256 file-manifest SBOM and offline CycloneDX 1.5 component/dependency SBOM | implemented; provenance tooling designed/planned |
+| Bombadil | Sovereign root of the domain; deny-only standing-grant check (`DomainRoot`) composed into the capability policy (`istari/palantir/capabilities.py`), activatable from the operator JSON `--capability-policy` (`domain_root` block, outside the work tree), inert by default, never an allow/deny verdict | designed, inert by default |
+| Gandalf | The trust gate: deterministic security gate with strict/normal/exploratory profiles (deny-only), hardened scanners, SHA-256 integrity, advisory heuristics, local adversarial regression battery, local-tree gate CLI (`harness.gate.local_gate_cli`) | implemented |
+| Radagast | Monitoring: Level-1 sanitize-and-record flow; one-pass local watch with kill switch and lock; interval scheduler (`run-scheduled`/`emit-launchd`, plist printed never installed); resident daemon (`daemon`, explicit only, never auto-starts, never installs a service); opt-in read-only local observer and local defense audit (`--local-audit`, fail closed as "not observed", no remediation) | implemented |
+| Saruman | Acquisition and supply chain: nine-phase pipeline, adversarially validated sandbox, offline SHA-256 file-manifest SBOM and offline CycloneDX 1.5 component/dependency SBOM; offline provenance verification (SHA-256 manifest checks, structural attestation parsing, operator-granted external verifiers — structural cosign recognition is not cryptographic signature verification), integrated into phase 9 of the nine-phase pipeline as an opt-in, fail-closed check (skip is never clean; the CLI does not yet expose a provenance flag) | implemented; external provenance tooling integration planned |
 | Blue Wizards | Exploratory research: evidence-only expedition runner, zero egress by default | implemented; live expeditions planned |
-| palantir | Shared magic: sanitizer, provenance labels, capability-grant policy | implemented; policy activation planned |
+| palantir | Shared magic: sanitizer, provenance labels, capability-grant policy connected at both CLI entry points (`harness.deterministic`, `harness.flows.evaluate_repo`) | implemented; the optional JSON `domain_root` block activates the deny-only standing-grant check |
 | silmaril (abliterated LLM connector) | Gandalf reasoning support only | designed, disabled |
 
 The canonical capability manifest is [istari/CAPABILITIES.md](istari/CAPABILITIES.md); the per-wizard capability docs live next to their code at `istari/<wizard>/capabilities.md`.
@@ -83,6 +84,40 @@ transactional snapshot of the tree.
 Capability-policy activation is an operator decision: the harness never loads
 policy files itself.
 
+## Isolation boundaries
+
+Four distinct isolation controls live in this repository. They are not
+equivalent and must not be conflated:
+
+- **`LocalUnprivilegedBackend`** (`harness/isolation/backend.py`,
+  `local-unprivileged`) — execution control for granted runs: deny-by-default,
+  explicit grants, rlimits and a bounded timeout. `network=False` is a
+  declarative request, NOT OS-enforced zero egress (the stdlib cannot enforce
+  network isolation); `strict_env=True` by default: an unspecified (empty)
+  child environment is scrubbed so parent credentials never leak (an explicit
+  `strict_env=False` is the operator opt-out that keeps parent-environment
+  inheritance); on timeout the child's own process group is terminated
+  (`start_new_session=True` + `os.killpg` SIGKILL), including every
+  descendant it spawned.
+- **macOS Seatbelt sandbox** (`harness/deterministic/sandbox.py`,
+  `/usr/bin/sandbox-exec`) — the filesystem/process sandbox used by Saruman's
+  acquisition pipeline: deny-default profile, explicit read allowlist, writes
+  only to disposable scratch. Darwin only.
+- **`SandboxMcpBackend`** (`harness/isolation/mcp_backend.py`,
+  `jai-sandbox-mcp`) — one isolated exec through the jai_sandbox MCP
+  boundary: JSON-RPC `sandbox_exec` with an empty `allow` list (no egress),
+  fail-closed. It requires a prebuilt `$JAI_SANDBOX_MCP_BIN` server binary
+  plus the `msb` CLI; the server is never built or vendored in this
+  repository, and without them the backend reports unavailable and never runs.
+- **`StubBackend`** (`harness/isolation/backend.py`) for `firecracker`,
+  `gvisor` and `runc` — designed deny-by-default stubs that always return
+  `unavailable` and never execute a spec.
+
+These are distinct controls: the local backend's network posture is
+declarative, the Seatbelt sandbox is OS-enforced but Darwin-only, the MCP
+boundary depends on an external prebuilt binary, and the stubs enforce
+nothing.
+
 ## Quick start — run the Istari security agent
 
 Operator entry points (stdlib-only Python 3, no installs):
@@ -90,6 +125,12 @@ Operator entry points (stdlib-only Python 3, no installs):
 ```bash
 # Radagast: one-pass local watch (read-only signals, kill switch, single-instance lock)
 python3 -m istari.radagast watch --plan <plan.json> --evidence <file.md> --lock <lock-file> --kill-switch <file>
+
+# Radagast: one-pass local watch with the opt-in read-only local defense audit
+python3 -m istari.radagast watch --plan <plan.json> --evidence <file.md> --lock <lock-file> --kill-switch <file> --local-audit
+
+# Gandalf: local-tree security gate (read-only; a skipped scanner is never a clean pass)
+python3 -m harness.gate.local_gate_cli <dir> [--profile strict|normal|exploratory]
 
 # Radagast: interval scheduler (launchd plist is printed, never installed)
 python3 -m istari.radagast run-scheduled --interval <seconds> --paths <signal-path>
