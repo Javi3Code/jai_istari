@@ -9,7 +9,8 @@ through the public interface of ``harness.isolation`` only:
   jai_sandbox server validates: ``params = {name: "sandbox_exec",
   arguments: {command, allow, timeoutMs?}}`` — the tool name is flat on
   params, the tool arguments are nested under ``arguments`` (see
-  ``blood/mcp_server/mcp_server.blood``). The fake server below enforces
+  the jai_sandbox MCP server — Go, ``cmd/jai-sandbox-mcp`` /
+  ``internal/mcp``). The fake server below enforces
   the same validation, so a regression to the flat envelope (or a missing
   name) is caught here as -32602 → denied;
 - a complete, well-formed success result ``{exitCode, signal, stdout,
@@ -39,6 +40,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -57,8 +59,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 INTEGRATION = os.environ.get("JAI_SANDBOX_INTEGRATION") == "1"
 
 # A fake MCP server: newline-delimited JSON-RPC 2.0 over stdio, shaped like
-# the jai_sandbox Blood server (initialize handshake, then tools/call
-# sandbox_exec). The scenario is selected by FAKE_MCP_SCENARIO; the tools/call
+# the jai_sandbox MCP server — Go, cmd/jai-sandbox-mcp / internal/mcp
+# (initialize handshake, then tools/call sandbox_exec). The scenario is
+# selected by FAKE_MCP_SCENARIO; the tools/call
 # params are appended to FAKE_MCP_PARAMS_LOG so tests can assert what the
 # client actually sent; FAKE_MCP_MARKER records that the server was spawned.
 FAKE_SERVER_SOURCE = r'''#!/usr/bin/env python3
@@ -106,6 +109,19 @@ else:
           "result": {"protocolVersion": "2025-06-18", "capabilities": {},
                      "serverInfo": {"name": "jai_sandbox", "version": "0"}}})
 
+# The client must complete the handshake with the
+# notifications/initialized notification (no id) before tools/call;
+# anything else here is a handshake violation (fail closed).
+notif = read_request()
+if (not isinstance(notif, dict)
+        or notif.get("method") != "notifications/initialized"
+        or "id" in notif):
+    send({"jsonrpc": "2.0",
+          "error": {"code": -32600,
+                    "message": "expected notifications/initialized "
+                               "before tools/call"}})
+    sys.exit(0)
+
 call = read_request()
 params = call.get("params")
 if not isinstance(params, dict):
@@ -114,8 +130,8 @@ if params_log:
     with open(params_log, "a") as fh:
         fh.write(json.dumps(params) + "\n")
 
-# Envelope validation mirroring the real jai_sandbox server
-# (handle_tools_call + exec_tool in blood/mcp_server/mcp_server.blood):
+# Envelope validation mirroring the real jai_sandbox MCP server
+# (Go, cmd/jai-sandbox-mcp / internal/mcp):
 # params.name is flat and required (sandbox_exec); the MCP-spec-compliant
 # tool arguments are nested under params.arguments (an object; missing/null
 # is treated as an empty object); a client-supplied policy/defaultAction is
@@ -185,6 +201,31 @@ elif scenario == "wrong_id":
     send({"jsonrpc": "2.0", "id": 999,
           "result": {"exitCode": 0, "signal": None,
                      "stdout": "", "stderr": ""}})
+elif scenario == "signal_only":
+    send({"jsonrpc": "2.0", "id": call.get("id"),
+          "result": {"exitCode": None, "signal": "SIGKILL",
+                     "stdout": "", "stderr": ""}})
+elif scenario == "partial_line":
+    # A partial JSON line (no newline) followed by a stall: the client
+    # must terminate with a timed-out denial at or before its deadline,
+    # never block past it.
+    sys.stdout.write('{"jsonrpc": "2.0", "id": 2, "res')
+    sys.stdout.flush()
+    time.sleep(3)
+    sys.exit(0)
+elif scenario == "partial_line_kill":
+    # A partial JSON line followed by the server dying: the client must
+    # terminate with a transport-loss denial, never a false ok.
+    sys.stdout.write('{"jsonrpc": "2.0", "id": 2, "res')
+    sys.stdout.flush()
+    sys.exit(0)
+elif scenario == "oversized_line":
+    # A response line over the 1 MiB cap with no newline, then a stall:
+    # the client must deny with the oversized-line reason, never
+    # accumulate the buffer without bound or wait out the deadline.
+    sys.stdout.write("x" * (1024 * 1024 + 10))
+    sys.stdout.flush()
+    time.sleep(120)
 '''
 
 
@@ -315,6 +356,25 @@ class TestMcpBackendFailClosedMapping(_FakeServerTestCase):
         result = self.run_scenario("null_exit")
         self.assertEqual(result.status, "denied")
 
+    def test_signal_only_result_maps_to_denied(self):
+        # exitCode null with a non-null signal (e.g. the guest killed by
+        # SIGKILL/OOM): the run did not complete normally, so it is never
+        # ok, and the reason names the signal.
+        result = self.run_scenario("signal_only")
+        self.assertEqual(result.status, "denied")
+        self.assertIn("SIGKILL", result.reason)
+        self.assertNotEqual(result.status, "ok")
+
+    def test_ok_result_always_carries_int_exit_code(self):
+        # Pin: no ok result can carry exit_code=None — every ok carries a
+        # real integer guest exit code.
+        for scenario in ("success", "success_nonzero"):
+            with self.subTest(scenario=scenario):
+                result = self.run_scenario(scenario)
+                self.assertEqual(result.status, "ok")
+                self.assertIsInstance(result.exit_code, int)
+                self.assertNotIsInstance(result.exit_code, bool)
+
     def test_wrong_response_id_maps_to_denied(self):
         result = self.run_scenario("wrong_id")
         self.assertEqual(result.status, "denied")
@@ -384,6 +444,75 @@ class TestMcpBackendFailClosedMapping(_FakeServerTestCase):
         )
         params = self.logged_params()
         self.assertEqual(params[0]["arguments"]["timeoutMs"], 2500)
+
+    def test_oversized_spec_timeout_denied_without_spawning(self):
+        # A spec timeout whose session budget (timeout + margin) would
+        # exceed max_session_seconds is denied at validation (fail closed)
+        # instead of being accepted and later abandoned; the server is
+        # never spawned.
+        result = self.run_scenario(
+            "success",
+            spec=RunSpec(argv=("echo", "hi"), granted=True, timeout=10000),
+        )
+        self.assertEqual(result.status, "denied")
+        self.assertIn("session budget", result.reason)
+        self.assertFalse(self.marker.exists())
+
+    def test_spec_timeout_at_session_budget_boundary_accepted(self):
+        # timeout + margin exactly equal to max_session_seconds is within
+        # budget: accepted, and timeoutMs is still forwarded.
+        result = self.run_scenario(
+            "success",
+            spec=RunSpec(argv=("echo", "hi"), granted=True, timeout=30),
+            backend_kwargs={"max_session_seconds": 60.0},
+        )
+        self.assertEqual(result.status, "ok")
+        params = self.logged_params()
+        self.assertEqual(params[0]["arguments"]["timeoutMs"], 30000)
+
+    def test_partial_line_stall_maps_to_denied_within_bound(self):
+        # A partial JSON line (no newline) followed by a stall: the read
+        # is deadline-bounded, so the session terminates with a timed-out
+        # denial at or before the deadline — it never blocks past it.
+        start = time.monotonic()
+        result = self.run_scenario(
+            "partial_line",
+            backend_kwargs={"max_session_seconds": 0.5,
+                            "exit_grace_seconds": 0.2},
+        )
+        elapsed = time.monotonic() - start
+        self.assertEqual(result.status, "denied")
+        self.assertTrue(result.details.get("timed_out"))
+        self.assertNotEqual(result.status, "ok")
+        self.assertLess(elapsed, 5.0)
+
+    def test_partial_line_then_server_kill_maps_to_denied(self):
+        # A partial JSON line followed by the server dying: transport
+        # loss, never a false ok.
+        result = self.run_scenario(
+            "partial_line_kill",
+            backend_kwargs={"max_session_seconds": 2.0,
+                            "exit_grace_seconds": 0.2},
+        )
+        self.assertEqual(result.status, "denied")
+        self.assertNotEqual(result.status, "ok")
+
+    def test_oversized_response_line_maps_to_denied(self):
+        # A response line over the 1 MiB cap (no newline) must be denied
+        # fail-closed with the oversized-line reason: the partial buffer
+        # is never accumulated without bound, and the session denies as
+        # soon as the cap is crossed — it never waits out the deadline.
+        start = time.monotonic()
+        result = self.run_scenario(
+            "oversized_line",
+            backend_kwargs={"max_session_seconds": 5.0,
+                            "exit_grace_seconds": 0.2},
+        )
+        elapsed = time.monotonic() - start
+        self.assertEqual(result.status, "denied")
+        self.assertIn("exceeds", result.reason)
+        self.assertNotEqual(result.status, "ok")
+        self.assertLess(elapsed, 5.0)
 
     def test_ungranted_spec_denied_without_spawning_server(self):
         result = self.run_scenario(
@@ -464,6 +593,25 @@ class TestMcpBackendRegistry(unittest.TestCase):
                 description = backend.describe()
         self.assertTrue(description["available"])
         self.assertIsNone(description["reason"])
+
+    def test_describe_msb_missing_reports_exact_unavailable_reason(self):
+        # The msb-missing branch of describe(): the binary exists and is
+        # executable, but msb is not on PATH.
+        backend = SandboxMcpBackend()
+        with mock.patch.dict(
+            os.environ, {"JAI_SANDBOX_MCP_BIN": sys.executable}
+        ):
+            with mock.patch(
+                "harness.isolation.mcp_backend.shutil.which",
+                return_value=None,
+            ):
+                description = backend.describe()
+        self.assertFalse(description["available"])
+        self.assertEqual(
+            description["reason"],
+            "the microsandbox runtime 'msb' is not on PATH "
+            "(the boundary's runtime dependency)",
+        )
 
 
 class TestRealBoundaryIntegration(unittest.TestCase):
