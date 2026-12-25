@@ -32,7 +32,7 @@ __all__ = [
 
 MIN_INTERVAL_SECONDS = 60
 
-ALLOWED_SOURCES = ("harness-evidence", "istari-state")
+ALLOWED_SOURCES = ("harness-evidence", "istari-state", "local-observer")
 
 # Relative path, no traversal, no absolute path, no control characters.
 _SAFE_PATTERN = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_./\-*?]*$")
@@ -148,7 +148,8 @@ def describe() -> str:
         "implemented — nothing is scheduled, started or watched, and no "
         "cron/launchd entry is created. eBPF-based runtime detection is "
         "not available on macOS, so the first pilot uses local, non-eBPF "
-        "signals only (harness evidence and Istari state files, read-only). "
+        "signals only (harness evidence, Istari state files and the "
+        "read-only local observer). "
         "The plan is advisory-only: findings escalate to a human and never "
         "trigger automatic remediation."
     )
