@@ -30,7 +30,11 @@ agent cannot write; he never issues an allow/deny verdict and never
 widens his own grants), Gandalf conducts (the only allow/deny authority),
 Radagast keeps the watch, Saruman fetches and isolates, the Blue Wizards
 scout; `palantir` is shared magic, not a voice, and the designed connector
-is a Gandalf component, not a role. Sections run in canon order: bombadil
+is a Gandalf component, not a role. Bombadil's standing grants may be
+declared in the operator's JSON capability policy — the optional
+`domain_root` block of the `--capability-policy` file, which must live
+outside the repository work tree; the deny-only check is inert when the
+block is omitted and can only add blocking, never widen grants. Sections run in canon order: bombadil
 → gandalf → radagast → saruman → blue → palantir → designed connector.
 Role names, order and statuses are canonical here; every other surface
 cites this file.
@@ -66,6 +70,17 @@ Mapping notes (mapping only — never new sections):
 - `istari/silmaril/` — the Silmaril, the jewel that holds light supporting
   reasoning — has no manifest section of its own; the designed connector
   section is its designed, inert piece. Never invent a silmaril section.
+- `istari/palantir/trust.py` — the hybrid trust evaluation (advisory-only
+  `TrustSignal`, typed `OwnerAuthorization`, deny-only
+  `evaluate_hybrid_trust` composition) is a palantir component, documented in
+  `istari/palantir/capabilities.md`; it is not a role, adds no canon section,
+  and is designed (tested, no wired runtime consumer) until a consumer lands.
+- The Radagast opt-in read-only observer and local defense audit
+  (`istari/radagast/observer.py`, `istari/radagast/local_audit.py`, wired
+  through `python3 -m istari.radagast watch --local-audit`) are implemented
+  Radagast capabilities documented in `istari/radagast/capabilities.md`;
+  `istari/radagast/monitor_plan.py` remains designed-inert as an
+  advisory-only plan contract.
 
 ## Isolation backends (harness/isolation) — not wizard roles
 
@@ -76,17 +91,31 @@ none of them is active unless its code anchor exists in this repository and
 the host supports it (`describe()` reports host support, pure detection).
 
 - `local-unprivileged` — implemented: the default deny-by-default backend
-  (`harness/isolation/backend.py`).
+  (`harness/isolation/backend.py`). Execution control only: `network=True`
+  is denied, but `network=False` is declarative-only — the stdlib cannot
+  enforce network isolation, so this backend never claims OS-enforced zero
+  egress. `strict_env=True` by default: an unspecified (empty) child env is
+  scrubbed, so parent credentials never leak to a granted child; an
+  explicit `strict_env=False` is the operator opt-out that keeps the
+  inherit-the-parent-environment behavior. On timeout the child's own
+  process group is terminated (`start_new_session=True` + `os.killpg`
+  SIGKILL), including every descendant it spawned.
 - `jai-sandbox-mcp` — implemented: runs one isolated exec through the
   jai_sandbox MCP boundary (`harness/isolation/mcp_backend.py`, tests
   `tests/test_istari_isolation_mcp_backend.py`). It spawns the prebuilt
   server binary named by the shared `JAI_SANDBOX_MCP_BIN` convention (never
   built or vendored here), performs the `initialize` handshake
-  (protocolVersion 2025-06-18) and calls `tools/call sandbox_exec`. Honest
-  limitation: at runtime it needs that binary plus the microsandbox `msb`
-  CLI on PATH; without them it reports unavailable and never runs. It is
-  fail-closed: a deny result, a JSON-RPC error, a timeout, transport loss,
-  unexpected EOF or an unexpected result shape is denied, and only a
+  (protocolVersion 2025-06-18), emits the `notifications/initialized`
+  notification to complete the handshake, and calls `tools/call
+  sandbox_exec`. Honest limitation: at runtime it needs that binary plus
+  the microsandbox `msb` CLI on PATH; without them it reports unavailable
+  and never runs. It is fail-closed: response reads are deadline-bounded
+  with a 1 MiB line cap (an oversized or stalled line is denied, never
+  accumulated); a deny result, a JSON-RPC error, a timeout, transport loss,
+  unexpected EOF or an unexpected result shape is denied; a signal-only
+  outcome (guest killed by a signal, `exitCode` null) is denied, never ok
+  with `exit_code=None`; and a spec timeout that would exceed the session
+  budget is denied at validation, before the server is spawned. Only a
   complete, well-formed success result is ok. The egress policy is derived
   server-side from the `allow` list only, and this backend always sends an
   empty allow-list (no egress); a client-supplied policy is never sent.
@@ -94,4 +123,12 @@ the host supports it (`describe()` reports host support, pure detection).
 - `firecracker` / `gvisor` / `runc` — designed: deny-by-default stubs that
   report host availability and never execute a spec (no real integration
   ships in this repository).
+
+`resolve_enforcing_backend()` (`harness/isolation/registry.py`) is the
+explicit fail-closed routing helper for callers that require OS-enforced
+zero egress: it returns a backend only when its `describe()` reports host
+availability and the honest enforcement marker, and raises
+`IsolationError` otherwise — it refuses the declarative-only
+`local-unprivileged` backend and all stubs, with no fallback.
+`DEFAULT_BACKEND_NAME` remains `local-unprivileged`.
 

@@ -10,10 +10,53 @@ and evidence-backed verdicts.
 
 | Release | Date | One-liner |
 | --- | --- | --- |
+| [Unreleased](#unreleased) | — | The MCP isolation backend: isolated execs run through the `jai_sandbox` MCP boundary with a deny-by-default empty allow-list, a fail-closed result mapping, and an honest capability entry. |
 | [1.3.0](#130---2026-12-23) | 2026-12-23 | The follow-up wave 2: fail-closed numeric guards on the Saruman provenance verifier, the restored Mapping contract for isolation resource limits, the Radagast error-exit re-export with a CLI-level pin, the governance import invariant, and durable verifier-proposed regression probes. |
 | [1.2.0](#120---2026-12-23) | 2026-12-23 | The advisory hardening wave and its follow-up: the isolation backend, the Radagast resident daemon, the capability-governance CLI path, the Bombadil grants consumer, and the Saruman provenance verifier are hardened against their audit advisories, and the follow-up wave closes the remaining items — opt-in strict-env isolation, a non-zero daemon exit on error, non-finite verifier deadline refusal, and pinned propagation contracts. |
 | [1.1.0](#110---2026-12-23) | 2026-12-23 | The audit absorption and backlog waves: capability governance exposed at the CLI entry points, its resolver deduplicated and hardened, the secondary docs aligned with the implemented state, and the wave-2 wizard capabilities — Bombadil grants consumer, Saruman provenance verification, isolation backend spike, Radagast resident daemon, and governance hardening. |
 | [1.0.0](#100---2026-12-22) | 2026-12-22 | The founding body of work: zero-trust architecture, trust gate, nine-phase pipeline, sandbox, wizard capabilities, and release tooling. |
+
+## [Unreleased]
+
+The MCP isolation backend lands: isolated execs run through the `jai_sandbox` MCP boundary with
+a deny-by-default empty allow-list, a fail-closed result mapping, and an honest capability entry.
+
+> **Highlight** — the `jai-sandbox-mcp` isolation backend: `SandboxMcpBackend` runs one isolated
+> exec through the `jai_sandbox` MCP boundary over the spec-compliant `{name, arguments}`
+> envelope, always sends an empty `allow` list so the server derives the egress policy with no
+> egress, and maps every non-success outcome to denied or unavailable — never ok (`2ea4f32`).
+
+### Added
+
+- **MCP isolation backend** — `SandboxMcpBackend` (`jai-sandbox-mcp`) runs isolated execs through the `jai_sandbox` MCP boundary over the spec-compliant `{name, arguments}` envelope: it spawns `$JAI_SANDBOX_MCP_BIN`, performs the `initialize` handshake, and calls `tools/call sandbox_exec` with `allow:[]` (deny-by-default); a client-supplied policy is never sent (`2ea4f32`).
+- **Fail-closed result mapping** — success maps to ok; a deny result, JSON-RPC error, timeout, transport loss, or unexpected EOF maps to denied; a missing binary or `msb` maps to unavailable, never ok (`2ea4f32`).
+- **Default registry registration** — the backend is registered in the default isolation registry (`2ea4f32`).
+- **Fail-closed enforcing-backend routing** — `resolve_enforcing_backend()` in `harness/isolation/registry.py` returns a backend only when its `describe()` reports host availability and the honest OS-enforcement marker for zero egress, and raises `IsolationError` otherwise — never a fallback to the declarative-only default backend.
+- **`domain_root` standing-grant block** — the operator JSON capability policy (`--capability-policy`, outside the work tree) may declare the optional `domain_root` block: Bombadil deny-only standing grants, validated fail closed at load time; the check only adds blocking, never widens grants, and is inert when the block is omitted.
+- **Phase-9 provenance check** — opt-in, fail-closed provenance verification in phase 9 of the nine-phase pipeline (`default_adapters(provenance=...)`): a denied or unavailable check fails phase 9 closed (skip is never clean); operator-granted verifiers only, never auto-installed.
+- **Hybrid trust evaluation** — `istari/palantir/trust.py` composes the deterministic gate with an advisory-only probabilistic signal: `TrustSignal` never grants or relaxes authority, an explicit owner instruction is accepted only as a typed, scoped, logged `OwnerAuthorization`, and `evaluate_hybrid_trust` is deny-only — the gate's verdict is returned unchanged.
+- **Local-tree gate CLI** — `python3 -m harness.gate.local_gate_cli <dir>` runs the first-priority scanner suite and the deterministic gate over a local directory and emits a JSON decision (exit 0 allow / 1 deny / 2 usage); local-only, no network, and a skipped scanner is never a clean pass.
+- **Opt-in read-only observer and local defense audit** — `python3 -m istari.radagast watch --local-audit` appends advisory-only read-only observer snapshots and macOS local defense checks (firewall, FileVault, SIP, Time Machine) to the evidence file; fail closed as "not observed", no root, no installs, no remediation.
+
+### Changed
+
+- **Strict-env default-on and process-group timeout kill** — `LocalUnprivilegedBackend` scrubs an unspecified child environment by default (`strict_env=True`; an explicit `strict_env=False` is the operator opt-out) and on timeout terminates the child's own process group (`os.killpg` SIGKILL), including every descendant it spawned.
+- **Honest declarative-only network claim** — the local backend documents `network=False` as declarative-only: the stdlib cannot enforce network isolation, so it never claims OS-enforced zero egress.
+- **MCP backend response-read and handshake hardening** — response reads are deadline-bounded with a 1 MiB line cap (an oversized or stalled line is denied, never accumulated), the `notifications/initialized` handshake notification is emitted, a signal-only outcome is denied, and an oversized spec timeout is denied at validation before the server is spawned.
+
+### Docs
+
+- **Capability manifest entry** — `istari/CAPABILITIES.md` records `jai-sandbox-mcp` as implemented, with its runtime requirement (the prebuilt server binary plus the `msb` CLI) and its honest limitations (`2ea4f32`).
+
+### Tests
+
+- **MCP backend coverage** — 25 tests cover the backend through the public interface, including a real-boundary gate that proves one isolated exec over MCP (`2ea4f32`).
+- **W1 regression probes** — durable probes for the limits-wrapper descendant kill on timeout, no fd leak across timed-out runs, and the oversized MCP response line denial.
+- **DomainRoot policy/CLI coverage** — 21 tests cover the `domain_root` block through `load_policy`, the CLI governance path and the policy-layer composition.
+- **Phase-9 provenance coverage** — 12 tests cover the opt-in provenance check through the public adapter interface (`harness/deterministic/tests/test_provenance_phase9.py`).
+- **W3 trust, gate-CLI and observer coverage** — 37 + 22 + 23 tests cover the hybrid trust evaluation (`tests/test_istari_palantir_trust.py`), the local-tree gate CLI (`tests/test_local_gate_cli.py`) and the read-only observer with local defense audit (`tests/test_istari_radagast_observer.py`).
+
+---
 
 ## [1.3.0] - 2026-12-23
 
