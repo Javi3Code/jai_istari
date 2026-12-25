@@ -7,9 +7,12 @@ Tests go through the public interface of ``harness.isolation`` only:
   ungranted spec is denied and never executes, a network-requesting spec is
   denied, and only an explicitly granted spec runs (with resource limits
   where the stdlib allows);
-- the firecracker/gvisor/runc stubs report ``unavailable`` and never
-  execute, even for a granted spec (S3: fail-closed, never silently
-  unisolated);
+- ``runc`` remains a deny-by-default stub: it reports ``unavailable``
+  and never executes, even for a granted spec (S3: fail-closed, never
+  silently unisolated); ``firecracker``/``gvisor`` are now
+  operator-granted ``OperatorVmBackend`` adapters (W5 T5.1): they
+  report ``unavailable`` without operator binaries and execute only
+  when explicitly granted and fully configured by the operator;
 - the isolation package imports no network module;
 - ``harness/`` product code still has no ``istari`` import;
 - the hardening-wave advisories (S1) are closed: limits above the hard
@@ -53,6 +56,7 @@ from harness.isolation import (
     resolve_backend,
     unregister_backend,
 )
+from harness.isolation.vm_backend import OperatorVmBackend
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 ISOLATION_DIR = REPO_ROOT / "harness" / "isolation"
@@ -191,14 +195,18 @@ class TestRegistry(unittest.TestCase):
         self.assertEqual(local.name, "local-unprivileged")
 
         firecracker = resolve_backend("firecracker")
-        self.assertIsInstance(firecracker, StubBackend)
+        # W5 T5.1: firecracker/gvisor are operator-granted VM backends now
+        # (no vendored binaries, no auto-install, fail closed).
+        self.assertIsInstance(firecracker, OperatorVmBackend)
         self.assertEqual(firecracker.name, "firecracker")
-        self.assertEqual(firecracker.binary, "firecracker")
+        self.assertEqual(firecracker.binary_env, "JAI_FIRECRACKER_BIN")
 
         gvisor = resolve_backend("gvisor")
-        self.assertIsInstance(gvisor, StubBackend)
-        self.assertEqual(gvisor.binary, "runsc")
+        self.assertIsInstance(gvisor, OperatorVmBackend)
+        self.assertEqual(gvisor.name, "gvisor")
+        self.assertEqual(gvisor.binary_env, "JAI_GVISOR_BIN")
 
+        # PRESERVE: runc keeps its deny-by-default stub contract.
         runc = resolve_backend("runc")
         self.assertIsInstance(runc, StubBackend)
         self.assertEqual(runc.binary, "runc")
@@ -830,54 +838,67 @@ class TestLocalUnprivilegedDenyByDefault(unittest.TestCase):
 
 class TestStubBackendsFailClosed(unittest.TestCase):
     def test_stub_run_reports_unavailable_and_never_executes(self):
+        # Narrowed to runc (W5 T5.1): firecracker/gvisor are operator-
+        # granted VM backends now, so a stub probe must never iterate
+        # them — an operator setting JAI_FIRECRACKER_BIN/JAI_GVISOR_BIN
+        # must never make a stub probe spawn a real runtime.
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
-            for name in ("firecracker", "gvisor", "runc"):
-                with self.subTest(backend=name):
-                    marker = directory / f"executed-{name}"
-                    spec = RunSpec(
-                        argv=("touch", str(marker)), granted=True
-                    )
-                    result = resolve_backend(name).run(spec)
-                    self.assertEqual(result.status, "unavailable")
-                    self.assertEqual(result.backend, name)
-                    self.assertFalse(
-                        marker.exists(),
-                        f"{name} stub must never execute, even when granted",
-                    )
+            marker = directory / "executed-runc"
+            spec = RunSpec(argv=("touch", str(marker)), granted=True)
+            result = resolve_backend("runc").run(spec)
+            self.assertEqual(result.status, "unavailable")
+            self.assertEqual(result.backend, "runc")
+            self.assertFalse(
+                marker.exists(),
+                "runc stub must never execute, even when granted",
+            )
 
     def test_stub_run_never_spawns_a_process(self):
         # Regression (verifier probe): the stub returns unavailable without
         # spawning — subprocess.run is patched to raise and must stay uncalled.
-        for name in ("firecracker", "gvisor", "runc"):
-            with self.subTest(backend=name):
-                backend = resolve_backend(name)
-                spec = RunSpec(
-                    argv=(sys.executable, "-c", "print('must-not-run')"),
-                    granted=True,
-                )
-                with mock.patch(
-                    "harness.isolation.backend.subprocess.run",
-                    side_effect=AssertionError("stub must not spawn"),
-                ) as run_mock:
-                    result = backend.run(spec)
-                self.assertEqual(result.status, "unavailable")
-                self.assertEqual(result.backend, name)
-                run_mock.assert_not_called()
+        # Narrowed to runc (W5 T5.1): firecracker/gvisor are operator-granted
+        # VM backends and must never be probed through the stub path.
+        backend = resolve_backend("runc")
+        spec = RunSpec(
+            argv=(sys.executable, "-c", "print('must-not-run')"),
+            granted=True,
+        )
+        with mock.patch(
+            "harness.isolation.backend.subprocess.run",
+            side_effect=AssertionError("stub must not spawn"),
+        ) as run_mock:
+            result = backend.run(spec)
+        self.assertEqual(result.status, "unavailable")
+        self.assertEqual(result.backend, "runc")
+        run_mock.assert_not_called()
 
     def test_describe_reports_host_availability(self):
-        for name in ("firecracker", "gvisor", "runc"):
+        # runc keeps the stub contract (W5 T5.1): stub=True,
+        # integrates=False, availability via PATH lookup.
+        runc = resolve_backend("runc")
+        description = runc.describe()
+        self.assertEqual(description["name"], "runc")
+        self.assertTrue(description["stub"])
+        self.assertFalse(description["integrates"])
+        self.assertIsInstance(description["available"], bool)
+        self.assertEqual(
+            description["available"],
+            shutil.which(runc.binary) is not None,
+        )
+        # firecracker/gvisor are operator-granted VM backends (W5 T5.1):
+        # stub=False, integrates=True, honest availability detection from
+        # the operator env vars (never a PATH claim).
+        for name in ("firecracker", "gvisor"):
             with self.subTest(backend=name):
                 backend = resolve_backend(name)
                 description = backend.describe()
                 self.assertEqual(description["name"], name)
-                self.assertTrue(description["stub"])
-                self.assertFalse(description["integrates"])
+                self.assertFalse(description["stub"])
+                self.assertTrue(description["integrates"])
                 self.assertIsInstance(description["available"], bool)
-                self.assertEqual(
-                    description["available"],
-                    shutil.which(backend.binary) is not None,
-                )
+                if not description["available"]:
+                    self.assertIsNotNone(description["reason"])
 
     def test_local_backend_describe_is_available_and_default(self):
         description = default_backend().describe()

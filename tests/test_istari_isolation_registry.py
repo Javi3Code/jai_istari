@@ -28,10 +28,13 @@ from harness.isolation import (
     LocalUnprivilegedBackend,
     RunResult,
     SandboxMcpBackend,
+    StubBackend,
     default_backend,
     register_backend,
+    resolve_backend,
     unregister_backend,
 )
+from harness.isolation.vm_backend import OperatorVmBackend
 from harness.isolation.registry import (
     ENFORCING_BACKEND_NAME,
     ENFORCING_NETWORK_MARKER,
@@ -143,13 +146,71 @@ class TestResolveEnforcingBackend(unittest.TestCase):
         self.assertIn("zero-egress", str(caught.exception))
 
     def test_helper_refuses_stub_backends(self):
-        # firecracker/gvisor/runc are deny-by-default stubs: never
-        # enforcing, regardless of host availability.
-        for name in ("firecracker", "gvisor", "runc"):
+        # W5 T5.1: runc is the remaining deny-by-default stub — never
+        # enforcing, regardless of host availability (StubBackend's
+        # describe() always reports stub=True, so this refusal is
+        # deterministic on any host).
+        runc = resolve_backend("runc")
+        self.assertIsInstance(runc, StubBackend)
+        with self.assertRaises(IsolationError) as caught:
+            resolve_enforcing_backend("runc")
+        self.assertIn("runc", str(caught.exception))
+
+        # firecracker/gvisor are operator-granted OperatorVmBackend
+        # adapters now, not stubs — but they are still refused unless
+        # they report available + the honest enforcement marker. The
+        # describe() results are patched so the outcome is deterministic
+        # regardless of operator env vars present on the host.
+        for name in ("firecracker", "gvisor"):
             with self.subTest(backend=name):
-                with self.assertRaises(IsolationError) as caught:
-                    resolve_enforcing_backend(name)
+                backend = resolve_backend(name)
+                self.assertIsInstance(backend, OperatorVmBackend)
+                # available but declarative (no marker): refused.
+                with mock.patch.object(
+                    backend,
+                    "describe",
+                    return_value={
+                        "name": name,
+                        "available": True,
+                        "stub": False,
+                        "enforces": {
+                            "network": "not asserted by this adapter"
+                        },
+                    },
+                ):
+                    with self.assertRaises(IsolationError) as caught:
+                        resolve_enforcing_backend(name)
                 self.assertIn(name, str(caught.exception))
+                # marker present but unavailable: still refused.
+                with mock.patch.object(
+                    backend,
+                    "describe",
+                    return_value={
+                        "name": name,
+                        "available": False,
+                        "stub": False,
+                        "reason": "fake: unavailable",
+                        "enforces": {"network": ENFORCING_NETWORK_MARKER},
+                    },
+                ):
+                    with self.assertRaises(IsolationError) as caught:
+                        resolve_enforcing_backend(name)
+                self.assertIn(name, str(caught.exception))
+                # available + the honest marker: the designed acceptance
+                # path (returned, never executed).
+                with mock.patch.object(
+                    backend,
+                    "describe",
+                    return_value={
+                        "name": name,
+                        "available": True,
+                        "stub": False,
+                        "enforces": {
+                            "network": "denied: " + ENFORCING_NETWORK_MARKER
+                        },
+                    },
+                ):
+                    self.assertIs(resolve_enforcing_backend(name), backend)
 
     def test_helper_refuses_enforcing_marker_but_unavailable(self):
         # A backend that carries the honest marker but reports
