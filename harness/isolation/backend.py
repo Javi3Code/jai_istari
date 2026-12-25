@@ -22,6 +22,7 @@ import json
 import math
 import os
 import shutil
+import signal
 import subprocess
 import sys
 from abc import ABC, abstractmethod
@@ -149,29 +150,41 @@ class IsolationBackend(ABC):
 
 
 class LocalUnprivilegedBackend(IsolationBackend):
-    """The default backend: least privilege, deny-by-default, no network.
+    """The default backend: least privilege, deny-by-default.
 
     Deny-by-default (S1): ``run`` denies every spec that is not explicitly
     granted, denies any network request, denies unknown, invalid or
     above-hard-limit resource limits, and only then executes the child.
     It never executes anything for a denied spec. Every spec field is
-    validated before use (R3-G); an unspecified env inherits the parent
-    environment (R3-F); a missing timeout is bounded by
+    validated before use (R3-G); a missing timeout is bounded by
     ``DEFAULT_TIMEOUT_SECONDS`` (R4-ISOLATION-PREEXEC-FN-UNSAFE); and the
     rlimits are applied through a limits wrapper instead of the thread-
     unsafe ``preexec_fn``. On hosts without the Unix ``resource`` module
     the backend reports unavailable and never runs unisolated.
 
-    Strict-env mode (R1-001 / R3-ENV-INHERIT-LEAST-PRIVILEGE) is opt-in:
-    with ``strict_env=True`` an unspecified (empty) env runs the child with
-    a scrubbed (empty) environment instead of inheriting the full parent
-    environment. The default (``strict_env=False``) keeps the R3-F
-    behavior: an unspecified env inherits the parent environment.
+    Network claims are declarative only (T1.1, S5/S6 P0): ``network=True``
+    is denied, and ``network=False`` is accepted as a declarative request,
+    but the stdlib cannot enforce network isolation — this backend never
+    claims OS-enforced zero egress (use an enforcing backend such as
+    ``SandboxMcpBackend`` or the Seatbelt sandbox for that).
+
+    Strict-env mode (R1-001 / R3-ENV-INHERIT-LEAST-PRIVILEGE, T1.2) is
+    default-on: with ``strict_env=True`` (the default) an unspecified
+    (empty) env runs the child with a scrubbed (empty) environment, so
+    parent credentials never leak to a granted child. An explicit
+    ``strict_env=False`` is the operator opt-out that keeps the R3-F
+    behavior (an unspecified env inherits the parent environment). An
+    explicit ``spec.env`` always takes precedence.
+
+    Timeout hygiene (T1.3, S6 P0): the child is launched with
+    ``start_new_session=True`` so it leads its own process group, and on
+    ``subprocess.TimeoutExpired`` the whole process group is killed
+    (``os.killpg`` SIGKILL) so long-lived descendants never survive.
     """
 
     name = "local-unprivileged"
 
-    def __init__(self, strict_env: bool = False):
+    def __init__(self, strict_env: bool = True):
         self.strict_env = bool(strict_env)
 
     def run(self, spec: RunSpec) -> RunResult:
@@ -313,11 +326,11 @@ class LocalUnprivilegedBackend(IsolationBackend):
         timeout = (
             DEFAULT_TIMEOUT_SECONDS if spec.timeout is None else spec.timeout
         )
-        # R3-F: an unspecified (empty) env inherits the parent environment
-        # instead of running the child with an empty one — unless the
-        # operator enabled strict-env mode (R1-001 /
-        # R3-ENV-INHERIT-LEAST-PRIVILEGE), which requires a scrubbed child
-        # environment so parent secrets never leak to a granted child.
+        # T1.2 (R1-001 / R3-ENV-INHERIT-LEAST-PRIVILEGE): strict-env is
+        # default-on — an unspecified (empty) env scrubs to an empty child
+        # environment so parent credentials never leak to a granted child.
+        # An explicit spec.env always takes precedence; strict_env=False is
+        # the operator opt-out that keeps the R3-F inheritance behavior.
         if spec.env:
             env = dict(spec.env)
         elif self.strict_env:
@@ -339,22 +352,21 @@ class LocalUnprivilegedBackend(IsolationBackend):
         else:
             argv = list(spec.argv)
 
+        # T1.3: launch via Popen (what subprocess.run does internally) so
+        # the child object is directly available for the process-group kill
+        # on timeout — TimeoutExpired from subprocess.run does not carry
+        # the Popen on every supported Python. start_new_session=True makes
+        # the child (direct or limits-wrapper path) the leader of its own
+        # session/process group, so os.killpg reaches every descendant.
         try:
-            completed = subprocess.run(
+            process = subprocess.Popen(
                 argv,
                 env=env,
                 cwd=spec.cwd,
-                timeout=timeout,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                check=False,
-            )
-        except subprocess.TimeoutExpired:
-            return RunResult(
-                status=STATUS_ERROR,
-                backend=self.name,
-                reason=f"timed out after {timeout}s",
-                details={"timed_out": True},
+                start_new_session=True,
             )
         except OSError as exc:
             return RunResult(
@@ -362,14 +374,60 @@ class LocalUnprivilegedBackend(IsolationBackend):
                 backend=self.name,
                 reason=f"execution failed: {type(exc).__name__}: {exc}",
             )
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            # T1.3: terminate the entire process group of the timed-out
+            # child (both the direct and the limits-wrapper launch paths
+            # share this handler). The timeout contract is preserved:
+            # STATUS_ERROR + details={"timed_out": True}; this must never
+            # raise an unhandled exception.
+            self._kill_process_group(process)
+            return RunResult(
+                status=STATUS_ERROR,
+                backend=self.name,
+                reason=f"timed out after {timeout}s",
+                details={"timed_out": True},
+            )
         return RunResult(
             status=STATUS_OK,
             backend=self.name,
-            exit_code=completed.returncode,
-            stdout=completed.stdout or "",
-            stderr=completed.stderr or "",
+            exit_code=process.returncode,
+            stdout=stdout or "",
+            stderr=stderr or "",
             details={"limits": limits},
         )
+
+    @staticmethod
+    def _kill_process_group(process) -> None:
+        """SIGKILL the whole process group of a timed-out child (T1.3).
+
+        The child was launched with ``start_new_session=True``, so its pid
+        is the process-group id and ``os.killpg`` reaches every descendant
+        it spawned. Every failure mode is tolerated — a missing pid,
+        a non-POSIX host, an already-reaped child (ProcessLookupError) or
+        a permission problem (PermissionError) — because the timeout
+        contract (STATUS_ERROR + timed_out) must never be replaced by an
+        exception.
+        """
+        pid = getattr(process, "pid", None)
+        if (
+            pid is None
+            or not hasattr(os, "killpg")
+            or not hasattr(signal, "SIGKILL")
+        ):
+            return
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            # ProcessLookupError: the child (or group) is already gone;
+            # PermissionError: the group is not ours to signal. Both are
+            # benign here — the timeout result is still returned.
+            pass
+        try:
+            process.wait()
+        except Exception:  # pragma: no cover - reap is best-effort
+            pass
 
     def describe(self) -> dict:
         available = resource is not None
@@ -386,13 +444,20 @@ class LocalUnprivilegedBackend(IsolationBackend):
             "enforces": {
                 "deny_by_default": True,
                 "requires_explicit_grant": True,
-                "network": "denied (no network by default)",
+                # T1.1 (S5/S6 P0): honest claim — network requests are
+                # denied, but network=False is declarative only; the
+                # stdlib cannot enforce network isolation, so this is
+                # never presented as OS-enforced zero egress.
+                "network": (
+                    "requests denied; network=False is declarative-only "
+                    "(no OS network isolation)"
+                ),
                 "resource_limits": sorted(ALLOWED_LIMITS),
                 "env": (
                     "scrubbed (empty) child environment when unspecified"
                     if self.strict_env
                     else "caller-supplied when given, otherwise inherited "
-                    "from the parent environment"
+                    "from the parent environment (operator opt-out)"
                 ),
                 "strict_env": self.strict_env,
                 "default_timeout_seconds": DEFAULT_TIMEOUT_SECONDS,
