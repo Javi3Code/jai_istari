@@ -81,6 +81,12 @@ Mapping notes (mapping only — never new sections):
   Radagast capabilities documented in `istari/radagast/capabilities.md`;
   `istari/radagast/monitor_plan.py` remains designed-inert as an
   advisory-only plan contract.
+- The Blue Wizards Level 1 advisory intake, dependency exposure checker and
+  human-only alert digest with defensive-improvement proposals
+  (`istari/blue/advisory.py`, `istari/blue/exposure.py`, `istari/blue/alert.py`,
+  CLI `python3 -m istari.blue advisories|exposure|digest`) are implemented
+  Blue Wizards components documented in `istari/blue/capabilities.md`; they
+  add no canon section and no new status.
 
 ## Isolation backends (harness/isolation) — not wizard roles
 

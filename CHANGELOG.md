@@ -37,6 +37,10 @@ a deny-by-default empty allow-list, a fail-closed result mapping, and an honest 
 - **Hybrid trust evaluation** — `istari/palantir/trust.py` composes the deterministic gate with an advisory-only probabilistic signal: `TrustSignal` never grants or relaxes authority, an explicit owner instruction is accepted only as a typed, scoped, logged `OwnerAuthorization`, and `evaluate_hybrid_trust` is deny-only — the gate's verdict is returned unchanged.
 - **Local-tree gate CLI** — `python3 -m harness.gate.local_gate_cli <dir>` runs the first-priority scanner suite and the deterministic gate over a local directory and emits a JSON decision (exit 0 allow / 1 deny / 2 usage); local-only, no network, and a skipped scanner is never a clean pass.
 - **Opt-in read-only observer and local defense audit** — `python3 -m istari.radagast watch --local-audit` appends advisory-only read-only observer snapshots and macOS local defense checks (firewall, FileVault, SIP, Time Machine) to the evidence file; fail closed as "not observed", no root, no installs, no remediation.
+- **Level 1 advisory intake** — `istari/blue/advisory.py` collects curated cyber-news/security-advisory feeds into advisory-only evidence: zero egress by default, operator-granted domains only, sanitized quoted evidence, never a verdict.
+- **Dependency exposure checker** — `istari/blue/exposure.py` answers "do we have this dependency?" against a local CycloneDX SBOM (Saruman) and an offline or operator-supplied advisory database (PEP 503 names); skip is never clean, no auto-install or auto-update.
+- **Human-only alert digest and defensive proposals** — `istari/blue/alert.py` builds a deterministic digest with stable evidence IDs and severity routing, and defensive-improvement task proposals carrying `Risk: item N` lines; owner approval is non-waivable and verdict authority stays with the Gandalf gate.
+- **Blue Wizards CLI subcommands** — `python3 -m istari.blue advisories|exposure|digest`: advisory-only evidence commands; a skipped or failed exposure check exits 5, never a clean 0.
 
 ### Changed
 
@@ -55,6 +59,7 @@ a deny-by-default empty allow-list, a fail-closed result mapping, and an honest 
 - **DomainRoot policy/CLI coverage** — 21 tests cover the `domain_root` block through `load_policy`, the CLI governance path and the policy-layer composition.
 - **Phase-9 provenance coverage** — 12 tests cover the opt-in provenance check through the public adapter interface (`harness/deterministic/tests/test_provenance_phase9.py`).
 - **W3 trust, gate-CLI and observer coverage** — 37 + 22 + 23 tests cover the hybrid trust evaluation (`tests/test_istari_palantir_trust.py`), the local-tree gate CLI (`tests/test_local_gate_cli.py`) and the read-only observer with local defense audit (`tests/test_istari_radagast_observer.py`).
+- **W4 Blue Wizards coverage** — 40 + 20 + 39 + 33 tests cover the advisory intake (`tests/test_istari_blue_advisory.py`), the dependency exposure checker (`tests/test_istari_blue_exposure.py`), the alert digest and defensive proposals (`tests/test_istari_blue_alert.py`) and the CLI subcommands (`tests/test_istari_blue_cli.py`).
 
 ---
 

@@ -41,7 +41,7 @@ evidence-only expeditions with zero egress by default.
 | Gandalf | The trust gate: deterministic security gate with strict/normal/exploratory profiles (deny-only), hardened scanners, SHA-256 integrity, advisory heuristics, local adversarial regression battery, local-tree gate CLI (`harness.gate.local_gate_cli`) | implemented |
 | Radagast | Monitoring: Level-1 sanitize-and-record flow; one-pass local watch with kill switch and lock; interval scheduler (`run-scheduled`/`emit-launchd`, plist printed never installed); resident daemon (`daemon`, explicit only, never auto-starts, never installs a service); opt-in read-only local observer and local defense audit (`--local-audit`, fail closed as "not observed", no remediation) | implemented |
 | Saruman | Acquisition and supply chain: nine-phase pipeline, adversarially validated sandbox, offline SHA-256 file-manifest SBOM and offline CycloneDX 1.5 component/dependency SBOM; offline provenance verification (SHA-256 manifest checks, structural attestation parsing, operator-granted external verifiers — structural cosign recognition is not cryptographic signature verification), integrated into phase 9 of the nine-phase pipeline as an opt-in, fail-closed check (skip is never clean; the CLI does not yet expose a provenance flag) | implemented; external provenance tooling integration planned |
-| Blue Wizards | Exploratory research: evidence-only expedition runner, zero egress by default | implemented; live expeditions planned |
+| Blue Wizards | Exploratory research: evidence-only expedition runner, Level 1 advisory intake, dependency exposure checker (offline/operator advisory DB; skip is never clean), human-only alert digest and defensive-improvement proposals; zero egress by default, no auto-install/auto-update/auto-remediation | implemented; live expeditions beyond operator-granted domains planned |
 | palantir | Shared magic: sanitizer, provenance labels, capability-grant policy connected at both CLI entry points (`harness.deterministic`, `harness.flows.evaluate_repo`) | implemented; the optional JSON `domain_root` block activates the deny-only standing-grant check |
 | silmaril (abliterated LLM connector) | Gandalf reasoning support only | designed, disabled |
 
@@ -149,6 +149,15 @@ python3 -m istari.saruman cyclonedx-verify <directory> <sbom.json>
 
 # Blue Wizards: evidence-only expedition plan (inert without an operator-granted fetcher)
 python3 -m istari.blue plan --scope <scope.json>
+
+# Blue Wizards: Level 1 advisory intake (zero egress without --grant-domains)
+python3 -m istari.blue advisories --sources <sources.json> [--grant-domains host1,host2]
+
+# Blue Wizards: dependency exposure check against an offline advisory database (skip is never clean)
+python3 -m istari.blue exposure --target <dir> --db <advisories.json>
+
+# Blue Wizards: human-only alert digest + defensive-improvement proposals (advisory-only)
+python3 -m istari.blue digest --advisories <collect.json> --exposure <exposure.json> [--proposals <path>]
 
 # Saruman: nine-phase deterministic pipeline (gate profile is operator-selectable)
 python3 -m harness.deterministic --owner OWNER --repo REPO --commit SHA --gate-profile strict
