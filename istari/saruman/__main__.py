@@ -6,10 +6,13 @@ Usage:
     python3 -m istari.saruman verify <directory> --manifest <manifest.json>
     python3 -m istari.saruman cyclonedx <target-dir> [-o sbom.json] [--timestamp TS]
     python3 -m istari.saruman cyclonedx-verify <target-dir> <sbom.json>
+    python3 -m istari.saruman resolved-sbom --target <dir> --grant-json <grants.json> [--out <path>]
 
 The CLI is stdlib-only and offline: no external tool (cosign, Syft, GUAC)
-is ever invoked, no network access occurs, and ``verify`` never writes into
-the verified tree.
+is ever invoked by the built-in commands, no network access occurs, and
+``verify`` never writes into the verified tree. The ``resolved-sbom``
+subcommand runs ONLY operator-granted scanner commands (never installs
+anything) through the fail-closed provenance verifier path.
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 from typing import Any
 
 from istari.saruman.cyclonedx import (
@@ -25,6 +29,12 @@ from istari.saruman.cyclonedx import (
     load_cyclonedx,
     verify_cyclonedx,
     write_cyclonedx,
+)
+from istari.saruman.resolved_sbom import (
+    ResolvedSbomError,
+    build_resolved_sbom,
+    compare_with_declared,
+    load_grants,
 )
 from istari.saruman.sbom import (
     SbomError,
@@ -131,6 +141,42 @@ def _cmd_cyclonedx_verify(args: argparse.Namespace) -> int:
     return EXIT_MISMATCH
 
 
+def _cmd_resolved_sbom(args: argparse.Namespace) -> int:
+    try:
+        grants = load_grants(args.grant_json)
+    except ResolvedSbomError as exc:
+        print(f"resolved-sbom error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    try:
+        resolved = build_resolved_sbom(args.target, grants=grants)
+        comparison = compare_with_declared(args.target, resolved)
+    except (ResolvedSbomError, CycloneDxError, OSError) as exc:
+        print(f"resolved-sbom error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    report = {"resolved": resolved, "comparison": comparison}
+    text = json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False)
+    if args.out is not None:
+        try:
+            Path(args.out).write_text(text + "\n", encoding="utf-8")
+        except OSError as exc:
+            print(f"resolved-sbom error: {exc}", file=sys.stderr)
+            return EXIT_USAGE
+    else:
+        print(text)
+    if resolved["ok"]:
+        if args.out is not None:
+            print(
+                f"resolved-sbom ok: "
+                f"{len(resolved['components'])} components"
+            )
+        return EXIT_OK
+    print(
+        f"resolved-sbom {resolved['status']}: {resolved['reason']}",
+        file=sys.stderr,
+    )
+    return EXIT_MISMATCH
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python3 -m istari.saruman",
@@ -201,6 +247,29 @@ def main(argv: list[str] | None = None) -> int:
         "sbom", help="CycloneDX SBOM JSON path"
     )
     cyclonedx_verify_parser.set_defaults(handler=_cmd_cyclonedx_verify)
+
+    resolved_sbom_parser = subcommands.add_parser(
+        "resolved-sbom",
+        help=(
+            "build a resolved-dependency SBOM via operator-granted "
+            "scanners and compare it with the declared manifests "
+            "(advisory-only, fail-closed)"
+        ),
+    )
+    resolved_sbom_parser.add_argument(
+        "--target", required=True, help="target directory to resolve"
+    )
+    resolved_sbom_parser.add_argument(
+        "--grant-json",
+        required=True,
+        help="JSON file with the operator-granted verifier commands",
+    )
+    resolved_sbom_parser.add_argument(
+        "--out",
+        default=None,
+        help="report JSON output path (default: print to stdout)",
+    )
+    resolved_sbom_parser.set_defaults(handler=_cmd_resolved_sbom)
 
     args = parser.parse_args(argv)
     result: Any = args.handler(args)
