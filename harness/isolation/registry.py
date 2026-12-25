@@ -21,18 +21,30 @@ Built-in registrations (process-wide default registry):
   exec through the shared ``JAI_SANDBOX_MCP_BIN`` convention; it is the
   only built-in backend whose ``describe()`` reports OS-enforced zero
   egress (an empty allow-list, no egress).
-- ``firecracker`` / ``gvisor`` / ``runc`` — deny-by-default stubs that
-  report host availability and never execute (S2/S3).
+- ``firecracker`` / ``gvisor`` — operator-granted VM isolation backends
+  (W5 T5.1): the operator supplies the runtime binary and runtime asset
+  through env vars (nothing is vendored or auto-installed); they are
+  deny-by-default and fail-closed, and by default their network claim is
+  declarative — the enforcing marker appears only when the operator-supplied
+  config explicitly declares network isolation in the strictly validated
+  schema (see ``harness/isolation/vm_backend.py``).
+- ``runc`` — deny-by-default stub that reports host availability and never
+  executes (S2/S3).
 
 Two honesty classes of backends:
 
-- *declarative* — ``local-unprivileged`` and the stubs deny network
-  requests in policy, but the stdlib cannot enforce network isolation;
-  their ``describe()`` network claim is a policy statement, not an
-  OS-enforced boundary;
+- *declarative* — ``local-unprivileged``, the stubs, and the VM backends
+  (``firecracker``/``gvisor``) without an operator zero-egress
+  declaration: they deny network requests in policy, but the stdlib
+  cannot enforce network isolation and the adapter does not assert the
+  operator's runtime network policy; their ``describe()`` network claim
+  is a policy statement, not an OS-enforced boundary;
 - *enforcing* — ``jai-sandbox-mcp``: the boundary derives the egress
   policy server-side from the allow list only, and the backend sends an
-  empty allow-list (no egress), so zero egress is OS-enforced.
+  empty allow-list (no egress), so zero egress is OS-enforced. A VM
+  backend can also become an enforcing candidate, but only when the
+  operator supplies a config that explicitly declares network isolation
+  in the strictly validated schema (and the runtime is available).
 
 ``resolve_enforcing_backend`` is the fail-closed routing helper for
 callers that require OS-enforced zero egress: it returns a backend only
@@ -50,6 +62,7 @@ from harness.isolation.backend import (
     StubBackend,
 )
 from harness.isolation.mcp_backend import SandboxMcpBackend
+from harness.isolation.vm_backend import OperatorVmBackend
 
 DEFAULT_BACKEND_NAME = "local-unprivileged"
 
@@ -142,21 +155,17 @@ def _builtin_backends() -> list[IsolationBackend]:
     return [
         LocalUnprivilegedBackend(),
         SandboxMcpBackend(),
-        StubBackend(
+        OperatorVmBackend(
             name="firecracker",
-            binary="firecracker",
-            description=(
-                "Firecracker micro-VM isolation: deny-by-default stub, no "
-                "real integration ships in this spike"
-            ),
+            binary_env="JAI_FIRECRACKER_BIN",
+            runtime_env="JAI_FIRECRACKER_RUNTIME",
+            config_env="JAI_FIRECRACKER_CONFIG",
         ),
-        StubBackend(
+        OperatorVmBackend(
             name="gvisor",
-            binary="runsc",
-            description=(
-                "gVisor (runsc) userspace-kernel isolation: deny-by-default "
-                "stub, no real integration ships in this spike"
-            ),
+            binary_env="JAI_GVISOR_BIN",
+            runtime_env="JAI_GVISOR_RUNTIME",
+            config_env="JAI_GVISOR_CONFIG",
         ),
         StubBackend(
             name="runc",
