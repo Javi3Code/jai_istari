@@ -16,18 +16,25 @@ Tests go through the public interface of ``harness.isolation`` only:
   limit are denied before execution, a missing timeout is bounded, the
   registry never silently replaces a backend and registry instances are
   isolated, the package imports on hosts without the Unix ``resource``
-  module (reporting unavailable), the default env is not empty, and every
-  spec field is validated before use.
+  module (reporting unavailable), the default env is scrubbed (strict-env
+  default-on, T1.2), and every spec field is validated before use;
+- the wave-10 P0 hardening (T1.1-T1.3): the network claim is honestly
+  declarative-only (never OS-enforced isolation), strict-env is
+  default-on with an explicit operator opt-out, and a timed-out child
+  takes its whole process group (descendants) down with it.
 """
 
 import ast
 import collections.abc
+import gc
 import os
 import resource
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -467,14 +474,18 @@ class TestLocalUnprivilegedDenyByDefault(unittest.TestCase):
             self.assertEqual(result.status, "denied")
             self.assertFalse(marker.exists(), "rejected spec must never execute")
 
-    def test_default_env_inherits_the_parent_environment(self):
-        # R3-F: the default (empty) env must not run the child with an empty
-        # environment; an unspecified env inherits the parent environment.
+    def test_non_strict_env_inherits_the_parent_environment(self):
+        # R3-F (operator opt-out): with strict_env=False requested
+        # explicitly, the default (empty) env inherits the parent
+        # environment instead of running the child with an empty one.
+        # Since T1.2 the default constructor is strict-env, so inheritance
+        # must be requested explicitly.
+        backend = LocalUnprivilegedBackend(strict_env=False)
         spec = RunSpec(
             argv=(sys.executable, "-c", "import os; print('PATH' in os.environ)"),
             granted=True,
         )
-        result = resolve_backend("local-unprivileged").run(spec)
+        result = backend.run(spec)
         self.assertEqual(result.status, "ok")
         self.assertEqual(result.stdout.strip(), "True")
 
@@ -554,17 +565,188 @@ class TestLocalUnprivilegedDenyByDefault(unittest.TestCase):
         self.assertEqual(result.status, "ok")
         self.assertEqual(result.stdout.strip(), "istari-test-value")
 
-    def test_strict_env_defaults_to_disabled(self):
-        # PRESERVE: strict-env is opt-in; the default backend keeps the
-        # R3-F behavior (an empty env inherits the parent environment).
-        self.assertFalse(LocalUnprivilegedBackend().strict_env)
-        self.assertFalse(
-            LocalUnprivilegedBackend().describe()["enforces"]["strict_env"]
+    def test_strict_env_defaults_to_enabled(self):
+        # T1.2 (S6 P0, credential exposure): strict-env is default-on —
+        # the default constructor scrubs an unspecified env (no parent
+        # credentials leak, PATH absent in the child) and describe()
+        # reports strict_env=True. The explicit strict_env=False operator
+        # opt-out remains available and is reported honestly.
+        backend = LocalUnprivilegedBackend()
+        self.assertTrue(backend.strict_env)
+        self.assertTrue(backend.describe()["enforces"]["strict_env"])
+        spec = RunSpec(
+            argv=(sys.executable, "-c", "import os; print('PATH' in os.environ)"),
+            granted=True,
         )
-        self.assertTrue(
-            LocalUnprivilegedBackend(strict_env=True).describe()[
-                "enforces"
-            ]["strict_env"]
+        result = backend.run(spec)
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.stdout.strip(), "False")
+        opt_out = LocalUnprivilegedBackend(strict_env=False)
+        self.assertFalse(opt_out.strict_env)
+        self.assertFalse(opt_out.describe()["enforces"]["strict_env"])
+
+    def test_describe_network_claim_is_declarative_only(self):
+        # T1.1 (S5/S6 P0): the backend must never present declarative
+        # network=False as OS-enforced isolation. describe() states the
+        # truth: network requests are denied, but network=False is
+        # declarative-only because the stdlib cannot enforce network
+        # isolation. The key shape used by consumers is preserved.
+        description = LocalUnprivilegedBackend().describe()
+        claim = description["enforces"]["network"]
+        self.assertIn("declarative", claim.lower())
+        self.assertIn("no os network isolation", claim.lower())
+        self.assertNotIn("zero egress", claim.lower())
+        # network=False stays accepted as a declarative request (no
+        # enforcement claim): a granted spec with network=False runs.
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = RunSpec(
+                argv=(sys.executable, "-c", "print('network-false-ok')"),
+                cwd=tmp,
+                network=False,
+                granted=True,
+            )
+            result = LocalUnprivilegedBackend().run(spec)
+        self.assertEqual(result.status, "ok")
+        self.assertIn("network-false-ok", result.stdout)
+
+    def test_timeout_terminates_the_whole_process_group(self):
+        # T1.3 (S6 P0, residual processes): a timed-out child must not
+        # leave long-lived descendants behind. The child spawns a
+        # descendant that sleeps long after the timeout; the backend must
+        # kill the entire process group (start_new_session + os.killpg)
+        # and still return STATUS_ERROR with timed_out=True.
+        if not hasattr(os, "killpg") or not hasattr(signal, "SIGKILL"):
+            self.skipTest("POSIX process groups (os.killpg/SIGKILL) required")
+        with tempfile.TemporaryDirectory() as tmp:
+            pidfile = Path(tmp) / "descendant.pid"
+            code = (
+                "import subprocess, sys, time\n"
+                "child = subprocess.Popen(\n"
+                "    [sys.executable, '-c', 'import time; time.sleep(300)']\n"
+                ")\n"
+                f"with open({str(pidfile)!r}, 'w') as fh:\n"
+                "    fh.write(str(child.pid))\n"
+                "time.sleep(300)\n"
+            )
+            spec = RunSpec(
+                argv=(sys.executable, "-c", code),
+                timeout=2.0,
+                granted=True,
+            )
+            result = LocalUnprivilegedBackend().run(spec)
+            self.assertEqual(result.status, "error")
+            self.assertTrue(result.details.get("timed_out"))
+            self.assertIsNone(result.exit_code)
+            # The descendant pid file must exist (written before the
+            # timeout fired); poll briefly in case of a slow start.
+            deadline = time.monotonic() + 5.0
+            descendant_pid = None
+            while time.monotonic() < deadline:
+                if pidfile.exists():
+                    descendant_pid = int(pidfile.read_text().strip())
+                    break
+                time.sleep(0.05)
+            self.assertIsNotNone(
+                descendant_pid, "descendant pid file was never written"
+            )
+            # The descendant must be dead: poll os.kill(pid, 0) until it
+            # reports ProcessLookupError (no sleep-only heuristic).
+            deadline = time.monotonic() + 10.0
+            alive = True
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(descendant_pid, 0)
+                except ProcessLookupError:
+                    alive = False
+                    break
+                time.sleep(0.1)
+            self.assertFalse(
+                alive,
+                f"descendant {descendant_pid} survived the timeout",
+            )
+
+    def test_timeout_terminates_the_whole_process_group_on_limits_wrapper_path(self):
+        # T1.3 durable probe: the process-group kill must also hold on the
+        # limits-wrapper launch path (R4-ISOLATION-PREEXEC-FN-UNSAFE): with
+        # limits supplied, the timed-out child's whole process group —
+        # including every descendant it spawned — is killed (os.killpg
+        # SIGKILL), and the timeout contract is preserved.
+        if not hasattr(os, "killpg") or not hasattr(signal, "SIGKILL"):
+            self.skipTest("POSIX process groups (os.killpg/SIGKILL) required")
+        with tempfile.TemporaryDirectory() as tmp:
+            pidfile = Path(tmp) / "descendant.pid"
+            code = (
+                "import subprocess, sys, time\n"
+                "child = subprocess.Popen(\n"
+                "    [sys.executable, '-c', 'import time; time.sleep(300)']\n"
+                ")\n"
+                f"with open({str(pidfile)!r}, 'w') as fh:\n"
+                "    fh.write(str(child.pid))\n"
+                "time.sleep(300)\n"
+            )
+            spec = RunSpec(
+                argv=(sys.executable, "-c", code),
+                timeout=2.0,
+                limits={"RLIMIT_NOFILE": 512},
+                granted=True,
+            )
+            result = LocalUnprivilegedBackend().run(spec)
+            self.assertEqual(result.status, "error")
+            self.assertTrue(result.details.get("timed_out"))
+            self.assertIsNone(result.exit_code)
+            # The descendant pid file must exist (written before the
+            # timeout fired); poll briefly in case of a slow start.
+            deadline = time.monotonic() + 5.0
+            descendant_pid = None
+            while time.monotonic() < deadline:
+                if pidfile.exists():
+                    descendant_pid = int(pidfile.read_text().strip())
+                    break
+                time.sleep(0.05)
+            self.assertIsNotNone(
+                descendant_pid, "descendant pid file was never written"
+            )
+            # The descendant must be dead: poll os.kill(pid, 0) until it
+            # reports ProcessLookupError (no sleep-only heuristic).
+            deadline = time.monotonic() + 10.0
+            alive = True
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(descendant_pid, 0)
+                except ProcessLookupError:
+                    alive = False
+                    break
+                time.sleep(0.1)
+            self.assertFalse(
+                alive,
+                f"descendant {descendant_pid} survived the timeout",
+            )
+
+    def test_no_fd_leak_across_timed_out_runs(self):
+        # T1.3 durable probe: repeated timed-out runs must not leak file
+        # descriptors — the killed child's pipes are closed and the child
+        # is reaped on every timeout path, so the /dev/fd count stays
+        # flat across ~20 runs.
+        if not hasattr(os, "killpg") or not hasattr(signal, "SIGKILL"):
+            self.skipTest("POSIX process groups (os.killpg/SIGKILL) required")
+        if not os.path.isdir("/dev/fd"):
+            self.skipTest("/dev/fd is not available on this host")
+        backend = LocalUnprivilegedBackend()
+        spec = RunSpec(
+            argv=(sys.executable, "-c", "import time; time.sleep(30)"),
+            timeout=0.2,
+            granted=True,
+        )
+        baseline = len(os.listdir("/dev/fd"))
+        for _ in range(20):
+            result = backend.run(spec)
+            self.assertEqual(result.status, "error")
+            self.assertTrue(result.details.get("timed_out"))
+        gc.collect()
+        time.sleep(0.2)
+        delta = len(os.listdir("/dev/fd")) - baseline
+        self.assertLessEqual(
+            delta, 2, f"fd leak across timed-out runs: /dev/fd delta {delta}"
         )
 
     def test_non_mapping_limits_is_denied(self):
