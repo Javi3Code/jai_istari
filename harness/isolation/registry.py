@@ -18,10 +18,27 @@ Built-in registrations (process-wide default registry):
 
 - ``local-unprivileged`` — the default, deny-by-default local backend.
 - ``jai-sandbox-mcp`` — the jai_sandbox MCP boundary backend: one isolated
-  exec through the shared ``JAI_SANDBOX_MCP_BIN`` convention, fail-closed
-  (consumer-integration T1, S2-S4).
+  exec through the shared ``JAI_SANDBOX_MCP_BIN`` convention; it is the
+  only built-in backend whose ``describe()`` reports OS-enforced zero
+  egress (an empty allow-list, no egress).
 - ``firecracker`` / ``gvisor`` / ``runc`` — deny-by-default stubs that
   report host availability and never execute (S2/S3).
+
+Two honesty classes of backends:
+
+- *declarative* — ``local-unprivileged`` and the stubs deny network
+  requests in policy, but the stdlib cannot enforce network isolation;
+  their ``describe()`` network claim is a policy statement, not an
+  OS-enforced boundary;
+- *enforcing* — ``jai-sandbox-mcp``: the boundary derives the egress
+  policy server-side from the allow list only, and the backend sends an
+  empty allow-list (no egress), so zero egress is OS-enforced.
+
+``resolve_enforcing_backend`` is the fail-closed routing helper for
+callers that require OS-enforced zero egress: it returns a backend only
+when its ``describe()`` reports the honest enforcement marker and host
+availability, and raises ``IsolationError`` otherwise — it never falls
+back to the declarative-only default backend.
 """
 
 from __future__ import annotations
@@ -35,6 +52,18 @@ from harness.isolation.backend import (
 from harness.isolation.mcp_backend import SandboxMcpBackend
 
 DEFAULT_BACKEND_NAME = "local-unprivileged"
+
+# The backend callers should route zero-egress work to by default: the
+# only built-in backend whose boundary enforces an empty allow-list
+# (no egress) at the OS level.
+ENFORCING_BACKEND_NAME = "jai-sandbox-mcp"
+
+# The honest enforcement marker: a backend's
+# ``describe()["enforces"]["network"]`` must carry this marker for the
+# routing helper to treat it as OS-enforcing. Declarative strings (the
+# local backend's policy denial) never carry it, so they are never
+# mistaken for enforcement.
+ENFORCING_NETWORK_MARKER = "empty allow-list (no egress)"
 
 
 class BackendRegistry:
@@ -167,3 +196,59 @@ def backend_names() -> list[str]:
 def default_backend() -> IsolationBackend:
     """The default backend: the deny-by-default local unprivileged backend."""
     return _DEFAULT_REGISTRY.default()
+
+
+def resolve_enforcing_backend(name=None, *, required_enforcement="network"):
+    """Resolve a backend that actually enforces the requested isolation.
+
+    Fail-closed routing helper for callers that require OS-enforced zero
+    egress (roadmap W1 T1.4): it never silently falls back to the
+    declarative-only ``local-unprivileged`` backend.
+
+    With ``name=None`` the candidate is ``ENFORCING_BACKEND_NAME``
+    (``jai-sandbox-mcp``); otherwise the named backend is inspected.
+    The candidate is returned only when its ``describe()`` reports host
+    availability AND an honest OS-enforcement marker for the requested
+    dimension (``describe()["enforces"]["network"]`` carrying
+    ``ENFORCING_NETWORK_MARKER``). Declarative backends (the local
+    backend and all stubs) never carry the marker, so they are never
+    treated as enforcing, regardless of their ``available`` flag; a
+    backend flagged as a stub is never enforcing either.
+
+    Otherwise raises ``IsolationError`` naming the backend and stating
+    that zero-egress enforcement is unavailable — fail closed, never a
+    weaker substitute. ``describe()`` is pure detection: nothing is
+    spawned and no spec is ever executed.
+    """
+    if required_enforcement != "network":
+        raise IsolationError(
+            f"unsupported required enforcement: {required_enforcement!r} "
+            "(only 'network' zero-egress enforcement is defined)"
+        )
+    target = ENFORCING_BACKEND_NAME if name is None else name
+    backend = resolve_backend(target)
+    described = backend.describe()
+    if not isinstance(described, dict):
+        raise IsolationError(
+            f"backend {target!r} returned a malformed describe() result; "
+            "zero-egress enforcement cannot be verified, so the request "
+            "fails closed (no fallback)"
+        )
+    enforces = described.get("enforces")
+    network = enforces.get("network") if isinstance(enforces, dict) else None
+    enforcing = (
+        described.get("stub") is not True
+        and isinstance(network, str)
+        and ENFORCING_NETWORK_MARKER in network
+    )
+    available = described.get("available") is True
+    if enforcing and available:
+        return backend
+    reason = described.get("reason")
+    detail = f" ({reason})" if reason else ""
+    state = "not enforcing" if not enforcing else "not available"
+    raise IsolationError(
+        f"zero-egress enforcement is unavailable: backend {target!r} is "
+        f"{state}{detail}; the helper never falls back to the "
+        f"declarative-only {DEFAULT_BACKEND_NAME!r} backend"
+    )

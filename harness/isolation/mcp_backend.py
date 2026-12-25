@@ -5,7 +5,9 @@ Runs one isolated exec through the jai_sandbox MCP boundary over the shared
 ``JAI_SANDBOX_MCP_BIN`` convention: the backend spawns the prebuilt MCP
 server binary (it never builds or vendors the server), performs the
 ``initialize`` handshake (protocolVersion ``2025-06-18``) over
-newline-delimited JSON-RPC 2.0 on stdio, and calls ``tools/call`` with the
+newline-delimited JSON-RPC 2.0 on stdio, emits the
+``notifications/initialized`` notification to complete the handshake, and
+calls ``tools/call`` with the
 MCP-spec-compliant envelope params ``{name: "sandbox_exec",
 arguments: {command, allow, timeoutMs?}}``: the tool name is flat on
 params, the tool arguments are nested under ``arguments`` (the jai_sandbox
@@ -76,6 +78,14 @@ CLIENT_INFO = {"name": "istari-isolation-mcp-backend", "version": "0.0.0"}
 # Grace period for the server to exit on its own after its last response
 # (or after the session ends) before the backend kills it.
 DEFAULT_EXIT_GRACE_SECONDS = 5.0
+
+# Bound on one buffered response line: a partial line that never completes
+# must not grow the buffer without bound (fail-closed: oversized lines are
+# denied, never accumulated forever).
+MAX_RESPONSE_LINE_BYTES = 1024 * 1024
+
+# Chunk size for the deadline-bounded stdout reads.
+READ_CHUNK_BYTES = 65536
 
 
 class _SessionFailure(Exception):
@@ -213,6 +223,21 @@ class SandboxMcpBackend(IsolationBackend):
                 "timeout must be a positive finite number or None: "
                 f"{spec.timeout!r}"
             )
+        if spec.timeout is not None and (
+            spec.timeout + self.session_margin_seconds
+            > self.max_session_seconds
+        ):
+            # Reconcile the spec timeout with the session budget: accepting
+            # it would mean abandoning the session before the guest timeout
+            # elapses, so deny at validation (fail closed) instead.
+            return self._denied(
+                "spec timeout exceeds the session budget: timeout "
+                f"{spec.timeout}s + session margin "
+                f"{self.session_margin_seconds}s would exceed "
+                f"max_session_seconds {self.max_session_seconds}s; the "
+                "session would be abandoned before the guest timeout "
+                "(fail closed)"
+            )
         if spec.network:
             return self._denied(
                 "network access cannot be expressed through the boundary: "
@@ -333,7 +358,15 @@ class SandboxMcpBackend(IsolationBackend):
                     server_stderr=server_stderr,
                 )
 
-            # 2. tools/call: MCP-spec-compliant envelope — the tool name
+            # 2. Complete the MCP handshake: the notifications/initialized
+            # notification (no id) is emitted after the successful
+            # initialize response and before tools/call.
+            self._send(
+                proc,
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            )
+
+            # 3. tools/call: MCP-spec-compliant envelope — the tool name
             # is flat on params, the tool arguments are nested under
             # `arguments` (the server contract; see the module docstring).
             self._send(
@@ -370,12 +403,20 @@ class SandboxMcpBackend(IsolationBackend):
     ):
         """Read one response line within the deadline.
 
-        Raises ``_SessionFailure`` for a timeout, an unexpected EOF
-        (transport loss) or a non-JSON-RPC line; only a complete,
-        well-formed JSON line is returned.
+        The read is deadline-bounded: the stdout fd is polled with
+        ``selectors`` and read in chunks with ``os.read`` (never an
+        unbounded ``readline``), so a partial line followed by a stall or
+        a server kill terminates with ``_SessionFailure`` at or before the
+        deadline, and the buffered partial line is capped at
+        ``MAX_RESPONSE_LINE_BYTES``. Raises ``_SessionFailure`` for a
+        timeout, an unexpected EOF (transport loss), an oversized line or
+        a non-JSON-RPC line; only a complete, well-formed JSON line is
+        returned.
         """
+        fd = proc.stdout.fileno()
         selector = selectors.DefaultSelector()
-        selector.register(proc.stdout, selectors.EVENT_READ)
+        selector.register(fd, selectors.EVENT_READ)
+        buffer = b""
         try:
             while True:
                 remaining = deadline - time.monotonic()
@@ -385,19 +426,30 @@ class SandboxMcpBackend(IsolationBackend):
                         "waiting for a response",
                         timed_out=True,
                     )
-                line = proc.stdout.readline()
-                if not line:
+                chunk = os.read(fd, READ_CHUNK_BYTES)
+                if not chunk:
                     raise _SessionFailure(
                         "the MCP server ended the session without a "
                         "complete response (transport loss / unexpected "
                         "EOF)"
                     )
-                try:
-                    return json.loads(line)
-                except ValueError:
+                buffer += chunk
+                if len(buffer) > MAX_RESPONSE_LINE_BYTES:
                     raise _SessionFailure(
-                        f"stdout carried a non-JSON-RPC line: {line[:200]!r}"
-                    ) from None
+                        f"the MCP server response line exceeds "
+                        f"{MAX_RESPONSE_LINE_BYTES} bytes (fail-closed: "
+                        "never accumulated without bound)"
+                    )
+                newline = buffer.find(b"\n")
+                if newline != -1:
+                    line = buffer[:newline]
+                    try:
+                        return json.loads(line)
+                    except ValueError:
+                        raise _SessionFailure(
+                            f"stdout carried a non-JSON-RPC line: "
+                            f"{line[:200]!r}"
+                        ) from None
         finally:
             selector.close()
 
@@ -439,6 +491,15 @@ class SandboxMcpBackend(IsolationBackend):
             return self._denied(
                 "unexpected tools/call result: neither exitCode nor "
                 "signal (fail-closed: never ok)",
+                **details,
+            )
+        if exit_code is None:
+            # Signal-only outcome (exitCode null with a non-null signal,
+            # e.g. the guest killed by SIGKILL/OOM): the run did not
+            # complete normally, so it is never ok (fail-closed).
+            return self._denied(
+                f"the guest process ended by signal {signal!r} "
+                "(signal-only outcome: never ok)",
                 **details,
             )
         if exit_code is not None and (
