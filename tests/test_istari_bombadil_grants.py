@@ -17,8 +17,12 @@ consumption point ``istari/palantir/capabilities.py``:
 from __future__ import annotations
 
 import ast
+import json
+import shutil
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from istari.bombadil.domain_root import DomainRoot, StandingGrant
 from istari.palantir.capabilities import (
@@ -26,6 +30,7 @@ from istari.palantir.capabilities import (
     CapabilityPolicy,
     Decision,
     RiskLevel,
+    load_policy,
     narrow,
 )
 
@@ -428,6 +433,151 @@ class KeyboardInterruptPropagationTests(unittest.TestCase):
         decision = policy.evaluate("gandalf", "read", resource="docs/x")
         self.assertFalse(decision.allowed)
         self.assertIn("failed closed", decision.reason)
+
+
+class PolicyLoadedDomainRootTests(unittest.TestCase):
+    """W2/T2.1: a ``DomainRoot`` loaded from the JSON capability policy
+    composes deny-only in ``evaluate()``: it never relaxes a denial, never
+    widens, denies non-string/blank resources, fails closed on exceptions
+    from the grant check, and never swallows a ``KeyboardInterrupt``.
+
+    The policy file lives in a fresh system temp directory outside the
+    repository working tree, removed in teardown.
+    """
+
+    POLICY_WITH_ROOT = {
+        "version": 1,
+        "wizards": {
+            "gandalf": [
+                {
+                    "name": "read",
+                    "risk": "low",
+                    "read_only": True,
+                    "resource_pattern": "*",
+                    "needs_approval": False,
+                },
+                {
+                    "name": "write",
+                    "risk": "medium",
+                    "read_only": False,
+                    "resource_pattern": "*",
+                    "needs_approval": False,
+                },
+                {
+                    "name": "publish",
+                    "risk": "high",
+                    "read_only": False,
+                    "resource_pattern": "*",
+                    "needs_approval": False,
+                },
+            ]
+        },
+        "domain_root": {
+            "name": "bombadil",
+            "grants": [{"domain": "docs", "capabilities": ["read"]}],
+        },
+    }
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="istari-bombadil-policy-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        path = self.tmp / "policy.json"
+        path.write_text(json.dumps(self.POLICY_WITH_ROOT), encoding="utf-8")
+        self.policy = load_policy(path)
+
+    def test_in_domain_request_is_allowed_unchanged(self):
+        decision = self.policy.evaluate("gandalf", "read", resource="docs/a.md")
+        self.assertTrue(decision.allowed)
+        self.assertEqual(decision.reason, "granted")
+        self.assertFalse(decision.needs_approval)
+
+    def test_widening_capability_denies_at_policy_layer(self):
+        # "write" is granted by the policy but not declared in the
+        # standing grant: the deny-only check denies at the policy layer.
+        decision = self.policy.evaluate("gandalf", "write", resource="docs/x")
+        self.assertFalse(decision.allowed)
+        self.assertIn("widens", decision.reason)
+        self.assertIn("human authorization", decision.reason)
+
+    def test_unknown_domain_denies(self):
+        decision = self.policy.evaluate("gandalf", "read", resource="secrets/x")
+        self.assertFalse(decision.allowed)
+        self.assertIn("widens", decision.reason)
+
+    def test_never_relaxes_a_denied_decision(self):
+        # "publish" is HIGH risk with no bound validator: denied by the
+        # policy layer; the standing-grant check must not relax it.
+        decision = self.policy.evaluate("gandalf", "publish")
+        self.assertFalse(decision.allowed)
+        self.assertTrue(decision.needs_approval)
+        # And the check never turns any denial into an allow.
+        for wizard, tool, resource in (
+            ("gandalf", "publish", None),
+            ("gandalf", "write", "docs/x"),
+            ("gandalf", "read", "secrets/x"),
+            ("attacker", "read", "docs/a.md"),
+        ):
+            with self.subTest(wizard=wizard, tool=tool, resource=resource):
+                self.assertFalse(
+                    self.policy.evaluate(wizard, tool, resource=resource).allowed
+                )
+
+    def test_non_string_resource_denied(self):
+        decision = self.policy.evaluate("gandalf", "read", resource=123)
+        self.assertFalse(decision.allowed)
+
+    def test_blank_resource_fails_closed(self):
+        for resource in ("", "   "):
+            with self.subTest(resource=resource):
+                decision = self.policy.evaluate(
+                    "gandalf", "read", resource=resource
+                )
+                self.assertFalse(decision.allowed)
+                self.assertIn("fail closed", decision.reason)
+
+    def test_missing_resource_fails_closed(self):
+        decision = self.policy.evaluate("gandalf", "read")
+        self.assertFalse(decision.allowed)
+        self.assertIn("fail closed", decision.reason)
+
+    def test_grant_check_exception_fails_closed(self):
+        # Any exception from the deny-only grant check becomes a denial;
+        # it never escapes as a crash and never relaxes an allow.
+        with mock.patch(
+            "istari.palantir.capabilities.evaluate_grant_request",
+            side_effect=RuntimeError("hostile root"),
+        ):
+            decision = self.policy.evaluate(
+                "gandalf", "read", resource="docs/a.md"
+            )
+        self.assertFalse(decision.allowed)
+        self.assertIn("failed closed", decision.reason)
+
+    def test_keyboard_interrupt_from_grant_check_propagates(self):
+        # PRESERVE: the fail-closed handler catches Exception only; a
+        # KeyboardInterrupt must propagate out of evaluate().
+        with mock.patch(
+            "istari.palantir.capabilities.evaluate_grant_request",
+            side_effect=KeyboardInterrupt,
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                self.policy.evaluate("gandalf", "read", resource="docs/a.md")
+
+    def test_policy_loaded_root_is_never_widened_by_evaluation(self):
+        root = self.policy.domain_root
+        grants_before = root.grants
+        for tool, resource in (
+            ("read", "docs/a.md"),
+            ("write", "docs/x"),
+            ("read", "secrets/x"),
+            ("read", None),
+        ):
+            self.policy.evaluate("gandalf", tool, resource=resource)
+        self.assertIs(root.grants, grants_before)
+        self.assertEqual(
+            grants_before,
+            (StandingGrant(domain="docs", capabilities=("read",)),),
+        )
 
 
 class TrailingNewlineTests(unittest.TestCase):

@@ -213,10 +213,14 @@ def add_capability_arguments(parser: argparse.ArgumentParser) -> None:
             "Optional path to an operator-provided capability policy JSON "
             "file. The file must live OUTSIDE the repository working tree: "
             "an in-tree policy is rejected because the agent can write "
-            "inside the tree. No policy is ever loaded automatically and "
-            "the CLI never writes or modifies the policy. A policy without "
-            "a capability request denies the run fail closed before any "
-            "phase."
+            "inside the tree. The policy may declare an optional "
+            "'domain_root' standing-grant block (Bombadil deny-only "
+            "grants: an object with an optional 'name' and a 'grants' list "
+            "of {'domain', 'capabilities'} entries); the block only adds "
+            "blocking and never widens grants. No policy is ever loaded "
+            "automatically and the CLI never writes or modifies the "
+            "policy. A policy without a capability request denies the run "
+            "fail closed before any phase."
         ),
     )
     parser.add_argument(
