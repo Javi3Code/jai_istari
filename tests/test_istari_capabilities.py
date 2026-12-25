@@ -20,6 +20,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from istari.bombadil.domain_root import DomainRoot, StandingGrant
 from istari.palantir import capabilities
 from istari.palantir.capabilities import (
     Capability,
@@ -582,6 +583,122 @@ class TestNarrow(_PolicyFileTestCase):
             with self.subTest(case=label):
                 with self.assertRaises(CapabilityPolicyError):
                     narrow(self.policy, config)
+
+
+class TestDomainRootPolicySchema(_PolicyFileTestCase):
+    """W2/T2.1: the optional ``domain_root`` standing-grant block of the
+    JSON capability policy activates the deny-only Bombadil check.
+
+    The block declares operator-set standing grants OUTSIDE the work tree;
+    loading is strict and fail closed: unknown keys, wrong types, blank or
+    non-string capabilities, duplicate domains and invalid/absolute/``..``
+    domains all raise :class:`CapabilityPolicyError`. A policy without the
+    block leaves ``domain_root`` None (byte-identical existing behavior).
+    """
+
+    def _with_root(self, root_block: object) -> dict:
+        data = json.loads(json.dumps(VALID_POLICY))
+        data["domain_root"] = root_block
+        return data
+
+    def test_valid_domain_root_loaded_from_json(self):
+        policy = self.load(
+            self._with_root(
+                {
+                    "name": "bombadil",
+                    "grants": [
+                        {"domain": "docs", "capabilities": ["read", "scoped"]},
+                        {"domain": "sandbox", "capabilities": []},
+                    ],
+                }
+            )
+        )
+        self.assertIsInstance(policy.domain_root, DomainRoot)
+        self.assertEqual(policy.domain_root.name, "bombadil")
+        self.assertEqual(
+            policy.domain_root.grants,
+            (
+                StandingGrant(domain="docs", capabilities=("read", "scoped")),
+                StandingGrant(domain="sandbox", capabilities=()),
+            ),
+        )
+
+    def test_domain_root_name_defaults_to_bombadil(self):
+        policy = self.load(self._with_root({"grants": []}))
+        self.assertEqual(policy.domain_root.name, "bombadil")
+        self.assertEqual(policy.domain_root.grants, ())
+
+    def test_domain_root_block_may_be_omitted(self):
+        # Byte-identical existing behavior: no block, no root.
+        policy = self.load(VALID_POLICY)
+        self.assertIsNone(policy.domain_root)
+
+    def test_empty_grants_list_denies_everything(self):
+        # An empty standing-grant list is valid and denies everything:
+        # every request widens beyond the (empty) declared grants.
+        policy = self.load(self._with_root({"grants": []}))
+        decision = policy.evaluate(
+            "gandalf", "web_search", resource="https://example.com/x"
+        )
+        self.assertFalse(decision.allowed)
+        self.assertIn("widens", decision.reason)
+
+    def test_invalid_domain_root_schema_fails_closed(self):
+        cases: dict[str, object] = {
+            "block_not_object": [],
+            "block_null": None,
+            "block_string": "bombadil",
+            "unknown_key_in_block": {"name": "bombadil", "sudo": True},
+            "name_not_string": {"name": 1, "grants": []},
+            "name_blank": {"name": "   ", "grants": []},
+            "grants_not_list": {"grants": {"domain": "docs"}},
+            "grant_entry_not_object": {"grants": ["docs"]},
+            "grant_unknown_key": {
+                "grants": [{"domain": "docs", "capabilities": [], "sudo": True}]
+            },
+            "grant_missing_capabilities": {"grants": [{"domain": "docs"}]},
+            "grant_missing_domain": {"grants": [{"capabilities": ["read"]}]},
+            "domain_not_string": {"grants": [{"domain": 123, "capabilities": []}]},
+            "domain_blank": {"grants": [{"domain": "   ", "capabilities": []}]},
+            "domain_absolute": {
+                "grants": [{"domain": "/etc", "capabilities": []}]
+            },
+            "domain_parent_traversal": {
+                "grants": [{"domain": "docs/../../etc", "capabilities": []}]
+            },
+            "domain_dotdot_only": {"grants": [{"domain": "..", "capabilities": []}]},
+            "capabilities_not_list": {"grants": [{"domain": "docs", "capabilities": "read"}]},
+            "capability_not_string": {"grants": [{"domain": "docs", "capabilities": [1]}]},
+            "capability_blank": {"grants": [{"domain": "docs", "capabilities": ["  "]}]},
+            "duplicate_capabilities": {
+                "grants": [{"domain": "docs", "capabilities": ["read", "read"]}]
+            },
+            "duplicate_domains": {
+                "grants": [
+                    {"domain": "docs", "capabilities": ["read"]},
+                    {"domain": "docs", "capabilities": ["write"]},
+                ]
+            },
+        }
+        for label, block in cases.items():
+            with self.subTest(case=label):
+                with self.assertRaises(CapabilityPolicyError):
+                    self.load(self._with_root(block))
+
+    def test_narrow_preserves_loaded_domain_root(self):
+        policy = self.load(
+            self._with_root(
+                {"grants": [{"domain": "docs", "capabilities": ["read"]}]}
+            )
+        )
+        narrowed = narrow(policy, {"gandalf": ["web_search"]})
+        self.assertIs(narrowed.domain_root, policy.domain_root)
+        # The deny-only check still composes after narrowing.
+        decision = narrowed.evaluate(
+            "gandalf", "web_search", resource="https://example.com/x"
+        )
+        self.assertFalse(decision.allowed)
+        self.assertIn("widens", decision.reason)
 
 
 class TestPublicSurface(unittest.TestCase):

@@ -31,8 +31,13 @@ status_vocabulary:
     grant check; now has a wired consumer: the deny-only standing-grant
     check in `istari/palantir/capabilities.py` (phase-5 consumption
     point, `CapabilityPolicy.domain_root` composed in `evaluate`). The
-    module itself stays inert and pure — no root is configured by
-    default, it never widens grants, and the deterministic gate keeps
+    check is activatable from the operator's JSON capability policy: the
+    optional `domain_root` block of the `--capability-policy` file, which
+    must live outside the repository work tree, is validated fail closed
+    at load time (`load_policy`) and composes on top of every decision.
+    The module itself stays inert and pure — no root is configured by
+    default (inert when the block is omitted), it never widens grants,
+    never issues an allow/deny verdict, and the deterministic gate keeps
     verdict authority
 
 ## refs — code anchors

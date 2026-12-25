@@ -83,6 +83,29 @@ ALLOW_POLICY = {
     },
 }
 
+# W2/T2.1: an operator policy whose optional ``domain_root`` block declares
+# the Bombadil standing grants OUTSIDE the work tree. The deny-only check
+# composes on top of the wizard allowlist: an in-domain request passes,
+# anything that widens (unknown domain or undeclared capability) blocks.
+DOMAIN_ROOT_POLICY = {
+    "version": 1,
+    "wizards": {
+        "gandalf": [
+            {
+                "name": "static_scan",
+                "risk": "low",
+                "read_only": True,
+                "resource_pattern": "octocat/*",
+                "needs_approval": False,
+            }
+        ]
+    },
+    "domain_root": {
+        "name": "bombadil",
+        "grants": [{"domain": "octocat", "capabilities": ["static_scan"]}],
+    },
+}
+
 
 def make_candidate():
     return Candidate(
@@ -942,6 +965,160 @@ class TestDeterministicCliGovernanceBehavior(PolicyFileMixin, unittest.TestCase)
                 "verify results",
             ],
         )
+
+
+class TestDomainRootCliGovernance(PolicyFileMixin, unittest.TestCase):
+    """W2/T2.1 end to end through the ``harness.deterministic`` CLI with
+    the REAL pipeline and fake adapters: a policy file declaring the
+    optional ``domain_root`` standing-grant block outside the work tree
+    activates the deny-only Bombadil check — an in-domain resource passes,
+    an unknown domain or an undeclared capability widens and blocks, an
+    invalid block is a fail-closed usage error, and the existing
+    deny-by-default behaviors are unchanged.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.cli = importlib.import_module("harness.deterministic.__main__")
+
+    def _run_cli(self, argv, records):
+        stdout = io.StringIO()
+        with mock.patch.object(
+            self.cli,
+            "default_adapters",
+            side_effect=lambda gate_profile="strict": recording_adapters(records),
+        ), contextlib.redirect_stdout(stdout):
+            code = self.cli.main(argv)
+        return code, json.loads(stdout.getvalue())
+
+    def _base_argv(self):
+        return ["--owner", "octocat", "--repo", "Hello-World", "--commit", COMMIT]
+
+    def _write(self, document):
+        path = self.base / "domain-root-policy.json"
+        path.write_text(json.dumps(document), encoding="utf-8")
+        return path
+
+    def test_in_domain_request_passes_all_phases(self):
+        policy_path = self._write(DOMAIN_ROOT_POLICY)
+        records = []
+        code, report = self._run_cli(
+            self._base_argv()
+            + [
+                "--capability-policy",
+                str(policy_path),
+                "--capability-wizard",
+                "gandalf",
+                "--capability-tool",
+                "static_scan",
+                "--capability-resource",
+                "octocat/Hello-World",
+            ],
+            records,
+        )
+        self.assertEqual(code, 0)
+        self.assertTrue(report["passed"])
+        self.assertEqual(len(report["phases"]), 9)
+        self.assertEqual(
+            report["evidence"]["capability_governance"],
+            {"active": True, "allow": True, "reasons": []},
+        )
+
+    def test_unknown_domain_widens_and_blocks(self):
+        # The resource matches the wizard grant's pattern, but its domain
+        # is not declared in the standing grants: the deny-only check
+        # widens and blocks before any phase.
+        document = json.loads(json.dumps(DOMAIN_ROOT_POLICY))
+        document["domain_root"]["grants"] = [
+            {"domain": "hello-world", "capabilities": ["static_scan"]}
+        ]
+        policy_path = self._write(document)
+        records = []
+        code, report = self._run_cli(
+            self._base_argv()
+            + [
+                "--capability-policy",
+                str(policy_path),
+                "--capability-wizard",
+                "gandalf",
+                "--capability-tool",
+                "static_scan",
+                "--capability-resource",
+                "octocat/Hello-World",
+            ],
+            records,
+        )
+        self.assertEqual(code, 1)
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["phases"], [])
+        self.assertEqual(records, [])
+        governance = report["evidence"]["capability_governance"]
+        self.assertTrue(governance["active"])
+        self.assertFalse(governance["allow"])
+        self.assertIn("widens", " ".join(governance["reasons"]))
+
+    def test_unknown_capability_widens_and_blocks(self):
+        # The domain is declared but the requested capability is not in
+        # its standing grant: widening, blocked fail closed.
+        document = json.loads(json.dumps(DOMAIN_ROOT_POLICY))
+        document["domain_root"]["grants"] = [
+            {"domain": "octocat", "capabilities": ["dependency_review"]}
+        ]
+        policy_path = self._write(document)
+        records = []
+        code, report = self._run_cli(
+            self._base_argv()
+            + [
+                "--capability-policy",
+                str(policy_path),
+                "--capability-wizard",
+                "gandalf",
+                "--capability-tool",
+                "static_scan",
+                "--capability-resource",
+                "octocat/Hello-World",
+            ],
+            records,
+        )
+        self.assertEqual(code, 1)
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["phases"], [])
+        self.assertEqual(records, [])
+        governance = report["evidence"]["capability_governance"]
+        self.assertTrue(governance["active"])
+        self.assertFalse(governance["allow"])
+        self.assertIn("widens", " ".join(governance["reasons"]))
+
+    def test_invalid_domain_root_is_fail_closed_usage_error(self):
+        # A ``..`` domain in the standing-grant block is rejected at load
+        # time: the documented exit-2 usage error, fail closed, before any
+        # phase or adapter runs.
+        document = json.loads(json.dumps(DOMAIN_ROOT_POLICY))
+        document["domain_root"]["grants"] = [
+            {"domain": "../etc", "capabilities": ["static_scan"]}
+        ]
+        policy_path = self._write(document)
+        stderr = io.StringIO()
+        with mock.patch.object(
+            self.cli, "default_adapters"
+        ) as factory, contextlib.redirect_stderr(stderr), self.assertRaises(
+            SystemExit
+        ) as ctx:
+            self.cli.main(
+                self._base_argv() + ["--capability-policy", str(policy_path)]
+            )
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("--capability-policy", stderr.getvalue())
+        self.assertIn("domain_root", stderr.getvalue())
+        factory.assert_not_called()
+
+    def test_help_text_mentions_the_domain_root_block(self):
+        # The --capability-policy help documents the optional
+        # domain_root standing-grant block (no new CLI flag).
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout), self.assertRaises(SystemExit):
+            self.cli.main(["--help"])
+        self.assertIn("domain_root", stdout.getvalue())
 
 
 class TestRunEvaluationGovernance(PolicyFileMixin, unittest.TestCase):

@@ -33,6 +33,8 @@ from typing import Any
 
 from istari.bombadil.domain_root import (
     DomainRoot,
+    DomainRootError,
+    StandingGrant,
     evaluate_grant_request,
 )
 
@@ -51,9 +53,11 @@ _GRANT_KEYS = frozenset(
     {"name", "risk", "read_only", "resource_pattern", "needs_approval"}
 )
 _POLICY_REQUIRED_KEYS = frozenset({"version", "wizards"})
-_POLICY_OPTIONAL_KEYS = frozenset({"approval_validator"})
+_POLICY_OPTIONAL_KEYS = frozenset({"approval_validator", "domain_root"})
 _POLICY_KEYS = _POLICY_REQUIRED_KEYS | _POLICY_OPTIONAL_KEYS
 _POLICY_VERSION = 1
+_DOMAIN_ROOT_KEYS = frozenset({"name", "grants"})
+_STANDING_GRANT_KEYS = frozenset({"domain", "capabilities"})
 
 
 class CapabilityPolicyError(ValueError):
@@ -168,14 +172,106 @@ def _validate_grant(entry: Any, wizard: str, index: int) -> Capability:
     )
 
 
+def _validate_domain_root(block: Any) -> DomainRoot:
+    """Validate the optional ``domain_root`` policy block.
+
+    The block declares the Bombadil standing grants — configuration the
+    agent cannot write, living outside the repository working tree. It is
+    an object with an optional ``name`` (string, default ``"bombadil"``)
+    and an optional ``grants`` list of ``{"domain": str,
+    "capabilities": [str, ...]}`` entries; an empty (or absent) grants
+    list is valid and denies everything (fail closed). Unknown keys, wrong
+    types, blank or non-string capabilities, duplicate domains and
+    invalid/absolute/``..`` domains raise :class:`CapabilityPolicyError`;
+    any :class:`DomainRootError` from the underlying construction is
+    mapped to it, so loading fails closed.
+    """
+    if not isinstance(block, dict):
+        raise CapabilityPolicyError(
+            "policy 'domain_root' must be an object, "
+            f"got {type(block).__name__}"
+        )
+    keys = frozenset(block)
+    unknown = sorted(keys - _DOMAIN_ROOT_KEYS)
+    if unknown:
+        raise CapabilityPolicyError(
+            f"policy 'domain_root': unknown keys {unknown}"
+        )
+    name = block.get("name", "bombadil")
+    if not isinstance(name, str) or not name.strip():
+        raise CapabilityPolicyError(
+            "policy 'domain_root': name must be a non-empty string, "
+            f"got {type(name).__name__}"
+        )
+    entries = block.get("grants", [])
+    if not isinstance(entries, list):
+        raise CapabilityPolicyError(
+            "policy 'domain_root': grants must be a list, "
+            f"got {type(entries).__name__}"
+        )
+    grants: list[StandingGrant] = []
+    seen_domains: set[str] = set()
+    for index, entry in enumerate(entries):
+        where = f"policy 'domain_root' grant #{index}"
+        if not isinstance(entry, dict):
+            raise CapabilityPolicyError(f"{where} must be an object")
+        entry_keys = frozenset(entry)
+        if entry_keys != _STANDING_GRANT_KEYS:
+            unknown_keys = sorted(entry_keys - _STANDING_GRANT_KEYS)
+            missing_keys = sorted(_STANDING_GRANT_KEYS - entry_keys)
+            detail = []
+            if unknown_keys:
+                detail.append(f"unknown keys {unknown_keys}")
+            if missing_keys:
+                detail.append(f"missing keys {missing_keys}")
+            raise CapabilityPolicyError(f"{where}: {'; '.join(detail)}")
+        domain = entry["domain"]
+        if not isinstance(domain, str) or not domain.strip():
+            raise CapabilityPolicyError(
+                f"{where}: domain must be a non-empty string, "
+                f"got {type(domain).__name__}"
+            )
+        capabilities = entry["capabilities"]
+        if not isinstance(capabilities, list):
+            raise CapabilityPolicyError(
+                f"{where}: capabilities must be a list, "
+                f"got {type(capabilities).__name__}"
+            )
+        for capability in capabilities:
+            if not isinstance(capability, str) or not capability.strip():
+                raise CapabilityPolicyError(
+                    f"{where}: capabilities entries must be non-empty strings"
+                )
+        if domain in seen_domains:
+            raise CapabilityPolicyError(
+                f"{where}: duplicate standing grant domain {domain!r}"
+            )
+        seen_domains.add(domain)
+        try:
+            grants.append(
+                StandingGrant(domain=domain, capabilities=tuple(capabilities))
+            )
+        except DomainRootError as exc:
+            # Absolute domains, '..' segments and duplicate capabilities
+            # are rejected by the root's own validation; map fail closed.
+            raise CapabilityPolicyError(f"{where}: {exc}") from exc
+    try:
+        return DomainRoot(name=name, grants=tuple(grants))
+    except DomainRootError as exc:
+        raise CapabilityPolicyError(
+            f"invalid policy 'domain_root': {exc}"
+        ) from exc
+
+
 def _validate_policy_document(
     document: Any,
-) -> tuple[dict[str, tuple[Capability, ...]], bool]:
+) -> tuple[dict[str, tuple[Capability, ...]], bool, DomainRoot | None]:
     """Validate the policy document.
 
-    Returns the per-wizard grants and whether the document declares
-    ``approval_validator: true``, meaning the operator must bind a
-    validator callable at load time.
+    Returns the per-wizard grants, whether the document declares
+    ``approval_validator: true`` (meaning the operator must bind a
+    validator callable at load time), and the optional ``domain_root``
+    standing-grant root (``None`` when the document omits the block).
     """
     if not isinstance(document, dict):
         raise CapabilityPolicyError("policy document must be a JSON object")
@@ -225,7 +321,10 @@ def _validate_policy_document(
             seen.add(grant.name)
             grants.append(grant)
         result[wizard] = tuple(grants)
-    return result, requires_validator
+    domain_root = None
+    if "domain_root" in document:
+        domain_root = _validate_domain_root(document["domain_root"])
+    return result, requires_validator, domain_root
 
 
 def load_policy(
@@ -246,6 +345,14 @@ def load_policy(
     against the exact action. A policy document declaring
     ``"approval_validator": true`` requires one to be bound here; loading
     without it raises :class:`CapabilityPolicyError`.
+
+    A policy document may declare the optional ``domain_root`` block: the
+    Bombadil standing grants (an object with an optional ``name``, default
+    ``"bombadil"``, and a ``grants`` list of ``{"domain": str,
+    "capabilities": [str, ...]}`` entries). The block activates the
+    deny-only standing-grant check on the loaded policy; it can only ADD
+    blocking and never widens grants. An empty grants list denies
+    everything. Any deviation raises :class:`CapabilityPolicyError`.
 
     The schema is validated strictly; any deviation raises
     :class:`CapabilityPolicyError`.
@@ -285,13 +392,17 @@ def load_policy(
         raise CapabilityPolicyError(f"invalid policy JSON: {exc}") from exc
     if approval_validator is not None and not callable(approval_validator):
         raise CapabilityPolicyError("approval_validator must be callable")
-    grants, requires_validator = _validate_policy_document(document)
+    grants, requires_validator, domain_root = _validate_policy_document(document)
     if requires_validator and approval_validator is None:
         raise CapabilityPolicyError(
             "policy declares 'approval_validator': true but no validator was "
             "bound at load time; refusing to load (fail closed)"
         )
-    return CapabilityPolicy(grants, approval_validator=approval_validator)
+    return CapabilityPolicy(
+        grants,
+        approval_validator=approval_validator,
+        domain_root=domain_root,
+    )
 
 
 def narrow(
