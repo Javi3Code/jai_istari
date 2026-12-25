@@ -1,7 +1,9 @@
 """Operator CLI entry point: ``python3 -m istari.radagast``.
 
 Additive dispatch: the ``watch`` subcommand keeps its original parser and
-behaviour (:mod:`istari.radagast.watch`); the ``run-scheduled`` and
+behaviour (:mod:`istari.radagast.watch`), plus the opt-in ``--local-audit``
+flag that appends advisory-only read-only local observer and local defense
+audit records after the watch gates pass; the ``run-scheduled`` and
 ``emit-launchd`` subcommands of the interval scheduler
 (:mod:`istari.radagast.scheduler`) and the ``daemon`` subcommand of the
 resident daemon (:mod:`istari.radagast.daemon`) are dispatched here. The

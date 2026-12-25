@@ -23,6 +23,16 @@ Contract (S5):
 The single-instance lock is created atomically (``O_CREAT | O_EXCL``) and
 always released on exit. Declared signal paths are read-only: the watch
 never writes to any of them.
+
+Opt-in local audit (``--local-audit``): when the operator passes the flag,
+after the kill-switch and lock gates pass, the watch additionally collects
+the read-only local observer snapshots (:mod:`istari.radagast.observer`)
+and the read-only local defense checks
+(:mod:`istari.radagast.local_audit`) and appends their advisory-only
+Markdown records to the same operator-supplied evidence file. The audit
+never blocks the pass (every command fails closed with a durable "not
+observed" note), never remediates and never auto-remediates; with the flag
+off the watch behaves exactly as before.
 """
 
 from __future__ import annotations
@@ -235,8 +245,19 @@ def run_watch(
     evidence_path: Path,
     lock_path: Path,
     kill_switch_path: Path,
+    local_audit: bool = False,
+    command_runner=None,
+    which=None,
 ) -> int:
-    """Run one watch pass and return the process exit code."""
+    """Run one watch pass and return the process exit code.
+
+    ``local_audit`` opts into the read-only local observer and defense
+    audit: the audit runs only after the kill-switch and lock gates pass
+    and never changes the pass outcome (advisory-only, fail closed).
+    ``command_runner`` and ``which`` are injectable seams for tests; the
+    modules are imported lazily so a pass with the flag off never loads
+    them.
+    """
     # Kill switch first: present → refuse before anything is created.
     if os.path.lexists(str(kill_switch_path)):
         sys.stderr.write(KILL_SWITCH_REFUSAL + "\n")
@@ -262,6 +283,29 @@ def run_watch(
             )
         record = build_watch_record(entries, plan_path=plan_path)
         append_record(evidence_path, record)
+        if local_audit:
+            # Opt-in advisory audit: runs only after both gates passed and
+            # the primary record was appended, while the lock is still
+            # held. Never blocks the pass, never remediates: any audit
+            # failure is reported and the pass stays ok.
+            from istari.radagast import local_audit as _local_audit
+            from istari.radagast import observer as _observer
+
+            try:
+                observations = _observer.collect_observations(
+                    runner=command_runner, which=which
+                )
+                findings = _local_audit.collect_findings(
+                    runner=command_runner, which=which
+                )
+                audit_record = (
+                    _observer.render_observer_markdown(observations)
+                    + "\n"
+                    + _local_audit.render_audit_markdown(findings)
+                )
+                append_record(evidence_path, audit_record)
+            except Exception as exc:  # Advisory-only: never block the pass.
+                sys.stderr.write(f"local audit skipped: {exc}\n")
     except WatchError as exc:
         sys.stderr.write(f"watch refused: {exc}\n")
         return EXIT_REFUSED_INPUT
@@ -309,6 +353,16 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
         help="File whose presence refuses the watch before anything runs.",
     )
+    watch.add_argument(
+        "--local-audit",
+        action="store_true",
+        help=(
+            "Opt-in: after the kill-switch and lock gates pass, append "
+            "advisory-only read-only local observer and local defense "
+            "audit records to the evidence file. Never blocks the pass, "
+            "never remediates."
+        ),
+    )
     return parser
 
 
@@ -321,6 +375,7 @@ def main(argv: list[str] | None = None) -> int:
             evidence_path=Path(args.evidence),
             lock_path=Path(args.lock),
             kill_switch_path=Path(args.kill_switch),
+            local_audit=args.local_audit,
         )
     parser.error(f"unknown command: {args.command}")
     raise SystemExit(EXIT_REFUSED_ARGS)  # Unreachable: parser.error exits 2.
