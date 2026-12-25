@@ -74,7 +74,16 @@ status_vocabulary:
     (a missing or unavailable tool is reported as unavailable, never
     silently passed); cosign bundle checks are structural only —
     cryptographic signature verification requires an operator-granted
-    verifier invocation
+    verifier invocation. Integrated into phase 9 of the nine-phase
+    acquisition flow as an opt-in, fail-closed check
+    (`harness/deterministic/adapters.py`: `_phase9_provenance`,
+    `ProvenancePhaseAdapters`, `default_adapters(provenance=...)`; tests
+    `harness/deterministic/tests/test_provenance_phase9.py`): with no
+    provenance config phase 9 is unchanged; when configured, a denied or
+    unavailable check fails phase 9 closed (skip is never clean); the
+    istari import is function-local; structural cosign recognition is not
+    cryptographic signature verification; the CLI does not yet expose a
+    provenance flag
   - planned: gVisor default with Firecracker/Kata escalation, cosign offline
     signature verification, SLSA, Syft SBOM, SPDX SBOM, OSV-Scanner
     `--offline`, GUAC; GRYPE offline and SLSA v1.2 details unconfirmed

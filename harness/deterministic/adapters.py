@@ -49,6 +49,7 @@ except ImportError:  # pragma: no cover - Python < 3.11 only
 import urllib.parse
 import urllib.request
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
@@ -3366,8 +3367,163 @@ def adapter_run_tests(ctx: PipelineContext) -> PhaseResult:
 # Phase 9: verify all evidence and return the final verdict
 # ---------------------------------------------------------------------------
 
+# W2/T2.2: phase-9 provenance verification is opt-in per evaluation. The
+# structured record always carries one of these statuses; only
+# ``verified`` may let phase 9 pass, so a denied or unavailable check is
+# never presented as a clean skip.
+PROVENANCE_STATUS_VERIFIED = "verified"
+PROVENANCE_STATUS_DENIED = "denied"
+PROVENANCE_STATUS_UNAVAILABLE = "unavailable"
 
-def adapter_verify_outputs(ctx: PipelineContext) -> PhaseResult:
+
+def _phase9_provenance(config: Any, ctx: PipelineContext) -> dict[str, Any]:
+    """Fail-closed phase-9 provenance verification (W2/T2.2).
+
+    Verifies the acquired tree against the Saruman SBOM manifest through
+    ``istari.saruman.provenance``. The istari import is function-local
+    (the deterministic harness never imports istari at module level) AND
+    inside the fail-closed try (the established lazy-import pattern of
+    ``capability_governance`` and ``Pipeline._capability_governance``): a
+    missing or broken istari package degrades to an explicit
+    ``unavailable`` record, never an unhandled exception and never a pass.
+
+    ``config`` is a mapping carrying ``manifest_path`` (required),
+    optional ``root`` (defaults to the recorded download root),
+    ``attestation_path``, ``expected_sha256``, ``grants`` and
+    ``verifier_deadline_seconds``. With only a manifest the offline
+    ``verify_digests`` check runs; with an attestation path or verifier
+    grants the full deny-only ``verify_provenance`` composition runs, and
+    its record claims (``signature_verified``, ``slsa_level``) are
+    operator assertions carried by the config that default to the deny
+    side, so an unclaimed config is denied, never silently passed.
+    External verifiers execute only when the operator supplied
+    ``VerifierGrant`` objects in the config; this layer never installs,
+    downloads or auto-runs anything.
+
+    The returned record is JSON-safe and carries no secrets: only
+    statuses, reasons, mismatch paths and check results are recorded.
+    """
+    record: dict[str, Any] = {
+        "status": PROVENANCE_STATUS_UNAVAILABLE,
+        "reason": "provenance verification was not attempted",
+        "reasons": [],
+        "checks": {},
+    }
+    try:
+        from istari.saruman import provenance as _provenance
+    except ImportError as exc:
+        # The istari package is unavailable: clean fail-closed record.
+        record["reason"] = (
+            "istari.saruman.provenance is unavailable: "
+            f"{type(exc).__name__}: {exc}"
+        )
+        return record
+    except Exception as exc:  # noqa: BLE001 - a broken istari package
+        record["reason"] = (
+            "istari.saruman.provenance import failed: "
+            f"{type(exc).__name__}: {exc}"
+        )
+        return record
+
+    download = ctx.evidence.get("download") or {}
+    try:
+        if not isinstance(config, Mapping):
+            raise ValueError("provenance config must be a mapping")
+        manifest_path = config.get("manifest_path")
+        if not isinstance(manifest_path, (str, Path)) or not str(
+            manifest_path
+        ).strip():
+            raise ValueError(
+                "provenance config requires a non-empty manifest_path"
+            )
+        root = config.get("root")
+        if root is None:
+            root = download.get("root")
+        if root is None:
+            raise ValueError(
+                "provenance root is missing: supply config['root'] or a "
+                "download evidence root"
+            )
+        expected_sha256 = config.get("expected_sha256")
+        attestation_path = config.get("attestation_path")
+        grants = config.get("grants") or ()
+        verifier_deadline_seconds = config.get("verifier_deadline_seconds")
+    except Exception as exc:  # malformed config: denied, never skipped
+        record["status"] = PROVENANCE_STATUS_DENIED
+        record["reason"] = (
+            f"provenance config invalid: {type(exc).__name__}: {exc}"
+        )
+        return record
+
+    try:
+        if attestation_path is not None or grants:
+            # Full deny-only composition through verify_provenance. The
+            # record claims default to the deny side (signature
+            # unverified, SLSA level 0), so a config without explicit
+            # operator claims is denied, never silently passed.
+            artifact_sha256 = str(
+                expected_sha256
+                or download.get("tarball_sha256")
+                or ""
+            ).lower()
+            if not SHA256_RE.fullmatch(artifact_sha256):
+                raise ValueError(
+                    "expected_sha256 (or the recorded download "
+                    "tarball_sha256) must be exactly 64 lowercase hex "
+                    "characters for the provenance record"
+                )
+            provenance_record = _provenance.ProvenanceRecord(
+                artifact=_provenance.Artifact(
+                    name=str(ctx.candidate.repo),
+                    sha256=artifact_sha256,
+                    source=f"{ctx.candidate.owner}/{ctx.candidate.repo}",
+                ),
+                sbom_present=True,
+                signature_verified=config.get("signature_verified") is True,
+                slsa_level=config.get("slsa_level", 0),
+            )
+            result = _provenance.verify_provenance(
+                provenance_record,
+                root=root,
+                manifest_path=manifest_path,
+                attestation_path=attestation_path,
+                grants=grants,
+                verifier_deadline_seconds=verifier_deadline_seconds,
+            )
+        else:
+            # Offline digest verification only: the standard-library
+            # path, no external tool of any kind.
+            digest_result = _provenance.verify_digests(root, manifest_path)
+            result = {
+                "allowed": digest_result["allowed"],
+                "reasons": digest_result["reasons"],
+                "checks": {"digests": digest_result},
+            }
+    except Exception as exc:  # noqa: BLE001 - verification never crashes phase 9
+        record["status"] = PROVENANCE_STATUS_DENIED
+        record["reason"] = (
+            f"provenance verification failed: {type(exc).__name__}: {exc}"
+        )
+        return record
+
+    reasons = [str(reason) for reason in (result.get("reasons") or [])]
+    allowed = result.get("allowed") is True and not reasons
+    record["status"] = (
+        PROVENANCE_STATUS_VERIFIED if allowed else PROVENANCE_STATUS_DENIED
+    )
+    record["reasons"] = reasons
+    record["checks"] = result.get("checks") or {}
+    record["reason"] = (
+        "; ".join(reasons)
+        if reasons
+        else "all configured provenance checks passed"
+    )
+    return record
+
+
+def adapter_verify_outputs(
+    ctx: PipelineContext, provenance: Mapping | None = None
+) -> PhaseResult:
     evidence = ctx.evidence
     download = evidence.get("download") or {}
     inspect_evidence = evidence.get("inspect") or {}
@@ -3514,6 +3670,22 @@ def adapter_verify_outputs(ctx: PipelineContext) -> PhaseResult:
         }
     )
 
+    # W2/T2.2: opt-in provenance verification. With no provenance config
+    # the phase stays byte-identical to the pre-provenance behavior; when
+    # configured, a denied or unavailable provenance check fails phase 9
+    # closed (skip is never clean).
+    provenance_record = None
+    if provenance is not None:
+        provenance_record = _phase9_provenance(provenance, ctx)
+        checks.append(
+            {
+                "name": "provenance",
+                "ok": provenance_record["status"]
+                == PROVENANCE_STATUS_VERIFIED,
+                "detail": provenance_record["reason"],
+            }
+        )
+
     all_ok = all(check["ok"] for check in checks)
     verdict_label = "Evidence verified" if all_ok else "Evidence not verified"
     recorded_by_number = {
@@ -3547,6 +3719,8 @@ def adapter_verify_outputs(ctx: PipelineContext) -> PhaseResult:
         "commit": commit,
         "tarball_sha256": recorded_sha,
     }
+    if provenance_record is not None:
+        verdict["provenance"] = provenance_record
     return _result(9, all_ok, verdict)
 
 
@@ -3555,16 +3729,48 @@ def adapter_verify_outputs(ctx: PipelineContext) -> PhaseResult:
 # ---------------------------------------------------------------------------
 
 
-def default_adapters(gate_profile: str = DEFAULT_GATE_PROFILE) -> PhaseAdapters:
+@dataclass
+class ProvenancePhaseAdapters(PhaseAdapters):
+    """PhaseAdapters plus the optional phase-9 provenance config (W2/T2.2).
+
+    ``provenance`` is a mapping carrying ``manifest_path`` (required) and
+    optional ``root``, ``attestation_path``, ``expected_sha256``,
+    ``grants`` and ``verifier_deadline_seconds`` (plus, for the full
+    ``verify_provenance`` composition, the operator-asserted
+    ``signature_verified`` / ``slsa_level`` record claims). ``None`` — the
+    default — keeps phase 9 exactly as before: provenance verification is
+    opt-in per evaluation and every existing PhaseAdapters/Pipeline
+    behavior stays byte-identical when no provenance evidence is supplied.
+    """
+
+    provenance: Mapping | None = None
+
+
+def _bundle_verify_outputs(
+    bundle: ProvenancePhaseAdapters, ctx: PipelineContext
+) -> PhaseResult:
+    """Phase-9 entry point of a bundle: threads the bundle's provenance
+    field (read at call time, not a captured copy) into the real adapter."""
+    return adapter_verify_outputs(ctx, provenance=bundle.provenance)
+
+
+def default_adapters(
+    gate_profile: str = DEFAULT_GATE_PROFILE,
+    provenance: Mapping | None = None,
+) -> PhaseAdapters:
     """Builds the real adapter bundle with the selected gate profile (S4).
 
     ``gate_profile`` binds the phase-5 security gate profile; security-result
     evaluations use ``strict`` by default so an incomplete scan set can never
     be presented as a successful security validation. The gate library
     default (``evaluate_gate`` -> ``normal``) is unchanged.
+
+    ``provenance`` (W2/T2.2) is the optional phase-9 provenance
+    configuration threaded into :func:`adapter_verify_outputs` through the
+    bundle's ``provenance`` field; ``None`` keeps phase 9 unchanged.
     """
     profile = validate_gate_profile(gate_profile)
-    return PhaseAdapters(
+    bundle = ProvenancePhaseAdapters(
         search=adapter_search,
         verify=adapter_verify,
         download=adapter_download,
@@ -3576,4 +3782,7 @@ def default_adapters(gate_profile: str = DEFAULT_GATE_PROFILE) -> PhaseAdapters:
         build_sandbox=adapter_build_sandbox,
         run_tests=adapter_run_tests,
         verify_outputs=adapter_verify_outputs,
+        provenance=provenance,
     )
+    bundle.verify_outputs = functools.partial(_bundle_verify_outputs, bundle)
+    return bundle
