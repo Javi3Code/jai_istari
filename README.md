@@ -40,7 +40,7 @@ evidence-only expeditions with zero egress by default.
 | Bombadil | Sovereign root of the domain; deny-only standing-grant check (`DomainRoot`) composed into the capability policy (`istari/palantir/capabilities.py`), activatable from the operator JSON `--capability-policy` (`domain_root` block, outside the work tree), inert by default, never an allow/deny verdict | designed, inert by default |
 | Gandalf | The trust gate: deterministic security gate with strict/normal/exploratory profiles (deny-only), hardened scanners, SHA-256 integrity, advisory heuristics, local adversarial regression battery, local-tree gate CLI (`harness.gate.local_gate_cli`) | implemented |
 | Radagast | Monitoring: Level-1 sanitize-and-record flow; one-pass local watch with kill switch and lock; interval scheduler (`run-scheduled`/`emit-launchd`, plist printed never installed); resident daemon (`daemon`, explicit only, never auto-starts, never installs a service); opt-in read-only local observer and local defense audit (`--local-audit`, fail closed as "not observed", no remediation) | implemented |
-| Saruman | Acquisition and supply chain: nine-phase pipeline, adversarially validated sandbox, offline SHA-256 file-manifest SBOM and offline CycloneDX 1.5 component/dependency SBOM; offline provenance verification (SHA-256 manifest checks, structural attestation parsing, operator-granted external verifiers — structural cosign recognition is not cryptographic signature verification), integrated into phase 9 of the nine-phase pipeline as an opt-in, fail-closed check (skip is never clean; the CLI does not yet expose a provenance flag) | implemented; external provenance tooling integration planned |
+| Saruman | Acquisition and supply chain: nine-phase pipeline, adversarially validated sandbox, offline SHA-256 file-manifest SBOM, offline CycloneDX 1.5 component/dependency SBOM, and resolved-dependency SBOM via operator-granted Syft (`resolved-sbom`, advisory-only, skip is never clean); offline provenance verification (SHA-256 manifest checks, structural attestation parsing, operator-granted external verifiers — structural cosign recognition is not cryptographic signature verification), integrated into phase 9 of the nine-phase pipeline as an opt-in, fail-closed check (skip is never clean; the CLI does not yet expose a provenance flag) | implemented; external provenance tooling integration planned |
 | Blue Wizards | Exploratory research: evidence-only expedition runner, Level 1 advisory intake, dependency exposure checker (offline/operator advisory DB; skip is never clean), human-only alert digest and defensive-improvement proposals; zero egress by default, no auto-install/auto-update/auto-remediation | implemented; live expeditions beyond operator-granted domains planned |
 | palantir | Shared magic: sanitizer, provenance labels, capability-grant policy connected at both CLI entry points (`harness.deterministic`, `harness.flows.evaluate_repo`) | implemented; the optional JSON `domain_root` block activates the deny-only standing-grant check |
 | silmaril (abliterated LLM connector) | Gandalf reasoning support only | designed, disabled |
@@ -86,7 +86,7 @@ policy files itself.
 
 ## Isolation boundaries
 
-Four distinct isolation controls live in this repository. They are not
+Five distinct isolation controls live in this repository. They are not
 equivalent and must not be conflated:
 
 - **`LocalUnprivilegedBackend`** (`harness/isolation/backend.py`,
@@ -109,13 +109,24 @@ equivalent and must not be conflated:
   fail-closed. It requires a prebuilt `$JAI_SANDBOX_MCP_BIN` server binary
   plus the `msb` CLI; the server is never built or vendored in this
   repository, and without them the backend reports unavailable and never runs.
-- **`StubBackend`** (`harness/isolation/backend.py`) for `firecracker`,
-  `gvisor` and `runc` — designed deny-by-default stubs that always return
-  `unavailable` and never execute a spec.
+- **`OperatorVmBackend`** (`harness/isolation/vm_backend.py`,
+  `firecracker`, `gvisor`) — operator-granted VM isolation backends: the
+  operator supplies the runtime binary and runtime asset through env vars
+  (`JAI_FIRECRACKER_BIN`/`JAI_FIRECRACKER_RUNTIME`/`JAI_FIRECRACKER_CONFIG`,
+  `JAI_GVISOR_BIN`/`JAI_GVISOR_RUNTIME`/`JAI_GVISOR_CONFIG`); nothing is
+  vendored or auto-installed, and without the operator binaries the backends
+  report unavailable and never run. They are deny-by-default and fail-closed,
+  and the enforcing zero-egress marker appears only when the operator config
+  explicitly declares network isolation in the strictly validated schema.
+- **`StubBackend`** (`harness/isolation/backend.py`) for `runc` — designed
+  deny-by-default stub that always returns `unavailable` and never executes a
+  spec.
 
 These are distinct controls: the local backend's network posture is
 declarative, the Seatbelt sandbox is OS-enforced but Darwin-only, the MCP
-boundary depends on an external prebuilt binary, and the stubs enforce
+boundary depends on an external prebuilt binary, the VM backends depend on
+operator-granted binaries/config (their network enforcement is the operator's
+runtime config, never asserted by the adapter), and the `runc` stub enforces
 nothing.
 
 ## Quick start — run the Istari security agent
@@ -146,6 +157,9 @@ python3 -m istari.saruman verify <directory> --manifest <manifest.json>
 # Saruman: offline CycloneDX 1.5 component/dependency SBOM
 python3 -m istari.saruman cyclonedx <directory> -o <sbom.json>
 python3 -m istari.saruman cyclonedx-verify <directory> <sbom.json>
+
+# Saruman: resolved-dependency SBOM via operator-granted Syft (advisory-only; skip is never clean)
+python3 -m istari.saruman resolved-sbom --target <dir> --grant-json <grants.json> [--out <report.json>]
 
 # Blue Wizards: evidence-only expedition plan (inert without an operator-granted fetcher)
 python3 -m istari.blue plan --scope <scope.json>

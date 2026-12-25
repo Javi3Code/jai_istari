@@ -121,6 +121,37 @@ value (local or default rule match) ever appears in scanner findings, in the ser
 gate evidence, or in the gate decision, and that raw `Secret`/`Match` report fields are
 never carried into evidence.
 
+## Isolation backends (harness/isolation)
+
+Level-2 execution backends are registered by name in the fail-closed registry
+(`harness/isolation/registry.py`). They are distinct controls and must not be
+conflated:
+
+- `local-unprivileged` (default) — deny-by-default local backend
+  (`harness/isolation/backend.py`). `network=False` is declarative-only: the
+  stdlib cannot enforce network isolation, so this backend never claims
+  OS-enforced zero egress.
+- `jai-sandbox-mcp` — one isolated exec through the jai_sandbox MCP boundary
+  (`harness/isolation/mcp_backend.py`) with an empty allow-list (no egress);
+  it requires the external prebuilt `$JAI_SANDBOX_MCP_BIN` server binary plus
+  the `msb` CLI, and without them it reports unavailable and never runs.
+- `firecracker` / `gvisor` — operator-granted VM isolation backends
+  (`harness/isolation/vm_backend.py`, `OperatorVmBackend`): the operator
+  supplies the runtime binary and runtime asset through env vars
+  (`JAI_FIRECRACKER_BIN`/`JAI_FIRECRACKER_RUNTIME`/`JAI_FIRECRACKER_CONFIG`,
+  `JAI_GVISOR_BIN`/`JAI_GVISOR_RUNTIME`/`JAI_GVISOR_CONFIG`); nothing is
+  vendored or auto-installed. They are deny-by-default and fail-closed:
+  without the operator binaries they report unavailable and never execute, and
+  the enforcing zero-egress marker appears only when the operator-supplied
+  config explicitly declares network isolation in the strictly validated
+  schema — otherwise network enforcement depends on the operator's runtime
+  config and is not asserted by the adapter.
+- `runc` — deny-by-default stub that reports host availability and never
+  executes a spec.
+
+The macOS Seatbelt sandbox (`harness/deterministic/sandbox.py`) is a separate
+control: OS-enforced but Darwin-only.
+
 ## Runtime, runner and CLI
 
 - Stdlib-only Python 3. No third-party installs, no new dependencies.

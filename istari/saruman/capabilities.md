@@ -24,7 +24,9 @@ status_vocabulary:
   (`istari/saruman/cyclonedx.py`, operator CLI
   `python3 -m istari.saruman cyclonedx|cyclonedx-verify`), parsed offline
   from Python ecosystem manifests (`requirements.txt`, `pyproject.toml`);
-  SPDX remains not implemented
+  plus the resolved-dependency SBOM (`istari/saruman/resolved_sbom.py`,
+  operator CLI `python3 -m istari.saruman resolved-sbom`), built only
+  through operator-granted Syft verifiers; SPDX remains not implemented
 - denied_by_default: network beyond `api.github.com`/`codeload.github.com`
   HTTPS in acquisition phases; credentials; writes outside sandbox scratch;
   execution outside the disposable sandbox; auto-running install scripts,
@@ -84,8 +86,23 @@ status_vocabulary:
     istari import is function-local; structural cosign recognition is not
     cryptographic signature verification; the CLI does not yet expose a
     provenance flag
+  - implemented: resolved-dependency SBOM via operator-granted Syft
+    (`istari/saruman/resolved_sbom.py`, CLI
+    `python3 -m istari.saruman resolved-sbom --target <dir> --grant-json
+    <grants.json> [--out <path>]`,
+    `tests/test_istari_saruman_resolved_sbom.py`) — grants are strictly
+    parsed JSON argv lists (never shell strings) reusing the provenance
+    `VerifierGrant` validation; scanners run only through the fail-closed
+    `provenance.run_verifier` path and are never installed, downloaded or
+    auto-run; Syft JSON output is parsed into deterministic PEP 503-
+    normalized components and diffed against the declared CycloneDX
+    manifest (`missing_declared`, `undeclared_resolved`,
+    `version_mismatches`); advisory-only (`advisory_only: true`,
+    `escalation: "human"`, no auto-remediation); a missing/empty grant set
+    or an unverified resolved SBOM is `unavailable`/skipped with
+    `skip_is_not_clean=True` — never a clean pass
   - planned: gVisor default with Firecracker/Kata escalation, cosign offline
-    signature verification, SLSA, Syft SBOM, SPDX SBOM, OSV-Scanner
+    signature verification, SLSA, SPDX SBOM, OSV-Scanner
     `--offline`, GUAC; GRYPE offline and SLSA v1.2 details unconfirmed
 
 ## refs — code anchors
@@ -94,7 +111,10 @@ status_vocabulary:
 - `istari/saruman/cyclonedx.py` — the offline CycloneDX SBOM cited above.
 - `istari/saruman/provenance.py` — the implemented provenance verification
   cited above.
+- `istari/saruman/resolved_sbom.py` — the resolved-dependency SBOM cited
+  above.
 - `istari/saruman/__init__.py` — package entry.
 - Tests: `tests/test_istari_saruman_sbom.py`,
   `tests/test_istari_saruman_cyclonedx.py`,
-  `tests/test_istari_saruman_provenance.py`.
+  `tests/test_istari_saruman_provenance.py`,
+  `tests/test_istari_saruman_resolved_sbom.py`.

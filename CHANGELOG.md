@@ -41,6 +41,9 @@ a deny-by-default empty allow-list, a fail-closed result mapping, and an honest 
 - **Dependency exposure checker** — `istari/blue/exposure.py` answers "do we have this dependency?" against a local CycloneDX SBOM (Saruman) and an offline or operator-supplied advisory database (PEP 503 names); skip is never clean, no auto-install or auto-update.
 - **Human-only alert digest and defensive proposals** — `istari/blue/alert.py` builds a deterministic digest with stable evidence IDs and severity routing, and defensive-improvement task proposals carrying `Risk: item N` lines; owner approval is non-waivable and verdict authority stays with the Gandalf gate.
 - **Blue Wizards CLI subcommands** — `python3 -m istari.blue advisories|exposure|digest`: advisory-only evidence commands; a skipped or failed exposure check exits 5, never a clean 0.
+- **Operator-granted Firecracker/gVisor VM backends** — `OperatorVmBackend` (`harness/isolation/vm_backend.py`) replaces the firecracker/gvisor deny-by-default stubs: the operator supplies the runtime binary and runtime asset through env vars (`JAI_FIRECRACKER_BIN`/`RUNTIME`/`CONFIG`, `JAI_GVISOR_BIN`/`RUNTIME`/`CONFIG`); nothing is vendored or auto-installed, missing binaries fail closed as unavailable, and the enforcing zero-egress marker appears only when the operator config strictly declares network isolation.
+- **Resolved-dependency SBOM** — `istari/saruman/resolved_sbom.py` builds a resolved dependency SBOM through operator-granted Syft grants only (fail-closed `provenance.run_verifier` path, deterministic PEP 503-normalized components) and diffs it against the declared CycloneDX manifest; advisory-only, escalation human, and a skipped or unverified resolved SBOM is never a clean pass.
+- **Resolved-SBOM CLI** — `python3 -m istari.saruman resolved-sbom --target <dir> --grant-json <grants.json> [--out <path>]` runs the operator-granted scanners and emits the resolved-vs-declared report; it never installs anything.
 
 ### Changed
 
@@ -60,6 +63,7 @@ a deny-by-default empty allow-list, a fail-closed result mapping, and an honest 
 - **Phase-9 provenance coverage** — 12 tests cover the opt-in provenance check through the public adapter interface (`harness/deterministic/tests/test_provenance_phase9.py`).
 - **W3 trust, gate-CLI and observer coverage** — 37 + 22 + 23 tests cover the hybrid trust evaluation (`tests/test_istari_palantir_trust.py`), the local-tree gate CLI (`tests/test_local_gate_cli.py`) and the read-only observer with local defense audit (`tests/test_istari_radagast_observer.py`).
 - **W4 Blue Wizards coverage** — 40 + 20 + 39 + 33 tests cover the advisory intake (`tests/test_istari_blue_advisory.py`), the dependency exposure checker (`tests/test_istari_blue_exposure.py`), the alert digest and defensive proposals (`tests/test_istari_blue_alert.py`) and the CLI subcommands (`tests/test_istari_blue_cli.py`).
+- **W5 VM backend and resolved-SBOM coverage** — 38 tests cover the operator-granted Firecracker/gVisor VM backends (`tests/test_istari_isolation_vm_backend.py`) and 44 tests cover the resolved-dependency SBOM and its CLI (`tests/test_istari_saruman_resolved_sbom.py`).
 
 ---
 

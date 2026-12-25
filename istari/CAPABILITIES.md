@@ -87,6 +87,15 @@ Mapping notes (mapping only — never new sections):
   CLI `python3 -m istari.blue advisories|exposure|digest`) are implemented
   Blue Wizards components documented in `istari/blue/capabilities.md`; they
   add no canon section and no new status.
+- `istari/saruman/resolved_sbom.py` — the resolved-dependency SBOM
+  (`build_resolved_sbom`, `compare_with_declared`, CLI
+  `python3 -m istari.saruman resolved-sbom --target <dir> --grant-json
+  <grants.json>`) is a Saruman component documented in
+  `istari/saruman/capabilities.md`: it resolves the dependency graph through
+  operator-granted Syft verifiers only (fail-closed `provenance.run_verifier`
+  path, PEP 503-normalized components, declared-vs-resolved diff), is
+  advisory-only with human escalation, and a skipped or unverified resolved
+  SBOM is never a clean pass; it adds no canon section and no new status.
 
 ## Isolation backends (harness/isolation) — not wizard roles
 
@@ -126,9 +135,28 @@ the host supports it (`describe()` reports host support, pure detection).
   server-side from the `allow` list only, and this backend always sends an
   empty allow-list (no egress); a client-supplied policy is never sent.
   Integration tests skip cleanly when the binary or `msb` is absent.
-- `firecracker` / `gvisor` / `runc` — designed: deny-by-default stubs that
-  report host availability and never execute a spec (no real integration
-  ships in this repository).
+- `firecracker` / `gvisor` — implemented: operator-granted VM isolation
+  backends (`harness/isolation/vm_backend.py`, `OperatorVmBackend`, tests
+  `tests/test_istari_isolation_vm_backend.py`). The operator supplies the
+  isolation runtime binary and the required runtime asset through env vars
+  (`JAI_FIRECRACKER_BIN`/`JAI_FIRECRACKER_RUNTIME`/`JAI_FIRECRACKER_CONFIG`
+  and `JAI_GVISOR_BIN`/`JAI_GVISOR_RUNTIME`/`JAI_GVISOR_CONFIG`, absolute
+  paths); nothing is vendored, downloaded or auto-installed. `describe()` is
+  pure detection and reports availability honestly: without the operator
+  binaries the backend reports unavailable and never executes. `run()` is
+  deny-by-default and fail-closed: an ungranted spec, empty argv, invalid
+  timeout, `network=True`, resource limits, `cwd` or `env` is denied; a
+  missing binary or runtime asset is unavailable; a timeout, an `OSError`, a
+  non-zero exit or oversized output is never ok. The enforcing network marker
+  appears only when the operator-supplied config explicitly declares network
+  isolation in the strictly validated zero-egress schema
+  (`{"network_isolation": {"egress": "deny", "allow_list": []}}`); otherwise
+  the network claim states that enforcement depends on the operator's runtime
+  config and is not asserted by this adapter. No live host proof on this
+  machine: no operator runtime binaries are present, so the backends report
+  unavailable here.
+- `runc` — designed: deny-by-default stub that reports host availability and
+  never executes a spec (no real integration ships in this repository).
 
 `resolve_enforcing_backend()` (`harness/isolation/registry.py`) is the
 explicit fail-closed routing helper for callers that require OS-enforced
