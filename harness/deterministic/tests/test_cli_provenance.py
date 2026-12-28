@@ -280,22 +280,20 @@ class ProvenanceCliChecksMixin:
         # check is never silently skipped, nothing runs, nothing prints.
         for empty in ("", "   "):
             with self.subTest(empty=empty):
-                self.captured = None
                 stdout = io.StringIO()
                 stderr = io.StringIO()
-                with self.assertRaises(SystemExit) as ctx:
-                    with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(
-                        stderr
-                    ):
-                        self._module.main(
-                            self._base_argv()
-                            + ["--provenance-manifest", empty]
-                        )
+                with (
+                    mock.patch.object(self._module, "Pipeline") as pipeline,
+                    contextlib.redirect_stdout(stdout),
+                    contextlib.redirect_stderr(stderr),
+                    self.assertRaises(SystemExit) as ctx,
+                ):
+                    self._module.main(self._base_argv() + ["--provenance-manifest", empty])
                 self.assertEqual(ctx.exception.code, 2)
                 self.assertIn("--provenance-manifest", stderr.getvalue())
                 self.assertNotIn("Traceback", stderr.getvalue())
                 self.assertEqual(stdout.getvalue(), "")
-                self.assertIsNone(self.captured)
+                pipeline.assert_not_called()
 
     def test_help_documents_provenance_manifest(self):
         stdout = io.StringIO()

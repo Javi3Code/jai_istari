@@ -1096,7 +1096,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Optional path to write the Markdown evidence (exit 2 if the "
-            "write fails)"
+            "write fails; any report already written is identified on stderr)"
         ),
     )
     parser.add_argument(
@@ -1259,8 +1259,9 @@ def main(argv: list[str] | None = None) -> int:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(markdown, encoding="utf-8")
         except (OSError, UnicodeEncodeError) as exc:
+            saved = f"; report already written to {args.report}" if args.report else ""
             print(
-                f"error: could not write evidence to {path}: {exc}",
+                f"error: could not write evidence to {path}: {exc}{saved}",
                 file=sys.stderr,
             )
             return 2

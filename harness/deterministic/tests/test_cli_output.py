@@ -118,33 +118,22 @@ class TestDeterministicCliOutput(OutputBoundaryMixin, unittest.TestCase):
     def test_report_write_failure_covers_encoding_errors(self):
         # An encoding failure while writing the report is the same
         # documented exit-2 boundary, never a traceback.
-        class FakePipeline:
-            def __init__(self, adapters):
-                self.adapters = adapters
-
-            def run(self, candidate, workdir=None, capability_policy=None,
-                    capability_request=None):
-                return fake_result(True)
-
         report_path = self.base / "report.json"
-        stdout = io.StringIO()
-        stderr = io.StringIO()
         with mock.patch.object(
-            self.cli, "default_adapters", return_value=None
-        ), mock.patch.object(self.cli, "Pipeline", FakePipeline), mock.patch.object(
             Path,
             "write_text",
             side_effect=UnicodeEncodeError(
                 "utf-8", "\ud800", 0, 1, "surrogates not allowed"
             ),
-        ), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-            code = self.cli.main(
+        ):
+            code, stdout, stderr = self._run(
                 self._base_argv() + ["--report", str(report_path)]
             )
         self.assertEqual(code, 2)
-        self.assertIn("report", stderr.getvalue())
-        self.assertNotIn("Traceback", stderr.getvalue())
-        self.assertEqual(stdout.getvalue(), "")
+        self.assertIn("report", stderr)
+        self.assertNotIn("Traceback", stderr)
+        self.assertEqual(stdout, "")
+        self.assertFalse(report_path.exists())
 
     def test_successful_report_write_regression(self):
         # Successful output is preserved: exit 0, the report file matches
@@ -221,6 +210,20 @@ class TestEvaluateRepoCliOutput(OutputBoundaryMixin, unittest.TestCase):
         self.assertEqual(stdout, "")
         self.assertEqual(blocker.read_text(encoding="utf-8"), "not a directory")
         self.assertFalse((self.base / "blocker" / "nested").exists())
+
+    def test_evidence_failure_identifies_the_report_already_written(self):
+        report = self.base / "report.json"
+        evidence, blocker = self.blocked_path("evidence.md")
+        code, stdout, stderr = self._run(
+            self._base_argv() + ["--report", str(report), "--evidence", str(evidence)]
+        )
+        self.assertEqual((code, stdout), (2, ""))
+        self.assertEqual(len(stderr.splitlines()), 1)
+        self.assertTrue(stderr.startswith(f"error: could not write evidence to {evidence}: "))
+        self.assertTrue(stderr.endswith(f"; report already written to {report}\n"), stderr)
+        self.assertTrue(json.loads(report.read_text(encoding="utf-8"))["passed"])
+        self.assertEqual(blocker.read_text(encoding="utf-8"), "not a directory")
+        self.assertFalse(evidence.exists())
 
     def test_successful_report_and_evidence_regression(self):
         # Successful output is preserved: exit 0, both artifacts written,

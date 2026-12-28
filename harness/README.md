@@ -170,9 +170,10 @@ control: OS-enforced but Darwin-only.
   [--evidence PATH] [--title TITLE] [--provenance-manifest PATH]` — JSON
   report to stdout plus optional durable report/evidence files; exit 0 only
   when all nine phases pass, 1 when the pipeline failed, 2 for a usage error
-  or when a `--report`/`--evidence` output cannot be written (one concise
-  stderr line, never a traceback). `--provenance-manifest PATH` behaves as
-  above.
+  or when writing `--report` or `--evidence` fails. If the report was
+  written before the evidence failed, the error on stderr identifies the
+  saved report. Stdout stays empty on write failure. The optional
+  `--provenance-manifest PATH` behaves as above.
 - CLI: `python3 -m harness.flows.sanitize_evidence --source LABEL (--text TEXT |
   --text-file PATH) [--documented TEXT] [--verified TEXT] [--inferred TEXT]
   [--title TITLE] [--output PATH]` — Level-1 sanitize-and-record; no fetching,
