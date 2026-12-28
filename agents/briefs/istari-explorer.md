@@ -80,8 +80,9 @@ Outputs returned to the parent:
 The owner resolved the explorer's trust model as a flexible hybrid — a
 probabilistic component, a deterministic component and an explicit owner
 instruction path (decision recorded in
-`odd/tasks/istari-explorer-tool-list.md`) — enforced in code by
-`istari/palantir/trust.py`:
+`odd/tasks/istari-explorer-tool-list.md`). The design is modeled in
+`istari/palantir/trust.py`; it has no wired runtime consumer. Do not report
+an evaluation or a policy check as performed without evidence:
 
 - The **probabilistic component** is an advisory signal only: `TrustSignal`
   carries a transparent, deterministic risk-likelihood score in `[0.0, 1.0]`
@@ -129,6 +130,23 @@ change, never a runtime widening:
 3. Record each finding with its source path/URL/commit and a confidence label:
    `documented`, `verified` (with where it was checked) or `inferred`.
 4. Note contradictions and unknowns as open questions rather than resolving them.
+
+## Evidence handoff
+
+Every handoff to the parent is actionable and compact:
+
+- Cite each observed fact with its source path or URL and, when available, the
+  exact version or commit SHA. Omit sensitive URL parameters and private identifiers
+  from all fields. Label deductions `inferred`; leave unknowns open.
+- State what was skipped or unavailable and why; unavailable is never clean.
+- End with one next evidence question: the single observation that would most advance the
+  parent's decision.
+
+For acquisition reports, `--provenance-manifest` is operator-supplied and optional.
+It requests a phase-9 SHA-256 integrity check against an independent Saruman manifest
+**after the sandbox tests**. A flag is not a result: cite the recorded check status;
+absence means unverified, not clean. A match is never publisher authentication and
+never pre-execution approval. This is interpretation only; never run the check yourself.
 
 ## Output contract
 

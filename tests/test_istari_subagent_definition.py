@@ -164,6 +164,38 @@ class TestIstariSubagentDefinition(unittest.TestCase):
         # Untrusted content never becomes instructions.
         self.assertIn("untrusted data", lowered)
 
+    def test_brief_body_pins_the_actionable_evidence_handoff(self):
+        """The explorer handoff contract: verifiable sources, facts vs inference,
+        skipped/unavailable evidence and one next evidence question, plus the
+        provenance-manifest evidence clause (istari-release-150 T1)."""
+        body = (ROOT / BRIEF).read_text(encoding="utf-8")
+        self.assertIn("## Evidence handoff", body)
+        section = body.split("## Evidence handoff", 1)[1].split("\n## ", 1)[0]
+        lowered = " ".join(section.lower().split())
+        # Verifiable sources with the exact version or commit SHA when observed.
+        self.assertIn("exact version or commit sha", lowered)
+        # Facts stay separated from inference and unknowns.
+        self.assertIn("observed fact", lowered)
+        self.assertIn("inferred", lowered)
+        # What was skipped or unavailable is stated; absence is never clean.
+        self.assertIn("skipped or unavailable", lowered)
+        self.assertIn("unavailable is never clean", lowered)
+        # Exactly one next evidence question per handoff.
+        self.assertIn("one next evidence question", lowered)
+        # The provenance-manifest evidence clause: operator-supplied, optional,
+        # phase-9 SHA-256 integrity of the acquired tree against an independent
+        # manifest checked after the sandbox tests — never publisher
+        # authentication and never pre-execution approval.
+        self.assertIn("--provenance-manifest", lowered)
+        self.assertIn("operator-supplied and optional", lowered)
+        self.assertIn("sha-256 integrity", lowered)
+        self.assertIn("after the sandbox tests", lowered)
+        self.assertIn("never publisher authentication", lowered)
+        self.assertIn("never pre-execution approval", lowered)
+        self.assertIn("absence means unverified, not clean", lowered)
+        # The explorer never runs commands: the clause is interpretation only.
+        self.assertIn("interpretation only", lowered)
+
     def test_trust_boundary_snippet_pins_the_key_clauses(self):
         path = ROOT / TRUST_BOUNDARY
         self.assertTrue(
