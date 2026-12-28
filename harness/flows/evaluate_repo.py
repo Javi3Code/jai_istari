@@ -17,8 +17,13 @@ CLI:
         --capability-tool TOOL [--capability-resource RESOURCE] \
         [--capability-approval-token TOKEN]]
 
-Exit code 0 only when all nine phases pass. The evidence title defaults to a
-neutral title derived from the candidate (owner/repo + pinned commit).
+Exit code 0 only when all nine phases pass; 1 when the pipeline failed; 2
+for a usage error or when a --report/--evidence output cannot be written
+(mkdir or write OSError / encoding failure): one concise action-specific
+stderr line, never a traceback, and the JSON report is then not printed to
+stdout — a failed output is never presented as a successful one. The
+evidence title defaults to a neutral title derived from the candidate
+(owner/repo + pinned commit).
 
 Capability governance (S1/S5): the optional capability policy is supplied
 only through the explicit --capability-policy argument, which must point at
@@ -1065,10 +1070,20 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
-        "--report", default=None, help="Optional path to write the JSON report"
+        "--report",
+        default=None,
+        help=(
+            "Optional path to write the JSON report (exit 2 if the write "
+            "fails)"
+        ),
     )
     parser.add_argument(
-        "--evidence", default=None, help="Optional path to write the Markdown evidence"
+        "--evidence",
+        default=None,
+        help=(
+            "Optional path to write the Markdown evidence (exit 2 if the "
+            "write fails)"
+        ),
     )
     parser.add_argument(
         "--title",
@@ -1175,8 +1190,15 @@ def main(argv: list[str] | None = None) -> int:
     text = json.dumps(report, indent=2, sort_keys=True)
     if args.report:
         path = Path(args.report)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text + "\n", encoding="utf-8")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text + "\n", encoding="utf-8")
+        except (OSError, UnicodeEncodeError) as exc:
+            print(
+                f"error: could not write report to {path}: {exc}",
+                file=sys.stderr,
+            )
+            return 2
     if args.evidence:
         versions = probe_scanner_versions()
         markdown = render_evidence(
@@ -1188,8 +1210,15 @@ def main(argv: list[str] | None = None) -> int:
             untrusted_quotes=untrusted_quotes,
         )
         path = Path(args.evidence)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(markdown, encoding="utf-8")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(markdown, encoding="utf-8")
+        except (OSError, UnicodeEncodeError) as exc:
+            print(
+                f"error: could not write evidence to {path}: {exc}",
+                file=sys.stderr,
+            )
+            return 2
     print(text)
     return 0 if result.passed else 1
 

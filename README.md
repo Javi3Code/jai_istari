@@ -57,10 +57,11 @@ Operator entry points (stdlib-only Python 3, no installs):
 ```bash
 # Radagast: one-pass local watch (add --local-audit for the opt-in read-only defense audit)
 python3 -m istari.radagast watch --plan <plan.json> --evidence <file.md> --lock <lock-file> --kill-switch <file> [--local-audit]
-# Radagast: interval scheduler (plist printed, never installed) and resident daemon (explicit only)
+# Radagast: interval scheduler (plist printed, never installed) and resident daemon
+# (explicit only; --plan/--evidence/--lock/--kill-switch/--interval are all required)
 python3 -m istari.radagast run-scheduled --interval <seconds> --paths <signal-path>
 python3 -m istari.radagast emit-launchd --interval <seconds> --paths <signal-path>
-python3 -m istari.radagast daemon
+python3 -m istari.radagast daemon --plan <plan.json> --evidence <evidence.md> --lock <lock-file> --kill-switch <kill-switch-file> --interval <seconds>
 # Gandalf: local-tree security gate (read-only; a skipped scanner is never a clean pass)
 python3 -m harness.gate.local_gate_cli <dir> [--profile strict|normal|exploratory]
 # Saruman: offline SBOMs (SHA-256 manifest, CycloneDX 1.5, resolved via operator-granted Syft)
@@ -69,16 +70,29 @@ python3 -m istari.saruman verify <directory> --manifest <manifest.json>
 python3 -m istari.saruman cyclonedx <directory> -o <sbom.json>
 python3 -m istari.saruman cyclonedx-verify <directory> <sbom.json>
 python3 -m istari.saruman resolved-sbom --target <dir> --grant-json <grants.json> [--out <report.json>]
-# Saruman: nine-phase deterministic pipeline (gate profile is operator-selectable)
-python3 -m harness.deterministic --owner OWNER --repo REPO --commit SHA --gate-profile strict
+# Saruman: nine-phase deterministic pipeline (--gate-profile is optional; defaults to strict)
+python3 -m harness.deterministic --owner OWNER --repo REPO --commit SHA
 # Blue Wizards: evidence-only plan, advisory intake, exposure check, alert digest
+# (advisories --out writes the collected record; exposure --db is the offline
+# advisory database it checks against — an input, not the collected record;
+# digest consumes the collected record and the exposure record)
 python3 -m istari.blue plan --scope <scope.json>
-python3 -m istari.blue advisories --sources <sources.json> [--grant-domains host1,host2]
-python3 -m istari.blue exposure --target <dir> --db <advisories.json>
+python3 -m istari.blue advisories --sources <sources.json> [--grant-domains host1,host2] [--out <collect.json>]
+python3 -m istari.blue exposure --target <dir> --db <advisory-db.json> [--out <exposure.json>]
 python3 -m istari.blue digest --advisories <collect.json> --exposure <exposure.json> [--proposals <path>]
 ```
 
-The phase-5 gate profile is operator-selectable with `--gate-profile {strict,normal,exploratory}` (also on `python3 -m harness.flows.evaluate_repo`). The default is `strict`: an incomplete scan set blocks, so an incomplete evaluation can never be presented as a successful security validation. A repository without tests is reported as `NOT APPLICABLE` (phase 8) and never as verified test execution.
+The standalone local gate uses `--profile` and defaults to `normal`. The acquisition pipeline uses a different default.
+
+The phase-5 gate profile is operator-selectable with `--gate-profile {strict,normal,exploratory}` on both acquisition CLIs (`python3 -m harness.deterministic` and `python3 -m harness.flows.evaluate_repo`). The flag is optional; when omitted, both default to `strict`: an incomplete scan set blocks, so an incomplete evaluation can never be presented as a successful security validation. A repository without tests is reported as `NOT APPLICABLE` (phase 8) and never as verified test execution.
+
+### Exit codes
+
+- Acquisition CLIs (`python3 -m harness.deterministic`, `python3 -m harness.flows.evaluate_repo`): `0` all nine phases passed; `1` the pipeline failed; `2` a usage error, or the `--report`/`--evidence` output could not be written (one concise stderr line, never a traceback).
+- `python3 -m harness.gate.local_gate_cli`: `0` allowed; `1` denied; `2` usage or output error.
+- `python3 -m istari.saruman`: `0` OK; `2` usage or I/O error; `5` verification mismatch or unsuccessful resolved-dependency check.
+- `python3 -m istari.radagast`: `0` OK; watch refusals `2` usage, `3` kill switch, `4` lock, `5` malformed input; scheduler and daemon `6` invalid interval, `7` state-file error; daemon `8` refused input, `9` last pass errored.
+- `python3 -m istari.blue`: `0` record rendered; `2` usage or input refusal; `5` scope or fetch refusal, or a skipped or failed exposure check. Check the collection record for sources that were not fetched.
 
 ## Install and release
 

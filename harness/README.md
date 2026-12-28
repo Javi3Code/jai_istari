@@ -157,7 +157,16 @@ control: OS-enforced but Darwin-only.
 - Stdlib-only Python 3. No third-party installs, no new dependencies.
 - Tests: `python3 -m unittest discover -s harness -p 'test_*.py'`
 - CLI: `python3 -m harness.deterministic --owner OWNER --repo REPO --commit SHA`
-  (JSON report to stdout; exit 0 only when all nine phases pass).
+  (JSON report to stdout; exit 0 only when all nine phases pass, 1 when the
+  pipeline failed, 2 for a usage error or when the `--report` output cannot
+  be written — one concise stderr line, never a traceback).
+- CLI: `python3 -m harness.flows.evaluate_repo --owner OWNER --repo REPO
+  --commit SHA [--query QUERY] [--gate-profile PROFILE] [--report PATH]
+  [--evidence PATH] [--title TITLE]` — JSON report to stdout plus optional
+  durable report/evidence files; exit 0 only when all nine phases pass, 1
+  when the pipeline failed, 2 for a usage error or when a `--report`/`
+  --evidence` output cannot be written (one concise stderr line, never a
+  traceback).
 - CLI: `python3 -m harness.flows.sanitize_evidence --source LABEL (--text TEXT |
   --text-file PATH) [--documented TEXT] [--verified TEXT] [--inferred TEXT]
   [--title TITLE] [--output PATH]` — Level-1 sanitize-and-record; no fetching,

@@ -18,6 +18,12 @@ policy is a usage error.
 The JSON report records the command line with the capability-approval-token
 value scrubbed through the single shared scrub helper (W4 S1), so the token
 never appears in the durable report.
+
+Exit status: 0 only when all nine phases pass, 1 when the pipeline failed,
+2 for a usage error or when the --report output cannot be written (mkdir or
+write OSError / encoding failure): one concise action-specific stderr line,
+never a traceback, and the report is then not printed to stdout — a failed
+output is never presented as a successful one.
 """
 
 from __future__ import annotations
@@ -73,7 +79,12 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
-        "--report", default=None, help="Optional path to write the JSON report"
+        "--report",
+        default=None,
+        help=(
+            "Optional path to write the JSON report (exit 2 if the write "
+            "fails)"
+        ),
     )
     add_capability_arguments(parser)
     return parser
@@ -126,8 +137,15 @@ def main(argv: list[str] | None = None) -> int:
         text = json.dumps(report, indent=2, sort_keys=True)
         if args.report:
             path = Path(args.report)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(text + "\n", encoding="utf-8")
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text + "\n", encoding="utf-8")
+            except (OSError, UnicodeEncodeError) as exc:
+                print(
+                    f"error: could not write report to {path}: {exc}",
+                    file=sys.stderr,
+                )
+                return 2
         print(text)
         return 0 if result.passed else 1
     finally:
