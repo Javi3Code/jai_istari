@@ -107,6 +107,8 @@ PYTHONPATH=. python3 -m istari.radagast watch --plan <plan.json> --evidence <fil
 
 Pushing a `v*` tag runs the release workflow ([.github/workflows/release.yml](.github/workflows/release.yml)), which publishes a source archive built from tracked files plus a `SHA-256SUMS` checksum file as a GitHub release. Homebrew remains unsupported: there is no Homebrew formula or tap, and none is planned. The supported run method is the from-source `PYTHONPATH=. python3 -m ...` command above.
 
+Use a Git checkout for `--capability-policy` and the full test suite. The source archive has no `.git` metadata, so policy loading refuses to proceed when it cannot identify the working tree. Keep the operator policy outside that tree.
+
 ## Layout
 
 | Path | What it is |
