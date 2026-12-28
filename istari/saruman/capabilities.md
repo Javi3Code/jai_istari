@@ -84,8 +84,12 @@ status_vocabulary:
     provenance config phase 9 is unchanged; when configured, a denied or
     unavailable check fails phase 9 closed (skip is never clean); the
     istari import is function-local; structural cosign recognition is not
-    cryptographic signature verification; the CLI does not yet expose a
-    provenance flag
+    cryptographic signature verification; both acquisition CLIs expose the
+    opt-in check as `--provenance-manifest PATH` (a trusted independent
+    Saruman SHA-256 manifest checks integrity only at phase 9, never
+    authenticity and never a pre-execution guarantee; missing, malformed or
+    mismatched manifests deny phase 9 closed and an explicit empty value is
+    a usage error, never a silent skip)
   - implemented: resolved-dependency SBOM via operator-granted Syft
     (`istari/saruman/resolved_sbom.py`, CLI
     `python3 -m istari.saruman resolved-sbom --target <dir> --grant-json

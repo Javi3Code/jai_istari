@@ -19,6 +19,15 @@ The JSON report records the command line with the capability-approval-token
 value scrubbed through the single shared scrub helper (W4 S1), so the token
 never appears in the durable report.
 
+Phase-9 provenance (opt-in): the optional --provenance-manifest PATH flag
+wires the existing phase-9 digest check through
+default_adapters(provenance={'manifest_path': ...}) — no override root, no
+grants, no signature claims and no external tooling. A trusted independent
+Saruman SHA-256 manifest checks integrity only at phase 9: not authenticity
+and never a pre-execution guarantee. The check is fail-closed — a missing,
+malformed or mismatched manifest denies phase 9 (skip is never clean) — and
+an explicit empty value is a usage error, never a silent skip.
+
 Exit status: 0 only when all nine phases pass, 1 when the pipeline failed,
 2 for a usage error or when the --report output cannot be written (mkdir or
 write OSError / encoding failure): one concise action-specific stderr line,
@@ -86,6 +95,19 @@ def build_parser() -> argparse.ArgumentParser:
             "fails)"
         ),
     )
+    parser.add_argument(
+        "--provenance-manifest",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Optional path to a Saruman SHA-256 SBOM manifest: phase 9 "
+            "verifies the acquired tree against it (integrity only — not "
+            "authenticity, never a pre-execution guarantee; no override "
+            "root, grants or external tooling). Missing, malformed or "
+            "mismatched manifests deny phase 9 closed; an empty value is "
+            "a usage error (exit 2), never a silent skip."
+        ),
+    )
     add_capability_arguments(parser)
     return parser
 
@@ -116,15 +138,30 @@ def main(argv: list[str] | None = None) -> int:
         args, parser
     )
 
+    # Opt-in phase-9 provenance: an explicit empty value is a usage error,
+    # never a silent skip of the check.
+    provenance = None
+    if args.provenance_manifest is not None:
+        if not args.provenance_manifest.strip():
+            parser.error(
+                "--provenance-manifest must not be empty; omit the flag to "
+                "skip provenance verification"
+            )
+        provenance = {"manifest_path": args.provenance_manifest}
+
     candidate = Candidate(
         owner=args.owner, repo=args.repo, commit=commit, query=args.query
     )
     workdir = Path(tempfile.mkdtemp(prefix="gandalf-run-"))
     result = None
     try:
-        result = Pipeline(
-            default_adapters(gate_profile=args.gate_profile)
-        ).run(
+        if provenance is None:
+            adapters = default_adapters(gate_profile=args.gate_profile)
+        else:
+            adapters = default_adapters(
+                gate_profile=args.gate_profile, provenance=provenance
+            )
+        result = Pipeline(adapters).run(
             candidate,
             workdir=workdir,
             capability_policy=capability_policy,

@@ -29,7 +29,7 @@ Status vocabulary: `implemented` — exists and is wired in this repository; `pl
 | [Bombadil](istari/bombadil/capabilities.md) | designed, inert by default | Sovereign root of the domain; deny-only standing-grant check (`DomainRoot`) composed into the capability policy, activatable from the operator JSON `--capability-policy` (`domain_root` block, outside the work tree); never an allow/deny verdict |
 | [Gandalf](istari/gandalf/capabilities.md) | implemented | The trust gate: deterministic security gate with strict/normal/exploratory profiles (deny-only), hardened scanners, SHA-256 integrity, local adversarial regression battery, local-tree gate CLI (`harness.gate.local_gate_cli`) |
 | [Radagast](istari/radagast/capabilities.md) | implemented | One-pass local watch with kill switch and lock; interval scheduler (`run-scheduled`/`emit-launchd`, plist printed never installed); resident daemon (explicit only, never auto-starts, never installs a service); opt-in read-only local defense audit (`--local-audit`, fail closed as "not observed") |
-| [Saruman](istari/saruman/capabilities.md) | implemented; external provenance tooling planned | Nine-phase pipeline, adversarially validated sandbox, offline SHA-256 SBOM, offline CycloneDX 1.5 SBOM, resolved-dependency SBOM via operator-granted Syft (advisory-only, skip is never clean); phase-9 provenance verification is opt-in and fail-closed (structural cosign recognition is not cryptographic signature verification; the CLI does not yet expose a provenance flag) |
+| [Saruman](istari/saruman/capabilities.md) | implemented; external provenance tooling planned | Nine-phase pipeline, adversarially validated sandbox, offline SHA-256 SBOM, offline CycloneDX 1.5 SBOM, resolved-dependency SBOM via operator-granted Syft (advisory-only, skip is never clean); phase-9 provenance verification is opt-in and fail-closed (structural cosign recognition is not cryptographic signature verification; both acquisition CLIs expose the check as the optional `--provenance-manifest PATH` — integrity only at phase 9, never authenticity or a pre-execution guarantee) |
 | [Blue Wizards](istari/blue/capabilities.md) | implemented; live expeditions planned | Evidence-only expedition runner, Level 1 advisory intake, dependency exposure checker, human-only alert digest; zero egress by default, no auto-install/auto-update/auto-remediation |
 | [palantir](istari/palantir/capabilities.md) | implemented | Shared magic: sanitizer, provenance labels, capability-grant policy connected at both CLI entry points (`harness.deterministic`, `harness.flows.evaluate_repo`); the optional JSON `domain_root` block activates the deny-only standing-grant check |
 | [silmaril](istari/gandalf/capabilities.md) | designed, disabled | Gandalf reasoning support only (abliterated LLM connector) |
@@ -70,8 +70,10 @@ python3 -m istari.saruman verify <directory> --manifest <manifest.json>
 python3 -m istari.saruman cyclonedx <directory> -o <sbom.json>
 python3 -m istari.saruman cyclonedx-verify <directory> <sbom.json>
 python3 -m istari.saruman resolved-sbom --target <dir> --grant-json <grants.json> [--out <report.json>]
-# Saruman: nine-phase deterministic pipeline (--gate-profile is optional; defaults to strict)
-python3 -m harness.deterministic --owner OWNER --repo REPO --commit SHA
+# Saruman: nine-phase deterministic pipeline (--gate-profile is optional; defaults to strict;
+# --provenance-manifest is optional: phase 9 verifies the acquired tree against a Saruman
+# SHA-256 SBOM manifest — integrity only, fail-closed, never a silent skip)
+python3 -m harness.deterministic --owner OWNER --repo REPO --commit SHA [--provenance-manifest PATH]
 # Blue Wizards: evidence-only plan, advisory intake, exposure check, alert digest
 # (advisories --out writes the collected record; exposure --db is the offline
 # advisory database it checks against — an input, not the collected record;

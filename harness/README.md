@@ -156,17 +156,23 @@ control: OS-enforced but Darwin-only.
 
 - Stdlib-only Python 3. No third-party installs, no new dependencies.
 - Tests: `python3 -m unittest discover -s harness -p 'test_*.py'`
-- CLI: `python3 -m harness.deterministic --owner OWNER --repo REPO --commit SHA`
+- CLI: `python3 -m harness.deterministic --owner OWNER --repo REPO --commit SHA
+  [--provenance-manifest PATH]`
   (JSON report to stdout; exit 0 only when all nine phases pass, 1 when the
   pipeline failed, 2 for a usage error or when the `--report` output cannot
-  be written — one concise stderr line, never a traceback).
+  be written — one concise stderr line, never a traceback. The optional
+  `--provenance-manifest PATH` wires the opt-in phase-9 Saruman SHA-256
+  digest check: integrity only, fail-closed — missing, malformed or
+  mismatched manifests deny phase 9 and an explicit empty value is a usage
+  error, never a silent skip.)
 - CLI: `python3 -m harness.flows.evaluate_repo --owner OWNER --repo REPO
   --commit SHA [--query QUERY] [--gate-profile PROFILE] [--report PATH]
-  [--evidence PATH] [--title TITLE]` — JSON report to stdout plus optional
-  durable report/evidence files; exit 0 only when all nine phases pass, 1
-  when the pipeline failed, 2 for a usage error or when a `--report`/`
-  --evidence` output cannot be written (one concise stderr line, never a
-  traceback).
+  [--evidence PATH] [--title TITLE] [--provenance-manifest PATH]` — JSON
+  report to stdout plus optional durable report/evidence files; exit 0 only
+  when all nine phases pass, 1 when the pipeline failed, 2 for a usage error
+  or when a `--report`/`--evidence` output cannot be written (one concise
+  stderr line, never a traceback). `--provenance-manifest PATH` behaves as
+  above.
 - CLI: `python3 -m harness.flows.sanitize_evidence --source LABEL (--text TEXT |
   --text-file PATH) [--documented TEXT] [--verified TEXT] [--inferred TEXT]
   [--title TITLE] [--output PATH]` — Level-1 sanitize-and-record; no fetching,
