@@ -70,10 +70,8 @@ python3 -m istari.saruman verify <directory> --manifest <manifest.json>
 python3 -m istari.saruman cyclonedx <directory> -o <sbom.json>
 python3 -m istari.saruman cyclonedx-verify <directory> <sbom.json>
 python3 -m istari.saruman resolved-sbom --target <dir> --grant-json <grants.json> [--out <report.json>]
-# Saruman: nine-phase deterministic pipeline (--gate-profile is optional; defaults to strict;
-# --provenance-manifest is optional: phase 9 verifies the acquired tree against a Saruman
-# SHA-256 SBOM manifest — integrity only, fail-closed, never a silent skip)
-python3 -m harness.deterministic --owner OWNER --repo REPO --commit SHA [--provenance-manifest PATH]
+# Saruman: nine-phase pipeline (strict by default). Omit the last option to skip the digest check.
+python3 -m harness.deterministic --owner OWNER --repo REPO --commit SHA --provenance-manifest manifest.json
 # Blue Wizards: evidence-only plan, advisory intake, exposure check, alert digest
 # (advisories --out writes the collected record; exposure --db is the offline
 # advisory database it checks against — an input, not the collected record;
@@ -83,6 +81,8 @@ python3 -m istari.blue advisories --sources <sources.json> [--grant-domains host
 python3 -m istari.blue exposure --target <dir> --db <advisory-db.json> [--out <exposure.json>]
 python3 -m istari.blue digest --advisories <collect.json> --exposure <exposure.json> [--proposals <path>]
 ```
+
+Use a Saruman SHA-256 manifest generated independently from a trusted copy of the same file tree. Keep the manifest outside that tree. Both acquisition commands accept `--provenance-manifest PATH`. A missing, malformed or mismatched manifest fails phase 9. This checks file integrity **after** sandbox execution; it does not authenticate the publisher.
 
 The standalone local gate uses `--profile` and defaults to `normal`. The acquisition pipeline uses a different default.
 
