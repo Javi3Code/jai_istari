@@ -10,13 +10,44 @@ and evidence-backed verdicts.
 
 | Release | Date | One-liner |
 | --- | --- | --- |
-| [Unreleased](#unreleased) | — | The isolation truth and enforcement wave: the `jai_sandbox` MCP backend with fail-closed enforcing routing and honest local-backend claims, operator-granted Firecracker/gVisor VM backends, DomainRoot governance activation, opt-in phase-9 provenance verification, hybrid trust evaluation, the local-tree gate CLI and read-only observer, the Blue Wizards advisory and dependency line, and the operator-granted resolved-dependency SBOM. |
+| [Unreleased](#unreleased) | — | Verify acquired files against a manifest, identify partial output and trace explorer findings to their sources. |
+| [1.4.0](#140---2026-12-25) | 2026-12-25 | The isolation truth and enforcement wave: the `jai_sandbox` MCP backend with fail-closed enforcing routing and honest local-backend claims, operator-granted Firecracker/gVisor VM backends, DomainRoot governance activation, opt-in phase-9 provenance verification, hybrid trust evaluation, the local-tree gate CLI and read-only observer, the Blue Wizards advisory and dependency line, and the operator-granted resolved-dependency SBOM. |
 | [1.3.0](#130---2026-12-23) | 2026-12-23 | The follow-up wave 2: fail-closed numeric guards on the Saruman provenance verifier, the restored Mapping contract for isolation resource limits, the Radagast error-exit re-export with a CLI-level pin, the governance import invariant, and durable verifier-proposed regression probes. |
 | [1.2.0](#120---2026-12-23) | 2026-12-23 | The advisory hardening wave and its follow-up: the isolation backend, the Radagast resident daemon, the capability-governance CLI path, the Bombadil grants consumer, and the Saruman provenance verifier are hardened against their audit advisories, and the follow-up wave closes the remaining items — opt-in strict-env isolation, a non-zero daemon exit on error, non-finite verifier deadline refusal, and pinned propagation contracts. |
 | [1.1.0](#110---2026-12-23) | 2026-12-23 | The audit absorption and backlog waves: capability governance exposed at the CLI entry points, its resolver deduplicated and hardened, the secondary docs aligned with the implemented state, and the wave-2 wizard capabilities — Bombadil grants consumer, Saruman provenance verification, isolation backend spike, Radagast resident daemon, and governance hardening. |
 | [1.0.0](#100---2026-12-22) | 2026-12-22 | The founding body of work: zero-trust architecture, trust gate, nine-phase pipeline, sandbox, wizard capabilities, and release tooling. |
 
 ## [Unreleased]
+
+Operators can check acquired files against an independent manifest and see which reports were saved.
+
+> **Highlight** — Both acquisition commands accept `--provenance-manifest PATH`.
+> The phase-9 check verifies file integrity after sandbox tests, not publisher identity or pre-execution safety.
+
+### Added
+
+- **Manifest verification** — A missing, malformed or mismatched Saruman manifest fails phase 9 when requested (`c4b8ad3`).
+
+### Changed
+
+- **Explorer evidence** — `istari-explorer` separates observations from inferences, names missing evidence and cites the source revision when known (`e2e3763`).
+
+### Fixed
+
+- **Output failures** — Report and evidence write errors return 2 without a traceback. If the report was saved first, the error identifies it (`b215166`, `dede628`).
+
+### Docs
+
+- **Operator examples** — The quick start supplies the daemon arguments, distinguishes gate defaults and shows the manifest option (`b215166`, `4c2eaac`).
+- **Git checkout** — The README explains why policy loading and the full suite need a checkout rather than the source archive (`9292394`).
+
+### Tests
+
+- **Regression coverage** — The suites check CLI output failures, manifest handling, README examples and the explorer handoff (`b215166`, `c4b8ad3`, `dede628`, `e2e3763`).
+
+---
+
+## [1.4.0] - 2026-12-25
 
 The isolation truth and enforcement wave: isolated execs run through the `jai_sandbox` MCP boundary
 with a deny-by-default empty allow-list and a fail-closed result mapping, enforcing routing never
