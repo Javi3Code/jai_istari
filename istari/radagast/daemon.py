@@ -51,15 +51,28 @@ and ``run-scheduled`` subcommands are unchanged):
 
 - ``python3 -m istari.radagast daemon --plan PLAN --evidence EVIDENCE
   --lock LOCK --kill-switch KS --interval N [--state FILE]
-  [--max-passes N]`` — run the resident loop. ``--max-passes`` bounds
-  the total number of pass attempts (runs and skips) for a bounded run;
-  it must be >= 1 (a zero or negative bound is refused, never runs a
-  pass).
+  [--state-dir DIR] [--max-passes N]`` — run the resident loop.
+  ``--max-passes`` bounds the total number of pass attempts (runs and
+  skips) for a bounded run; it must be >= 1 (a zero or negative bound
+  is refused, never runs a pass).
+
+Out-of-repo state (S3): the daemon state file and the default evidence,
+lock and kill-switch paths must live outside any Git worktree and
+outside the watched tree. The ``--state`` default is resolved in the
+per-user state directory (macOS ``~/Library/Application
+Support/istari``, elsewhere POSIX ``$XDG_STATE_HOME/istari`` or
+``~/.local/state/istari``), and ``--state-dir DIR`` overrides it. Any
+resolved state, lock, kill-switch or evidence path inside a Git worktree
+or the watched tree is refused fail-closed (exit 10) before any state
+is read or written; explicit flags pointing outside keep working
+unchanged.
 
 Exit codes: 0 success; 6 interval below the floor; 7 state file
 unreadable or malformed; 8 other daemon input refused (e.g. an invalid
 ``--max-passes``); 9 the most recent executed pass errored (a pass
-that raised).
+that raised); 10 a resolved state, lock, kill-switch or evidence path
+falls inside a Git worktree or the watched tree (S3, fail-closed
+before any pass).
 
 The clock and the per-pass runner are injectable, so tests never sleep
 for real. No thread or process is started at import time.
@@ -89,14 +102,27 @@ from istari.radagast.scheduler import (
     load_state,
     write_state_atomic,
 )
-from istari.radagast.watch import EXIT_OK, run_watch
+from istari.radagast.watch import (
+    EXIT_OK,
+    EXIT_REFUSED_STATE_PLACEMENT,
+    StatePlacementError,
+    default_state_dir,
+    load_plan,
+    run_watch,
+    validate_state_paths,
+)
 
 __all__ = [
     "MIN_INTERVAL_SECONDS",
     "DEFAULT_STATE_FILENAME",
+    "DAEMON_PLAN_FILENAME",
+    "DAEMON_EVIDENCE_FILENAME",
+    "DAEMON_LOCK_FILENAME",
+    "DAEMON_KILL_SWITCH_FILENAME",
     "EXIT_REFUSED_INTERVAL",
     "EXIT_REFUSED_STATE",
     "EXIT_REFUSED_INPUT",
+    "EXIT_REFUSED_STATE_PLACEMENT",
     "EXIT_PASS_ERROR",
     "SKIP_BACKOFF_MAX_SECONDS",
     "SKIP_REASON_KILL_SWITCH",
@@ -105,7 +131,10 @@ __all__ = [
     "IntervalBelowFloorError",
     "SchedulerError",
     "StateError",
+    "StatePlacementError",
     "SystemClock",
+    "default_state_dir",
+    "validate_state_paths",
     "check_gates",
     "make_watch_pass_runner",
     "run_daemon",
@@ -114,6 +143,12 @@ __all__ = [
 ]
 
 DEFAULT_STATE_FILENAME = "radagast-daemon-state.json"
+
+# Default daemon footprint inside the per-user state directory (S3).
+DAEMON_PLAN_FILENAME = "daemon.plan.json"
+DAEMON_EVIDENCE_FILENAME = "daemon.evidence.md"
+DAEMON_LOCK_FILENAME = "daemon.lock"
+DAEMON_KILL_SWITCH_FILENAME = "daemon.kill-switch"
 
 # Daemon-local exit code for a non-interval input refusal (e.g. an
 # invalid --max-passes); the interval floor keeps 6 and the state file
@@ -298,6 +333,29 @@ def run_daemon(
     """
     _validate_interval(interval_seconds)
     _validate_max_passes(max_passes)
+    # Fail closed before any state read or write (S3): every resolved
+    # state, evidence, lock and kill-switch path must live outside any
+    # Git worktree and outside the watched tree.
+    state_paths = [
+        state_path,
+        evidence_path,
+        lock_path,
+        kill_switch_path,
+    ]
+    validate_state_paths(state_paths)
+    # The watched tree is derived from the plan; when the plan is
+    # unreadable or malformed the pass refuses on its own (the watch
+    # re-checks placement with the plan loaded), so the watched-tree
+    # check here is best-effort.
+    try:
+        signals = load_plan(plan_path)
+    except ValueError:  # WatchError / unreadable or malformed plan.
+        signals = None
+    if signals is not None:
+        validate_state_paths(
+            state_paths,
+            watched_paths=[signal["path"] for signal in signals],
+        )
     if clock is None:
         clock = SystemClock(stop_event=stop_event)
     if runner is None:
@@ -443,23 +501,37 @@ def build_parser() -> argparse.ArgumentParser:
     )
     daemon.add_argument(
         "--plan",
-        required=True,
-        help="Plan JSON: {\"signals\": [{\"name\": ..., \"path\": ...}]}",
+        default=None,
+        help=(
+            "Plan JSON: {\"signals\": [{\"name\": ..., \"path\": ...}]}. "
+            f"Default: {DAEMON_PLAN_FILENAME} in the state directory."
+        ),
     )
     daemon.add_argument(
         "--evidence",
-        required=True,
-        help="Markdown evidence file the sanitized records are appended to.",
+        default=None,
+        help=(
+            "Markdown evidence file the sanitized records are appended "
+            f"to. Default: {DAEMON_EVIDENCE_FILENAME} in the state "
+            "directory."
+        ),
     )
     daemon.add_argument(
         "--lock",
-        required=True,
-        help="Single-instance lock file; its presence skips a pass.",
+        default=None,
+        help=(
+            "Single-instance lock file; its presence skips a pass. "
+            f"Default: {DAEMON_LOCK_FILENAME} in the state directory."
+        ),
     )
     daemon.add_argument(
         "--kill-switch",
-        required=True,
-        help="File whose presence skips every pass until removed.",
+        default=None,
+        help=(
+            "File whose presence skips every pass until removed. "
+            f"Default: {DAEMON_KILL_SWITCH_FILENAME} in the state "
+            "directory."
+        ),
     )
     daemon.add_argument(
         "--interval",
@@ -475,8 +547,21 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "State file (default: radagast-daemon-state.json in the "
-            "working directory); records runs, skips and the last skip "
-            "reason."
+            "per-user state directory); records runs, skips and the "
+            "last skip reason. Every resolved path must live outside "
+            "any Git worktree and the watched tree; a path inside "
+            "either is refused fail-closed (exit 10)."
+        ),
+    )
+    daemon.add_argument(
+        "--state-dir",
+        default=None,
+        help=(
+            "Per-user Radagast state directory for the default state "
+            "and the default evidence, lock and kill-switch paths "
+            "(default: outside any repository — macOS "
+            "~/Library/Application Support/istari, else "
+            "$XDG_STATE_HOME/istari or ~/.local/state/istari)."
         ),
     )
     daemon.add_argument(
@@ -498,22 +583,78 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "daemon":
         stop_event = threading.Event()
         with _managed_signal_handlers(stop_event):
+            try:
+                state_dir = (
+                    Path(args.state_dir)
+                    if args.state_dir
+                    else default_state_dir()
+                )
+            except StatePlacementError as exc:
+                sys.stderr.write(f"daemon refused: {exc}\n")
+                return EXIT_REFUSED_STATE_PLACEMENT
+            # Fail closed before creating anything: the state directory
+            # itself must live outside any Git worktree and outside the
+            # watched tree (when the plan is readable here).
+            plan_path = (
+                Path(args.plan)
+                if args.plan
+                else state_dir / DAEMON_PLAN_FILENAME
+            )
+            watched_paths: list[Path] = []
+            try:
+                watched_paths = [
+                    signal["path"] for signal in load_plan(plan_path)
+                ]
+            except ValueError:  # WatchError / unreadable plan.
+                watched_paths = []
+            try:
+                validate_state_paths(
+                    [state_dir], watched_paths=watched_paths
+                )
+                state_dir.mkdir(parents=True, exist_ok=True)
+            except StatePlacementError as exc:
+                sys.stderr.write(f"daemon refused: {exc}\n")
+                return EXIT_REFUSED_STATE_PLACEMENT
+            except OSError as exc:
+                sys.stderr.write(
+                    f"daemon refused: cannot create state directory "
+                    f"{state_dir}: {exc}\n"
+                )
+                return EXIT_REFUSED_STATE_PLACEMENT
             state_path = (
                 Path(args.state)
                 if args.state
-                else Path(DEFAULT_STATE_FILENAME)
+                else state_dir / DEFAULT_STATE_FILENAME
             )
             try:
                 return run_daemon(
-                    plan_path=Path(args.plan),
-                    evidence_path=Path(args.evidence),
-                    lock_path=Path(args.lock),
-                    kill_switch_path=Path(args.kill_switch),
+                    plan_path=plan_path,
+                    evidence_path=(
+                        Path(args.evidence)
+                        if args.evidence
+                        else state_dir / DAEMON_EVIDENCE_FILENAME
+                    ),
+                    lock_path=(
+                        Path(args.lock)
+                        if args.lock
+                        else state_dir / DAEMON_LOCK_FILENAME
+                    ),
+                    kill_switch_path=(
+                        Path(args.kill_switch)
+                        if args.kill_switch
+                        else state_dir / DAEMON_KILL_SWITCH_FILENAME
+                    ),
                     interval_seconds=args.interval,
                     state_path=state_path,
                     max_passes=args.max_passes,
                     stop_event=stop_event,
                 )
+            except StatePlacementError as exc:
+                # S3: a resolved state, lock, kill-switch or evidence
+                # path inside a Git worktree or the watched tree is
+                # refused fail-closed before any pass.
+                sys.stderr.write(f"daemon refused: {exc}\n")
+                return EXIT_REFUSED_STATE_PLACEMENT
             except IntervalBelowFloorError as exc:
                 sys.stderr.write(f"daemon refused: {exc}\n")
                 return EXIT_REFUSED_INTERVAL

@@ -10,6 +10,16 @@ the one-pass watch over a set of watched paths at a fixed interval:
 - **State file**: a JSON record (last run timestamp, run count, last
   exit code, results summary, next due) written atomically (temp file
   + ``os.replace``) after every pass;
+- **Out-of-repo state (S3)**: the state file and its derived
+  plan/evidence/lock/kill-switch paths must live outside any Git
+  worktree and outside the watched tree. The ``--state`` default is
+  resolved in the per-user state directory (macOS
+  ``~/Library/Application Support/istari``, elsewhere POSIX
+  ``$XDG_STATE_HOME/istari`` or ``~/.local/state/istari``), and
+  ``--state-dir DIR`` overrides it. Any resolved state or derived path
+  inside a Git worktree or the watched tree is refused fail-closed
+  (exit 10) before any state is read or written; explicit flags pointing
+  outside keep working unchanged;
 - **Graceful stop**: the CLI installs SIGINT/SIGTERM handlers that set
   a stop event; the loop finishes the current pass, records the state
   and exits with the most recent pass's exit code (0 when that pass
@@ -21,7 +31,8 @@ CLI (dispatched additively by ``istari.radagast.__main__``; the
 ``watch`` subcommand is unchanged):
 
 - ``python3 -m istari.radagast run-scheduled --interval N --paths ...
-  [--state FILE] [--once]`` — run the loop, or one pass with ``--once``.
+  [--state FILE] [--state-dir DIR] [--once]`` — run the loop, or one
+  pass with ``--once``.
 - ``python3 -m istari.radagast emit-launchd --interval N --paths ...
   [--out FILE] [--label LABEL] [--state FILE]`` — PRINT a launchd plist
   (LaunchAgents, ``StartInterval``) to stdout or a file. It never
@@ -49,7 +60,14 @@ from pathlib import Path
 from typing import Callable, Protocol
 
 from istari.radagast.monitor_plan import MIN_INTERVAL_SECONDS
-from istari.radagast.watch import EXIT_OK, run_watch
+from istari.radagast.watch import (
+    EXIT_OK,
+    EXIT_REFUSED_STATE_PLACEMENT,
+    StatePlacementError,
+    default_state_dir,
+    run_watch,
+    validate_state_paths,
+)
 
 __all__ = [
     "MIN_INTERVAL_SECONDS",
@@ -57,11 +75,15 @@ __all__ = [
     "DEFAULT_STATE_FILENAME",
     "EXIT_REFUSED_INTERVAL",
     "EXIT_REFUSED_STATE",
+    "EXIT_REFUSED_STATE_PLACEMENT",
     "Clock",
     "SystemClock",
     "SchedulerError",
     "IntervalBelowFloorError",
     "StateError",
+    "StatePlacementError",
+    "default_state_dir",
+    "validate_state_paths",
     "empty_state",
     "load_state",
     "write_state_atomic",
@@ -308,20 +330,39 @@ def run_scheduled(
     """Run the one-pass watch repeatedly; return the process exit code.
 
     Validation (interval floor, non-empty paths) happens before any state
-    is read or written. With ``once`` the single pass's exit code is
-    returned; a bounded run (``max_passes``) returns the last pass's exit
-    code, so a failing final pass surfaces its failure code instead of
-    EXIT_OK; in continuous mode a failed pass is recorded in the state
-    and the loop continues, and a graceful stop returns the most recent
-    pass's exit code (0 when that pass succeeded or no pass ran).
+    is read or written. State placement is validated fail-closed in the
+    same step (S3): the state file and every derived plan/evidence/lock/
+    kill-switch path must live outside any Git worktree and outside the
+    watched tree; a violation raises :class:`StatePlacementError`
+    before any pass runs and before any state is read or written. With
+    ``once`` the single pass's exit code is returned; a bounded run
+    (``max_passes``) returns the last pass's exit code, so a failing
+    final pass surfaces its failure code instead of EXIT_OK; in
+    continuous mode a failed pass is recorded in the state and the loop
+    continues, and a graceful stop returns the most recent pass's exit
+    code (0 when that pass succeeded or no pass ran).
     """
     _validate_interval(interval_seconds)
     if not paths:
         raise SchedulerError("paths must not be empty")
+    # Fail closed before any state read or write: the state file and
+    # every derived path must live outside any Git worktree and outside
+    # the watched tree (S3).
+    derived = derived_paths(state_path)
+    validate_state_paths(
+        [
+            state_path,
+            derived["plan_path"],
+            derived["evidence_path"],
+            derived["lock_path"],
+            derived["kill_switch_path"],
+        ],
+        watched_paths=paths,
+    )
     if clock is None:
         clock = SystemClock(stop_event=stop_event)
     if runner is None:
-        runner = make_watch_runner(paths, **derived_paths(state_path))
+        runner = make_watch_runner(paths, **derived)
     state = load_state(state_path, interval_seconds)
     state["interval_seconds"] = interval_seconds
     # A persisted next_due is stale across processes (monotonic clocks);
@@ -474,9 +515,23 @@ def build_parser() -> argparse.ArgumentParser:
         "--state",
         default=None,
         help=(
-            "State file (default: radagast-state.json in the working "
-            "directory). The plan, evidence, lock and kill-switch paths "
-            "are derived from it."
+            "State file (default: radagast-state.json in the per-user "
+            "state directory). The plan, evidence, lock and kill-switch "
+            "paths are derived from it. Every resolved path must live "
+            "outside any Git worktree and the watched tree; a path "
+            "inside either is refused fail-closed (exit 10)."
+        ),
+    )
+    run.add_argument(
+        "--state-dir",
+        default=None,
+        help=(
+            "Per-user Radagast state directory for the default state "
+            "file (default: outside any repository — macOS "
+            "~/Library/Application Support/istari, else "
+            "$XDG_STATE_HOME/istari or ~/.local/state/istari). The "
+            "derived plan, evidence, lock and kill-switch paths sit "
+            "next to the state file."
         ),
     )
     run.add_argument(
@@ -533,10 +588,37 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.command == "run-scheduled":
+        try:
+            state_dir = (
+                Path(args.state_dir)
+                if args.state_dir
+                else default_state_dir()
+            )
+        except StatePlacementError as exc:
+            sys.stderr.write(f"scheduler refused: {exc}\n")
+            return EXIT_REFUSED_STATE_PLACEMENT
+        # Fail closed before creating anything: the state directory
+        # itself must live outside any Git worktree and outside the
+        # watched tree (the watched paths are known here).
+        try:
+            validate_state_paths(
+                [state_dir],
+                watched_paths=[Path(p) for p in args.paths],
+            )
+            state_dir.mkdir(parents=True, exist_ok=True)
+        except StatePlacementError as exc:
+            sys.stderr.write(f"scheduler refused: {exc}\n")
+            return EXIT_REFUSED_STATE_PLACEMENT
+        except OSError as exc:
+            sys.stderr.write(
+                f"scheduler refused: cannot create state directory "
+                f"{state_dir}: {exc}\n"
+            )
+            return EXIT_REFUSED_STATE_PLACEMENT
         state_path = (
             Path(args.state)
             if args.state
-            else Path(DEFAULT_STATE_FILENAME)
+            else state_dir / DEFAULT_STATE_FILENAME
         )
         stop_event = threading.Event()
         _install_signal_handlers(stop_event)
@@ -548,6 +630,11 @@ def main(argv: list[str] | None = None) -> int:
                 once=args.once,
                 stop_event=stop_event,
             )
+        except StatePlacementError as exc:
+            # S3: a state or derived path inside a Git worktree or the
+            # watched tree is refused fail-closed before any pass.
+            sys.stderr.write(f"scheduler refused: {exc}\n")
+            return EXIT_REFUSED_STATE_PLACEMENT
         except IntervalBelowFloorError as exc:
             sys.stderr.write(f"scheduler refused: {exc}\n")
             return EXIT_REFUSED_INTERVAL

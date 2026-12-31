@@ -9,20 +9,40 @@ no network, no subprocess, no execution of anything it reads.
 Contract (S5):
 
 - missing/unknown arguments → argparse error, exit 2;
+- a resolved evidence, lock or kill-switch path inside a Git worktree
+  (a directory containing ``.git`` in itself or any ancestor) or inside
+  the watched tree (the plan's signal paths) → stderr
+  ``watch refused: <placement error>``, exit 10, nothing read or
+  written (S3: Radagast state must live outside any Git worktree and
+  outside the watched tree);
+- malformed plan JSON, missing plan/signal file or unreadable signal →
+  refusal exit 5 with a stderr error naming the offending signal or plan,
+  evidence untouched, lock removed;
 - kill-switch file exists → stderr ``watch refused: kill switch present``,
   exit 3, evidence untouched, no lock file created;
 - lock file exists → stderr ``watch refused: already running``, exit 4,
   evidence untouched;
-- malformed plan JSON, missing plan/signal file or unreadable signal →
-  refusal exit 5 with a stderr error naming the offending signal or plan,
-  evidence untouched, lock removed;
 - success → appends exactly one sanitized Markdown record to the evidence
   file (append-only), removes the lock at the end, stdout
   ``watch ok: <n> signals``, exit 0.
 
+State placement is validated fail-closed before any state is read or
+written: the plan (a read-only operator input) is loaded first so the
+watched tree is known before the kill-switch gate is read and the lock
+is created; the single-instance lock is never created for a path
+inside a Git worktree or the watched tree.
+
 The single-instance lock is created atomically (``O_CREAT | O_EXCL``) and
 always released on exit. Declared signal paths are read-only: the watch
 never writes to any of them.
+
+Per-user state directory (S3): every path flag defaults into a
+per-user state directory resolved OUTSIDE any repository — macOS
+``~/Library/Application Support/istari``, elsewhere POSIX
+``$XDG_STATE_HOME/istari`` or ``~/.local/state/istari`` — and
+``--state-dir DIR`` overrides it. An explicit flag pointing outside a
+worktree and the watched tree keeps working unchanged; an explicit flag
+pointing inside either is refused (exit 10).
 
 Opt-in local audit (``--local-audit``): when the operator passes the flag,
 after the kill-switch and lock gates pass, the watch additionally collects
@@ -51,6 +71,7 @@ from harness.probabilistic.sanitizer import (
 
 __all__ = [
     "WatchError",
+    "StatePlacementError",
     "RECORD_HEADING",
     "TRUST_LEVEL_LINE",
     "KILL_SWITCH_REFUSAL",
@@ -60,6 +81,15 @@ __all__ = [
     "EXIT_REFUSED_KILL_SWITCH",
     "EXIT_REFUSED_LOCKED",
     "EXIT_REFUSED_INPUT",
+    "EXIT_REFUSED_STATE_PLACEMENT",
+    "WATCH_PLAN_FILENAME",
+    "WATCH_EVIDENCE_FILENAME",
+    "WATCH_LOCK_FILENAME",
+    "WATCH_KILL_SWITCH_FILENAME",
+    "default_state_dir",
+    "is_inside_git_worktree",
+    "is_inside_watched_tree",
+    "validate_state_paths",
     "load_plan",
     "read_signal",
     "build_watch_record",
@@ -74,9 +104,19 @@ EXIT_REFUSED_ARGS = 2  # argparse error: missing or unknown arguments.
 EXIT_REFUSED_KILL_SWITCH = 3
 EXIT_REFUSED_LOCKED = 4
 EXIT_REFUSED_INPUT = 5  # malformed plan, missing/unreadable plan or signal.
+# S3: a resolved state, lock, kill-switch or derived evidence path that
+# falls inside a Git worktree or the watched tree is refused fail-closed
+# before any pass starts, with nothing read or written.
+EXIT_REFUSED_STATE_PLACEMENT = 10
 
 KILL_SWITCH_REFUSAL = "watch refused: kill switch present"
 LOCK_REFUSAL = "watch refused: already running"
+
+# Default watch footprint inside the per-user state directory (S3).
+WATCH_PLAN_FILENAME = "watch.plan.json"
+WATCH_EVIDENCE_FILENAME = "watch.evidence.md"
+WATCH_LOCK_FILENAME = "watch.lock"
+WATCH_KILL_SWITCH_FILENAME = "watch.kill-switch"
 
 RECORD_HEADING = "## Radagast watch record"
 TRUST_LEVEL_LINE = "1"  # Level 1 — Research: read and inspect only.
@@ -84,6 +124,104 @@ TRUST_LEVEL_LINE = "1"  # Level 1 — Research: read and inspect only.
 
 class WatchError(ValueError):
     """Raised when a watch input violates the one-pass watch contract."""
+
+
+class StatePlacementError(ValueError):
+    """Raised when a resolved Radagast state path falls inside a Git
+    worktree or the watched tree.
+
+    S3: Radagast state (daemon state file, scheduler state/plan/evidence
+    derived paths, watch lock and kill-switch) must live outside any
+    Git working tree and outside the watched tree. Refusal is
+    fail-closed: a clear error, a non-zero exit and no state read or
+    written before any pass starts.
+    """
+
+
+def default_state_dir() -> Path:
+    """Resolve the per-user Radagast state directory, outside any repo.
+
+    macOS: ``~/Library/Application Support/istari``; elsewhere POSIX
+    ``$XDG_STATE_HOME/istari`` or ``~/.local/state/istari`` when
+    ``XDG_STATE_HOME`` is unset. Every Radagast entry point routes its
+    default state/plan/evidence/lock/kill-switch paths through this
+    directory; ``--state-dir`` overrides it.
+    """
+    try:
+        home = Path.home()
+    except RuntimeError as exc:  # pragma: no cover - no home directory
+        raise StatePlacementError(
+            "cannot resolve the per-user Radagast state directory: "
+            f"no home directory: {exc}"
+        ) from exc
+    if sys.platform == "darwin":
+        base = home / "Library" / "Application Support"
+    else:
+        xdg = os.environ.get("XDG_STATE_HOME", "").strip()
+        base = Path(xdg) if xdg else home / ".local" / "state"
+    return base / "istari"
+
+
+def _resolved(path: Path) -> Path:
+    try:
+        return path.resolve()
+    except OSError:  # pragma: no cover - best-effort symlink resolution
+        return path
+
+
+def is_inside_git_worktree(path: Path) -> bool:
+    """True when ``path`` or any ancestor contains a ``.git`` entry.
+
+    A Git worktree is a directory containing ``.git`` in itself or in
+    any ancestor (the ``.git`` entry may be a file — linked worktrees
+    and submodules — or a directory).
+    """
+    for base in (Path(path), _resolved(Path(path))):
+        for candidate in (base, *base.parents):
+            if (candidate / ".git").exists():
+                return True
+    return False
+
+
+def is_inside_watched_tree(path: Path, watched_paths) -> bool:
+    """True when ``path`` is a watched path itself or sits inside a
+    watched directory.
+    """
+    target = Path(path)
+    target_resolved = _resolved(target)
+    for watched in watched_paths:
+        watched = Path(watched)
+        if target == watched or target_resolved == _resolved(watched):
+            return True
+        for root in (watched, _resolved(watched)):
+            if root.is_dir() and (
+                root in target.parents or root in target_resolved.parents
+            ):
+                return True
+    return False
+
+
+def validate_state_paths(paths, *, watched_paths=()) -> None:
+    """Fail closed: refuse any state path inside a Git worktree or the
+    watched tree, before any state is read or written.
+
+    Raises :class:`StatePlacementError` naming the first offending path
+    and the reason; the caller maps it to a clear stderr error and a
+    non-zero exit. Outside paths pass unchanged.
+    """
+    for path in paths:
+        path = Path(path)
+        if is_inside_git_worktree(path):
+            raise StatePlacementError(
+                f"state path inside a Git worktree: {path} "
+                "(a .git directory is the path or an ancestor; Radagast "
+                "state must live outside any Git worktree)"
+            )
+        if watched_paths and is_inside_watched_tree(path, watched_paths):
+            raise StatePlacementError(
+                f"state path inside the watched tree: {path} "
+                "(Radagast state must live outside the watched tree)"
+            )
 
 
 def load_plan(plan_path: Path) -> list[dict]:
@@ -251,6 +389,13 @@ def run_watch(
 ) -> int:
     """Run one watch pass and return the process exit code.
 
+    State placement is validated fail-closed before any state is read
+    or written (S3): the evidence, lock and kill-switch paths must live
+    outside any Git worktree and outside the watched tree. The plan is a
+    read-only operator input and is loaded first, so the watched tree
+    is known before the kill-switch gate is read and the lock is
+    created.
+
     ``local_audit`` opts into the read-only local observer and defense
     audit: the audit runs only after the kill-switch and lock gates pass
     and never changes the pass outcome (advisory-only, fail closed).
@@ -258,7 +403,35 @@ def run_watch(
     modules are imported lazily so a pass with the flag off never loads
     them.
     """
-    # Kill switch first: present → refuse before anything is created.
+    # Fail closed before any state read or write: an evidence, lock or
+    # kill-switch path inside a Git worktree is refused (exit 10).
+    state_paths = [evidence_path, lock_path, kill_switch_path]
+    try:
+        validate_state_paths(state_paths)
+    except StatePlacementError as exc:
+        sys.stderr.write(f"watch refused: {exc}\n")
+        return EXIT_REFUSED_STATE_PLACEMENT
+
+    # The plan is read before any state file is created, so the watched
+    # tree is known for the placement check below.
+    try:
+        signals = load_plan(plan_path)
+    except WatchError as exc:
+        sys.stderr.write(f"watch refused: {exc}\n")
+        return EXIT_REFUSED_INPUT
+
+    # Fail closed: no state, lock or kill-switch path inside the watched
+    # tree, before the gate is read and the lock is created (exit 10).
+    try:
+        validate_state_paths(
+            state_paths,
+            watched_paths=[signal["path"] for signal in signals],
+        )
+    except StatePlacementError as exc:
+        sys.stderr.write(f"watch refused: {exc}\n")
+        return EXIT_REFUSED_STATE_PLACEMENT
+
+    # Kill switch: present → refuse before anything is created.
     if os.path.lexists(str(kill_switch_path)):
         sys.stderr.write(KILL_SWITCH_REFUSAL + "\n")
         return EXIT_REFUSED_KILL_SWITCH
@@ -271,7 +444,6 @@ def run_watch(
         return EXIT_REFUSED_LOCKED
 
     try:
-        signals = load_plan(plan_path)
         entries: list[dict] = []
         for signal in signals:
             entries.append(
@@ -335,23 +507,50 @@ def build_parser() -> argparse.ArgumentParser:
     )
     watch.add_argument(
         "--plan",
-        required=True,
-        help="Plan JSON: {\"signals\": [{\"name\": ..., \"path\": ...}, ...]}",
+        default=None,
+        help=(
+            "Plan JSON: {\"signals\": [{\"name\": ..., \"path\": ...}, ...]}. "
+            f"Default: {WATCH_PLAN_FILENAME} in the state directory."
+        ),
     )
     watch.add_argument(
         "--evidence",
-        required=True,
-        help="Markdown evidence file the sanitized record is appended to.",
+        default=None,
+        help=(
+            "Markdown evidence file the sanitized record is appended to. "
+            f"Default: {WATCH_EVIDENCE_FILENAME} in the state directory."
+        ),
     )
     watch.add_argument(
         "--lock",
-        required=True,
-        help="Single-instance lock file, created atomically and released.",
+        default=None,
+        help=(
+            "Single-instance lock file, created atomically and released. "
+            f"Default: {WATCH_LOCK_FILENAME} in the state directory."
+        ),
     )
     watch.add_argument(
         "--kill-switch",
-        required=True,
-        help="File whose presence refuses the watch before anything runs.",
+        default=None,
+        help=(
+            "File whose presence refuses the watch before anything runs. "
+            f"Default: {WATCH_KILL_SWITCH_FILENAME} in the state "
+            "directory."
+        ),
+    )
+    watch.add_argument(
+        "--state-dir",
+        default=None,
+        help=(
+            "Per-user Radagast state directory for the default state, "
+            "plan, evidence, lock and kill-switch paths (default: outside "
+            "any repository — macOS ~/Library/Application Support/istari, "
+            "else $XDG_STATE_HOME/istari or ~/.local/state/istari). "
+            "Every resolved state path must live outside any Git "
+            "worktree and outside the watched tree; a path inside "
+            "either is refused fail-closed (exit 10) before any state "
+            "is read or written."
+        ),
     )
     watch.add_argument(
         "--local-audit",
@@ -370,11 +569,60 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.command == "watch":
+        try:
+            state_dir = (
+                Path(args.state_dir)
+                if args.state_dir
+                else default_state_dir()
+            )
+        except StatePlacementError as exc:
+            sys.stderr.write(f"watch refused: {exc}\n")
+            return EXIT_REFUSED_STATE_PLACEMENT
+        # Fail closed before creating anything: the state directory
+        # itself must live outside any Git worktree and outside the
+        # watched tree (when the plan is readable here). Nothing is
+        # created when the refusal fires.
+        plan_path = (
+            Path(args.plan)
+            if args.plan
+            else state_dir / WATCH_PLAN_FILENAME
+        )
+        watched_paths: list[Path] = []
+        try:
+            watched_paths = [
+                signal["path"] for signal in load_plan(plan_path)
+            ]
+        except ValueError:  # WatchError / unreadable or malformed plan.
+            watched_paths = []
+        try:
+            validate_state_paths([state_dir], watched_paths=watched_paths)
+            state_dir.mkdir(parents=True, exist_ok=True)
+        except StatePlacementError as exc:
+            sys.stderr.write(f"watch refused: {exc}\n")
+            return EXIT_REFUSED_STATE_PLACEMENT
+        except OSError as exc:
+            sys.stderr.write(
+                f"watch refused: cannot create state directory "
+                f"{state_dir}: {exc}\n"
+            )
+            return EXIT_REFUSED_STATE_PLACEMENT
         return run_watch(
-            plan_path=Path(args.plan),
-            evidence_path=Path(args.evidence),
-            lock_path=Path(args.lock),
-            kill_switch_path=Path(args.kill_switch),
+            plan_path=plan_path,
+            evidence_path=(
+                Path(args.evidence)
+                if args.evidence
+                else state_dir / WATCH_EVIDENCE_FILENAME
+            ),
+            lock_path=(
+                Path(args.lock)
+                if args.lock
+                else state_dir / WATCH_LOCK_FILENAME
+            ),
+            kill_switch_path=(
+                Path(args.kill_switch)
+                if args.kill_switch
+                else state_dir / WATCH_KILL_SWITCH_FILENAME
+            ),
             local_audit=args.local_audit,
         )
     parser.error(f"unknown command: {args.command}")

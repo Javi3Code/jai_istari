@@ -26,9 +26,13 @@ KILL_SWITCH_REFUSAL = "watch refused: kill switch present"
 LOCK_REFUSAL = "watch refused: already running"
 
 
-def run_cli(*args: str) -> subprocess.CompletedProcess:
+def run_cli(
+    *args: str, env_extra: dict | None = None
+) -> subprocess.CompletedProcess:
     env = dict(os.environ)
     env["PYTHONPATH"] = str(REPO_ROOT)
+    if env_extra:
+        env.update(env_extra)
     return subprocess.run(
         [sys.executable, "-m", "istari.radagast", *args],
         capture_output=True,
@@ -85,15 +89,6 @@ class WatchCliTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertEqual(result.stdout, "")
         self.assertIn("usage", result.stderr.lower())
-        # Missing required --plan.
-        result = run_cli(
-            "watch",
-            "--evidence", str(self.evidence_path),
-            "--lock", str(self.lock_path),
-            "--kill-switch", str(self.kill_switch_path),
-        )
-        self.assertEqual(result.returncode, 2, result.stderr)
-        self.assertIn("--plan", result.stderr)
         # Unknown argument.
         result = run_cli(*self.watch_args(), "--bogus", "x")
         self.assertEqual(result.returncode, 2, result.stderr)
@@ -101,6 +96,24 @@ class WatchCliTests(unittest.TestCase):
         # Unknown subcommand.
         result = run_cli("frobnicate")
         self.assertEqual(result.returncode, 2, result.stderr)
+
+    def test_path_flags_default_from_the_state_dir_not_cwd(self):
+        # S3: the watch path flags are no longer required — each one
+        # defaults into the per-user state directory, so a bare watch
+        # with a plan never touches the repository working tree.
+        self.assertEqual(
+            (REPO_ROOT / "watch.evidence.md").exists(), False
+        )
+        result = run_cli(
+            "watch",
+            "--plan", str(self.plan_path),
+            "--state-dir", str(self.tmp / "state-dir"),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(
+            (self.tmp / "state-dir" / "watch.evidence.md").is_file()
+        )
+        self.assertFalse((REPO_ROOT / "watch.evidence.md").exists())
 
     # ------------------------------------------------------------------
     # Kill switch (exit 3)
@@ -241,6 +254,311 @@ class WatchCliTests(unittest.TestCase):
             "existing evidence\n",
         )
         self.assertFalse(self.lock_path.exists())
+
+
+class StatePlacementHelperTests(unittest.TestCase):
+    """S3: the shared state-placement helpers (watch module)."""
+
+    def test_default_state_dir_per_platform(self):
+        from unittest import mock
+
+        from istari.radagast.watch import default_state_dir
+
+        with mock.patch("sys.platform", "linux"), mock.patch.dict(
+            os.environ, {"HOME": "/home/op"}, clear=False
+        ):
+            os.environ.pop("XDG_STATE_HOME", None)
+            self.assertEqual(
+                default_state_dir(), Path("/home/op/.local/state/istari")
+            )
+        with mock.patch("sys.platform", "linux"), mock.patch.dict(
+            os.environ,
+            {"HOME": "/home/op", "XDG_STATE_HOME": "/xdg/state"},
+        ):
+            self.assertEqual(default_state_dir(), Path("/xdg/state/istari"))
+        with mock.patch("sys.platform", "darwin"), mock.patch.dict(
+            os.environ, {"HOME": "/Users/op"}, clear=False
+        ):
+            self.assertEqual(
+                default_state_dir(),
+                Path("/Users/op/Library/Application Support/istari"),
+            )
+
+    def test_is_inside_git_worktree_detects_self_and_ancestors(self):
+        from istari.radagast.watch import is_inside_git_worktree
+
+        tmp = Path(tempfile.mkdtemp(prefix="istari-worktree-helper-"))
+        try:
+            repo = tmp / "repo"
+            (repo / "sub" / "deep").mkdir(parents=True)
+            (repo / ".git").mkdir()
+            self.assertTrue(is_inside_git_worktree(repo))
+            self.assertTrue(
+                is_inside_git_worktree(repo / "sub" / "deep" / "state.json")
+            )
+            self.assertFalse(
+                is_inside_git_worktree(tmp / "outside" / "state.json")
+            )
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_validate_state_paths_refuses_worktree_and_watched(self):
+        from istari.radagast.watch import (
+            StatePlacementError,
+            validate_state_paths,
+        )
+
+        tmp = Path(tempfile.mkdtemp(prefix="istari-validate-helper-"))
+        try:
+            repo = tmp / "repo"
+            repo.mkdir()
+            (repo / ".git").mkdir()
+            outside = tmp / "outside"
+            outside.mkdir()
+            # Outside paths pass.
+            validate_state_paths(
+                [outside / "state.json", outside / "watch.lock"]
+            )
+            # A path inside a Git worktree is refused, naming it.
+            with self.assertRaises(StatePlacementError) as ctx:
+                validate_state_paths([repo / "state.json"])
+            self.assertIn(str(repo / "state.json"), str(ctx.exception))
+            # A watched directory makes everything inside it refused;
+            # an outside path passes even with watched paths declared.
+            watched = tmp / "watched"
+            watched.mkdir()
+            (watched / "signal.log").write_text("alpha\n", encoding="utf-8")
+            validate_state_paths(
+                [outside / "state.json"], watched_paths=[watched]
+            )
+            with self.assertRaises(StatePlacementError) as ctx:
+                validate_state_paths(
+                    [watched / "state.json"], watched_paths=[watched]
+                )
+            self.assertIn("watched tree", str(ctx.exception))
+            # The watched path itself is refused too.
+            with self.assertRaises(StatePlacementError):
+                validate_state_paths(
+                    [watched / "signal.log"], watched_paths=[watched]
+                )
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class StateDirContractTests(unittest.TestCase):
+    """S3: Radagast state lives outside any Git worktree and outside the
+    watched tree; ``--state-dir`` overrides the per-user default and any
+    resolved path inside a worktree or the watched tree is refused
+    fail-closed (exit 10) before any state is read or written."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="istari-radagast-statedir-"))
+        # A fake Git worktree: a directory containing ``.git``.
+        self.repo = self.tmp / "fake-repo"
+        (self.repo / "nested").mkdir(parents=True)
+        (self.repo / ".git").mkdir()
+        # A watched tree: a directory holding the declared signal.
+        self.watched = self.tmp / "watched"
+        self.watched.mkdir()
+        self.signal = self.watched / "signal.log"
+        self.signal.write_text("alpha signal line\n", encoding="utf-8")
+        self.plan_path = self.tmp / "plan.json"
+        self.plan_path.write_text(
+            json.dumps(
+                {"signals": [{"name": "alpha", "path": str(self.signal)}]}
+            ),
+            encoding="utf-8",
+        )
+        # A plan whose watched path is the watched DIRECTORY itself: any
+        # state path inside it is inside the watched tree (S3).
+        self.dir_plan_path = self.tmp / "dir-plan.json"
+        self.dir_plan_path.write_text(
+            json.dumps(
+                {
+                    "signals": [
+                        {"name": "watched-dir", "path": str(self.watched)}
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        # Controlled per-user environment for the default resolution.
+        self.home = self.tmp / "home"
+        self.xdg = self.tmp / "xdg-state"
+        self.state_dir = self.tmp / "state-dir"
+        self.env_extra = {
+            "HOME": str(self.home),
+            "XDG_STATE_HOME": str(self.xdg),
+        }
+        # Artifacts the old cwd-default contract could drop in the
+        # repository working tree; the test removes its own footprint.
+        self.repo_artifacts = [
+            "watch.plan.json",
+            "watch.evidence.md",
+            "watch.lock",
+            "watch.kill-switch",
+        ]
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+        for name in self.repo_artifacts:
+            path = REPO_ROOT / name
+            if path.exists():
+                path.unlink()
+
+    def expected_default_state_dir(self) -> Path:
+        if sys.platform == "darwin":
+            return self.home / "Library" / "Application Support" / "istari"
+        return self.xdg / "istari"
+
+    def test_default_state_paths_resolve_outside_the_repo(self):
+        result = run_cli(
+            "watch",
+            "--plan", str(self.plan_path),
+            env_extra=self.env_extra,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "watch ok: 1 signals\n")
+        default_dir = self.expected_default_state_dir()
+        evidence = default_dir / "watch.evidence.md"
+        self.assertTrue(evidence.is_file(), result.stdout)
+        self.assertIn("alpha", evidence.read_text(encoding="utf-8"))
+        # The default resolves outside the repository working tree.
+        self.assertNotIn(REPO_ROOT, default_dir.parents)
+        for name in self.repo_artifacts:
+            self.assertFalse((REPO_ROOT / name).exists())
+
+    def test_explicit_state_dir_option_works(self):
+        result = run_cli(
+            "watch",
+            "--plan", str(self.plan_path),
+            "--state-dir", str(self.state_dir),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "watch ok: 1 signals\n")
+        evidence = self.state_dir / "watch.evidence.md"
+        self.assertTrue(evidence.is_file())
+        self.assertIn("alpha", evidence.read_text(encoding="utf-8"))
+        # The lock is released at the end of a successful pass.
+        self.assertFalse((self.state_dir / "watch.lock").exists())
+
+    def test_explicit_lock_inside_git_worktree_refused(self):
+        lock = self.repo / "nested" / "watch.lock"
+        evidence = self.tmp / "evidence.md"
+        result = run_cli(
+            "watch",
+            "--plan", str(self.plan_path),
+            "--evidence", str(evidence),
+            "--lock", str(lock),
+            "--kill-switch", str(self.tmp / "kill-switch"),
+        )
+        self.assertEqual(result.returncode, 10, result.stderr)
+        self.assertIn("watch refused", result.stderr)
+        self.assertIn("worktree", result.stderr)
+        # Fail closed: nothing written before the refusal.
+        self.assertFalse(lock.exists())
+        self.assertFalse(evidence.exists())
+
+    def test_explicit_evidence_ancestor_inside_git_worktree_refused(self):
+        evidence = self.repo / "nested" / "deep" / "evidence.md"
+        result = run_cli(
+            "watch",
+            "--plan", str(self.plan_path),
+            "--evidence", str(evidence),
+            "--lock", str(self.tmp / "watch.lock"),
+            "--kill-switch", str(self.tmp / "kill-switch"),
+        )
+        self.assertEqual(result.returncode, 10, result.stderr)
+        self.assertIn("worktree", result.stderr)
+        self.assertFalse((self.repo / "nested" / "deep").exists())
+
+    def test_state_dir_inside_git_worktree_refused(self):
+        result = run_cli(
+            "watch",
+            "--plan", str(self.plan_path),
+            "--state-dir", str(self.repo / "state"),
+        )
+        self.assertEqual(result.returncode, 10, result.stderr)
+        self.assertIn("watch refused", result.stderr)
+        self.assertFalse((self.repo / "state").exists())
+
+    def test_kill_switch_inside_git_worktree_refused(self):
+        kill_switch = self.repo / "kill-switch"
+        result = run_cli(
+            "watch",
+            "--plan", str(self.plan_path),
+            "--evidence", str(self.tmp / "evidence.md"),
+            "--lock", str(self.tmp / "watch.lock"),
+            "--kill-switch", str(kill_switch),
+        )
+        self.assertEqual(result.returncode, 10, result.stderr)
+        self.assertIn("worktree", result.stderr)
+        self.assertFalse(kill_switch.exists())
+
+    def test_lock_inside_watched_tree_refused(self):
+        lock = self.watched / "watch.lock"
+        evidence = self.tmp / "evidence.md"
+        result = run_cli(
+            "watch",
+            "--plan", str(self.dir_plan_path),
+            "--evidence", str(evidence),
+            "--lock", str(lock),
+            "--kill-switch", str(self.tmp / "kill-switch"),
+        )
+        self.assertEqual(result.returncode, 10, result.stderr)
+        self.assertIn("watch refused", result.stderr)
+        self.assertIn("watched tree", result.stderr)
+        # Fail closed: no lock created, no evidence written.
+        self.assertFalse(lock.exists())
+        self.assertFalse(evidence.exists())
+
+    def test_kill_switch_inside_watched_tree_refused_not_exit_3(self):
+        # The placement refusal wins over the kill-switch gate: the
+        # path is refused before the gate is even read.
+        kill_switch = self.watched / "kill-switch"
+        kill_switch.write_text("halt\n", encoding="utf-8")
+        result = run_cli(
+            "watch",
+            "--plan", str(self.dir_plan_path),
+            "--evidence", str(self.tmp / "evidence.md"),
+            "--lock", str(self.tmp / "watch.lock"),
+            "--kill-switch", str(kill_switch),
+        )
+        self.assertEqual(result.returncode, 10, result.stderr)
+        self.assertIn("watched tree", result.stderr)
+        self.assertNotIn(KILL_SWITCH_REFUSAL, result.stderr)
+        self.assertFalse((self.tmp / "watch.lock").exists())
+        self.assertFalse((self.tmp / "evidence.md").exists())
+
+    def test_outside_explicit_paths_keep_prior_behavior(self):
+        # PRESERVE: explicit flags pointing outside a worktree and the
+        # watched tree keep the full prior pass behavior.
+        evidence = self.tmp / "evidence.md"
+        lock = self.tmp / "watch.lock"
+        kill_switch = self.tmp / "kill-switch"
+        result = run_cli(
+            "watch",
+            "--plan", str(self.plan_path),
+            "--evidence", str(evidence),
+            "--lock", str(lock),
+            "--kill-switch", str(kill_switch),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "watch ok: 1 signals\n")
+        self.assertEqual(
+            evidence.read_text(encoding="utf-8").count(RECORD_HEADING), 1
+        )
+        self.assertFalse(lock.exists())
+        self.assertFalse(kill_switch.exists())
+
+    def test_watch_help_documents_state_dir(self):
+        result = run_cli("watch", "--help")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # argparse wraps help lines; compare on whitespace-normalized text.
+        help_text = " ".join(result.stdout.split())
+        self.assertIn("--state-dir", help_text)
+        self.assertIn("Git worktree", help_text)
+        self.assertIn("exit 10", help_text)
 
 
 if __name__ == "__main__":

@@ -32,9 +32,13 @@ RECORD_HEADING = "## Radagast watch record"
 KILL_SWITCH_REFUSAL = "watch refused: kill switch present"
 
 
-def run_cli(*args: str) -> subprocess.CompletedProcess:
+def run_cli(
+    *args: str, env_extra: dict | None = None
+) -> subprocess.CompletedProcess:
     env = dict(os.environ)
     env["PYTHONPATH"] = str(REPO_ROOT)
+    if env_extra:
+        env.update(env_extra)
     return subprocess.run(
         [sys.executable, "-m", "istari.radagast", *args],
         capture_output=True,
@@ -788,6 +792,208 @@ class PlanWriteRefusalTests(unittest.TestCase):
         self.assertEqual(result.returncode, 7, result.stderr)
         self.assertIn("scheduler refused", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
+
+
+class StatePlacementTests(unittest.TestCase):
+    """S3: the scheduler state file and its derived plan/evidence/lock/
+    kill-switch paths must live outside any Git worktree and outside the
+    watched tree. ``--state-dir`` overrides the per-user default; any
+    resolved path inside a worktree or the watched tree is refused
+    fail-closed (exit 10) before any state is read or written."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="istari-radagast-sched-state-"))
+        self.watched = self.tmp / "watched"
+        self.watched.mkdir()
+        self.signal = self.watched / "signal.log"
+        self.signal.write_text("alpha signal line\n", encoding="utf-8")
+        # A fake Git worktree: a directory containing ``.git``.
+        self.repo = self.tmp / "fake-repo"
+        (self.repo / ".git").mkdir(parents=True)
+        self.home = self.tmp / "home"
+        self.xdg = self.tmp / "xdg-state"
+        self.state_dir = self.tmp / "state-dir"
+        self.env_extra = {
+            "HOME": str(self.home),
+            "XDG_STATE_HOME": str(self.xdg),
+        }
+        # Default footprint names; the old cwd-default contract could
+        # drop these in the repository working tree — the test removes
+        # its own footprint. The legacy cwd-default names use the full
+        # state stem (``radagast-state.*``); the new contract derives
+        # them from the state-dir default (``radagast.*``).
+        self.repo_artifacts = [
+            "radagast-state.json",
+            "radagast.plan.json",
+            "radagast.evidence.md",
+            "radagast.lock",
+            "radagast.kill-switch",
+            "radagast-state.plan.json",
+            "radagast-state.evidence.md",
+            "radagast-state.lock",
+            "radagast-state.kill-switch",
+        ]
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+        for name in self.repo_artifacts:
+            path = REPO_ROOT / name
+            if path.exists():
+                path.unlink()
+
+    def expected_default_state_dir(self) -> Path:
+        if sys.platform == "darwin":
+            return self.home / "Library" / "Application Support" / "istari"
+        return self.xdg / "istari"
+
+    def run_scheduled_cli(self, *extra: str, env_extra: dict | None = None):
+        return run_cli(
+            "run-scheduled",
+            "--once",
+            "--interval", "60",
+            "--paths", str(self.signal),
+            *extra,
+            env_extra=env_extra,
+        )
+
+    def test_default_state_resolves_outside_the_repo(self):
+        result = self.run_scheduled_cli(env_extra=self.env_extra)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        default_dir = self.expected_default_state_dir()
+        state_path = default_dir / "radagast-state.json"
+        self.assertTrue(state_path.is_file(), result.stdout)
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(state["runs"], 1)
+        self.assertEqual(state["last_status"], "ok")
+        # The derived plan/evidence/lock/kill-switch sit next to the
+        # state file, outside the repository.
+        self.assertTrue((default_dir / "radagast-state.plan.json").is_file())
+        self.assertTrue(
+            (default_dir / "radagast-state.evidence.md").is_file()
+        )
+        self.assertNotIn(REPO_ROOT, default_dir.parents)
+        for name in self.repo_artifacts:
+            self.assertFalse((REPO_ROOT / name).exists())
+
+    def test_explicit_state_dir_option_works(self):
+        result = self.run_scheduled_cli("--state-dir", str(self.state_dir))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(
+            (self.state_dir / "radagast-state.json").is_file()
+        )
+        self.assertTrue(
+            (self.state_dir / "radagast-state.evidence.md").is_file()
+        )
+        state = json.loads(
+            (self.state_dir / "radagast-state.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(state["runs"], 1)
+
+    def test_explicit_state_inside_git_worktree_refused(self):
+        state_path = self.repo / "radagast-state.json"
+        result = self.run_scheduled_cli("--state", str(state_path))
+        self.assertEqual(result.returncode, 10, result.stderr)
+        self.assertIn("scheduler refused", result.stderr)
+        self.assertIn("worktree", result.stderr)
+        # Fail closed: no state and no derived path written.
+        self.assertFalse(state_path.exists())
+        self.assertFalse((self.repo / "radagast-state.evidence.md").exists())
+        self.assertFalse((self.repo / "radagast-state.lock").exists())
+
+    def test_explicit_state_ancestor_inside_git_worktree_refused(self):
+        state_path = self.repo / "nested" / "deep" / "radagast-state.json"
+        result = self.run_scheduled_cli("--state", str(state_path))
+        self.assertEqual(result.returncode, 10, result.stderr)
+        self.assertIn("worktree", result.stderr)
+        self.assertFalse((self.repo / "nested").exists())
+
+    def test_state_dir_inside_git_worktree_refused(self):
+        result = self.run_scheduled_cli(
+            "--state-dir", str(self.repo / "state")
+        )
+        self.assertEqual(result.returncode, 10, result.stderr)
+        self.assertIn("scheduler refused", result.stderr)
+        self.assertFalse((self.repo / "state").exists())
+
+    def test_explicit_state_inside_watched_tree_refused(self):
+        # The watched path is a directory: a state file nested inside
+        # it is inside the watched tree.
+        nested = self.watched / "nested"
+        nested.mkdir()
+        state_path = nested / "radagast-state.json"
+        result = run_cli(
+            "run-scheduled",
+            "--once",
+            "--interval", "60",
+            "--paths", str(self.watched),
+            "--state", str(state_path),
+        )
+        self.assertEqual(result.returncode, 10, result.stderr)
+        self.assertIn("scheduler refused", result.stderr)
+        self.assertIn("watched tree", result.stderr)
+        self.assertFalse(state_path.exists())
+        self.assertFalse((nested / "radagast-state.evidence.md").exists())
+
+    def test_directory_watched_path_with_state_inside_it_refused(self):
+        # The watched path is a directory: any state file inside it is
+        # inside the watched tree.
+        result = run_cli(
+            "run-scheduled",
+            "--once",
+            "--interval", "60",
+            "--paths", str(self.watched),
+            "--state", str(self.watched / "radagast-state.json"),
+        )
+        self.assertEqual(result.returncode, 10, result.stderr)
+        self.assertIn("watched tree", result.stderr)
+        self.assertFalse((self.watched / "radagast-state.json").exists())
+
+    def test_library_refuses_state_inside_worktree_before_any_io(self):
+        from istari.radagast.scheduler import run_scheduled
+        from istari.radagast.watch import StatePlacementError
+
+        state_path = self.repo / "radagast-state.json"
+        runner = CountingRunner()
+        with self.assertRaises(StatePlacementError) as ctx:
+            run_scheduled(
+                paths=[self.signal],
+                interval_seconds=60,
+                state_path=state_path,
+                clock=FakeClock(),
+                runner=runner,
+            )
+        self.assertIn("worktree", str(ctx.exception))
+        # Refusal happens before any pass and before any state read or
+        # write.
+        self.assertEqual(runner.calls, [])
+        self.assertFalse(state_path.exists())
+
+    def test_outside_explicit_state_keeps_prior_behavior(self):
+        # PRESERVE: an explicit --state outside a worktree and the
+        # watched tree keeps the prior pass behavior and exit codes.
+        state_path = self.tmp / "state.json"
+        result = run_cli(
+            "run-scheduled",
+            "--once",
+            "--interval", "60",
+            "--paths", str(self.signal),
+            "--state", str(state_path),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("watch ok: 1 signals", result.stdout)
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(state["runs"], 1)
+        self.assertEqual(state["last_exit_code"], 0)
+
+    def test_run_scheduled_help_documents_state_dir(self):
+        result = run_cli("run-scheduled", "--help")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # argparse wraps help lines; compare on whitespace-normalized text.
+        help_text = " ".join(result.stdout.split())
+        self.assertIn("--state-dir", help_text)
+        self.assertIn("Git worktree", help_text)
 
 
 if __name__ == "__main__":

@@ -34,9 +34,13 @@ SKIP_KILL_SWITCH = "kill switch present"
 SKIP_LOCK = "already running"
 
 
-def run_cli(*args: str) -> subprocess.CompletedProcess:
+def run_cli(
+    *args: str, env_extra: dict | None = None
+) -> subprocess.CompletedProcess:
     env = dict(os.environ)
     env["PYTHONPATH"] = str(REPO_ROOT)
+    if env_extra:
+        env.update(env_extra)
     return subprocess.run(
         [sys.executable, "-m", "istari.radagast", *args],
         capture_output=True,
@@ -536,16 +540,22 @@ class CliDaemonTests(DaemonTestBase):
         self.assertEqual(state["last_status"], "error")
         self.assertIsNone(state["last_exit_code"])
 
-    def test_cli_missing_plan_exit_2(self):
+    def test_cli_missing_interval_exit_2(self):
+        # --interval stays required: a missing required argument is an
+        # argparse error (exit 2). The path flags (--plan and friends)
+        # are no longer required — each defaults into the state
+        # directory (S3) — so the missing-argument contract is pinned
+        # through --interval instead.
         result = run_cli(
             "daemon",
+            "--plan", str(self.plan_path),
             "--evidence", str(self.evidence_path),
             "--lock", str(self.lock_path),
             "--kill-switch", str(self.kill_switch_path),
-            "--interval", "60",
+            "--state", str(self.state_path),
         )
         self.assertEqual(result.returncode, 2, result.stderr)
-        self.assertIn("--plan", result.stderr)
+        self.assertIn("--interval", result.stderr)
 
     def test_cli_malformed_state_exit_7(self):
         self.state_path.write_text("{ not json", encoding="utf-8")
@@ -1027,6 +1037,186 @@ class NoAutoStartTests(DaemonTestBase):
             subprocess.Popen = original_popen  # type: ignore[assignment]
         self.assertEqual(code, 0, err.getvalue())
         self.assertEqual(calls, [])
+
+
+class StatePlacementTests(DaemonTestBase):
+    """S3: the daemon state file and the default evidence/lock/kill-switch
+    paths must live outside any Git worktree and outside the watched
+    tree. ``--state-dir`` overrides the per-user default; any resolved
+    path inside a worktree or the watched tree is refused fail-closed
+    (exit 10) before any state is read or written."""
+
+    def setUp(self):
+        super().setUp()
+        # A watched tree: a directory holding the plan's signal.
+        self.watched = self.tmp / "watched"
+        self.watched.mkdir()
+        self.watched_signal = self.watched / "signal.log"
+        self.watched_signal.write_text("beta signal line\n", encoding="utf-8")
+        self.watched_plan = self.tmp / "watched-plan.json"
+        self.watched_plan.write_text(
+            json.dumps(
+                {
+                    "signals": [
+                        {
+                            "name": "watched-dir",
+                            "path": str(self.watched),
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        # A fake Git worktree: a directory containing ``.git``.
+        self.fake_repo = self.tmp / "fake-repo"
+        self.fake_repo.mkdir()
+        (self.fake_repo / ".git").mkdir()
+        self.home = self.tmp / "home"
+        self.xdg = self.tmp / "xdg-state"
+        self.explicit_state_dir = self.tmp / "state-dir"
+        self.env_extra = {
+            "HOME": str(self.home),
+            "XDG_STATE_HOME": str(self.xdg),
+        }
+        # Default footprint names; the old cwd-default contract could
+        # drop these in the repository working tree — the test removes
+        # its own footprint.
+        self.repo_artifacts = [
+            "radagast-daemon-state.json",
+            "daemon.plan.json",
+            "daemon.evidence.md",
+            "daemon.lock",
+            "daemon.kill-switch",
+        ]
+
+    def tearDown(self):
+        super().tearDown()
+        for name in self.repo_artifacts:
+            path = REPO_ROOT / name
+            if path.exists():
+                path.unlink()
+
+    def expected_default_state_dir(self) -> Path:
+        if sys.platform == "darwin":
+            return self.home / "Library" / "Application Support" / "istari"
+        return self.xdg / "istari"
+
+    def test_default_state_resolves_outside_the_repo(self):
+        result = run_cli(
+            "daemon",
+            "--plan", str(self.plan_path),
+            "--interval", "60",
+            "--max-passes", "1",
+            env_extra=self.env_extra,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        default_dir = self.expected_default_state_dir()
+        state_path = default_dir / "radagast-daemon-state.json"
+        self.assertTrue(state_path.is_file(), result.stderr)
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(state["runs"], 1)
+        self.assertEqual(state["last_status"], "ok")
+        # The default evidence/lock/kill-switch also live in the state
+        # directory, outside the repository working tree.
+        self.assertTrue((default_dir / "daemon.evidence.md").is_file())
+        self.assertFalse((default_dir / "daemon.lock").exists())
+        self.assertNotIn(REPO_ROOT, default_dir.parents)
+        for name in self.repo_artifacts:
+            self.assertFalse((REPO_ROOT / name).exists())
+
+    def test_explicit_state_dir_option_works(self):
+        result = run_cli(
+            "daemon",
+            "--plan", str(self.plan_path),
+            "--state-dir", str(self.explicit_state_dir),
+            "--interval", "60",
+            "--max-passes", "1",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(
+            (self.explicit_state_dir / "radagast-daemon-state.json").is_file()
+        )
+        self.assertTrue(
+            (self.explicit_state_dir / "daemon.evidence.md").is_file()
+        )
+
+    def test_explicit_state_inside_git_worktree_refused(self):
+        state_path = self.fake_repo / "radagast-daemon-state.json"
+        result = run_cli(
+            "daemon",
+            "--plan", str(self.plan_path),
+            "--evidence", str(self.evidence_path),
+            "--lock", str(self.lock_path),
+            "--kill-switch", str(self.kill_switch_path),
+            "--state", str(state_path),
+            "--interval", "60",
+            "--max-passes", "1",
+        )
+        self.assertEqual(result.returncode, 10, result.stderr)
+        self.assertIn("daemon refused", result.stderr)
+        self.assertIn("worktree", result.stderr)
+        # Fail closed: no state, evidence or lock written.
+        self.assertFalse(state_path.exists())
+        self.assertFalse(self.evidence_path.exists())
+        self.assertFalse(self.lock_path.exists())
+
+    def test_explicit_state_inside_watched_tree_refused(self):
+        # The plan's watched path is the watched directory: a state
+        # file inside it is inside the watched tree.
+        state_path = self.watched / "radagast-daemon-state.json"
+        result = run_cli(
+            "daemon",
+            "--plan", str(self.watched_plan),
+            "--evidence", str(self.evidence_path),
+            "--lock", str(self.lock_path),
+            "--kill-switch", str(self.kill_switch_path),
+            "--state", str(state_path),
+            "--interval", "60",
+            "--max-passes", "1",
+        )
+        self.assertEqual(result.returncode, 10, result.stderr)
+        self.assertIn("daemon refused", result.stderr)
+        self.assertIn("watched tree", result.stderr)
+        self.assertFalse(state_path.exists())
+        self.assertFalse(self.evidence_path.exists())
+
+    def test_library_refuses_state_inside_worktree_before_any_io(self):
+        from istari.radagast.daemon import run_daemon
+        from istari.radagast.watch import StatePlacementError
+
+        runner = CountingRunner()
+        with self.assertRaises(StatePlacementError) as ctx:
+            self.run_daemon(
+                state_path=self.fake_repo / "daemon-state.json",
+                clock=FakeClock(),
+                runner=runner,
+            )
+        self.assertIn("worktree", str(ctx.exception))
+        # Refusal happens before any pass and before any state read or
+        # write.
+        self.assertEqual(runner.calls, [])
+        self.assertFalse(self.state_path.exists())
+        self.assertFalse(self.evidence_path.exists())
+
+    def test_outside_explicit_state_keeps_prior_behavior(self):
+        # PRESERVE: an explicit --state outside a worktree and the
+        # watched tree keeps the prior bounded-run behavior.
+        result = run_cli(
+            *self.daemon_args("--interval", "60", "--max-passes", "1")
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("watch ok: 1 signals", result.stdout)
+        state = self.read_state()
+        self.assertEqual(state["runs"], 1)
+        self.assertEqual(state["last_status"], "ok")
+
+    def test_daemon_help_documents_state_dir(self):
+        result = run_cli("daemon", "--help")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # argparse wraps help lines; compare on whitespace-normalized text.
+        help_text = " ".join(result.stdout.split())
+        self.assertIn("--state-dir", help_text)
+        self.assertIn("Git worktree", help_text)
 
 
 if __name__ == "__main__":
