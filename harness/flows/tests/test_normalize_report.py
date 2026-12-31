@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -927,6 +928,66 @@ class CliTests(unittest.TestCase):
         for name in normalize_report.SCANNER_NAMES:
             self.assertEqual(document["inputs"][name]["status"], "not-provided")
         self.assertFalse(document["coverage_complete"])
+
+
+class DirectFileInvocationTests(unittest.TestCase):
+    """R3-001: direct file invocation works without the repo root on sys.path.
+
+    ``python3 harness/flows/normalize_report.py`` from a fresh checkout puts
+    only this file's directory on ``sys.path``, so the repository package is
+    genuinely not importable (PYTHONPATH is cleared from the subprocess
+    environment so the bug cannot be masked). Direct invocation must work
+    again while ``SCANNER_NAMES`` still derives from
+    ``harness.gate.scanner_registry`` — no literal scanner list.
+    """
+
+    def setUp(self):
+        self.repo_root = Path(normalize_report.__file__).resolve().parents[2]
+        self.script = self.repo_root / "harness" / "flows" / "normalize_report.py"
+
+    def run_direct(self, *args):
+        env = dict(os.environ)
+        env.pop("PYTHONPATH", None)
+        return subprocess.run(
+            [sys.executable, str(self.script), *args],
+            cwd=str(self.repo_root),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+
+    def test_direct_file_invocation_help_exits_zero(self):
+        result = self.run_direct("--help")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("usage:", result.stdout)
+
+    def test_direct_file_invocation_runs_and_derives_scanner_names(self):
+        result = self.run_direct("--generated-at", GENERATED_AT)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        document = json.loads(result.stdout)
+        from harness.gate import scanner_registry
+
+        self.assertEqual(
+            set(document["inputs"]),
+            {spec.name for spec in scanner_registry.SCANNERS},
+        )
+        self.assertFalse(document["coverage_complete"])
+
+    def test_module_invocation_is_unchanged(self):
+        # PRESERVE: the normal package invocation keeps working identically.
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(self.repo_root)
+        result = subprocess.run(
+            [sys.executable, "-m", "harness.flows.normalize_report", "--help"],
+            cwd=str(self.repo_root),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("usage:", result.stdout)
 
 
 if __name__ == "__main__":

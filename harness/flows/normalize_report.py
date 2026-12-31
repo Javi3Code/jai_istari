@@ -45,6 +45,12 @@ CLI:
         [--title TITLE] [--generated-at ISO8601] \
         [--format json|markdown] [--output PATH] [--force]
 
+Direct file invocation (``python3 harness/flows/normalize_report.py``) also
+works from a fresh checkout without the repository root on ``sys.path``:
+the module bootstraps the repository root onto ``sys.path`` when the
+repository package is not importable, so ``SCANNER_NAMES`` keeps deriving
+from ``harness.gate.scanner_registry`` in every execution mode.
+
 The normalized document is written to ``--output`` when given (the only file
 this flow ever writes; atomic via sibling temp file plus rename, refused when
 it collides with an input path or would silently overwrite an existing file
@@ -66,7 +72,22 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Mapping
 
-from harness.gate.scanner_registry import SCANNERS
+try:
+    from harness.gate.scanner_registry import SCANNERS
+except ModuleNotFoundError:
+    # R3-001: direct file invocation (``python3 harness/flows/normalize_report.py``)
+    # from a fresh checkout puts only this file's directory on ``sys.path``,
+    # so the repository package is not importable and the CLI used to fail
+    # during import. Put the repository root (two levels above this file)
+    # on ``sys.path`` and retry, so direct invocation works again while
+    # ``SCANNER_NAMES`` still derives from the single registry — no literal
+    # scanner list. Normal package invocation
+    # (``python3 -m harness.flows.normalize_report``) never reaches this
+    # fallback: the package import succeeds there, so the behavior is
+    # identical in both modes. The registry is dependency-free (stdlib
+    # only), so this import cannot fail for any other reason.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from harness.gate.scanner_registry import SCANNERS
 
 # S4: the scanner list derives from the single declarative registry
 # (harness/gate/scanner_registry.py) — no duplicated scanner list. The value
