@@ -25,6 +25,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -47,6 +48,13 @@ STATUS_ERROR = "error"
 # (R4-ISOLATION-PREEXEC-FN-UNSAFE): ``spec.timeout=None`` must never mean
 # "run forever".
 DEFAULT_TIMEOUT_SECONDS = 300.0
+
+# Bounded reap deadline for the S5 interrupt path
+# (R4-ORPHANED-CHILD-ON-INTERRUPT): after the process-group SIGKILL the
+# direct child is polled with this deadline instead of blocking forever,
+# so a child stuck in uninterruptible sleep can never stall the handler
+# that must re-raise the interruption.
+BOUNDED_REAP_SECONDS = 2.0
 
 # Resource limits the local backend can enforce through the stdlib
 # ``resource`` module (hard limit is preserved; only the soft limit is set).
@@ -180,6 +188,12 @@ class LocalUnprivilegedBackend(IsolationBackend):
     ``start_new_session=True`` so it leads its own process group, and on
     ``subprocess.TimeoutExpired`` the whole process group is killed
     (``os.killpg`` SIGKILL) so long-lived descendants never survive.
+
+    Interrupt safety (S5, R4-ORPHANED-CHILD-ON-INTERRUPT): any other
+    interruption (``KeyboardInterrupt`` or ANY ``BaseException``) during
+    the wait kills the whole process group the same way (with a bounded
+    reap), closes the pipes and re-raises the interruption unchanged — an
+    orphan child never survives and the interrupt is never swallowed.
     """
 
     name = "local-unprivileged"
@@ -389,6 +403,26 @@ class LocalUnprivilegedBackend(IsolationBackend):
                 reason=f"timed out after {timeout}s",
                 details={"timed_out": True},
             )
+        except BaseException:
+            # S5 (R4-ORPHANED-CHILD-ON-INTERRUPT): an interruption (a
+            # KeyboardInterrupt or ANY other BaseException) during the
+            # wait must not leave the child's process group alive — the
+            # child was launched with ``start_new_session=True``, so the
+            # whole group takes SIGKILL together with the direct child
+            # (the same group-kill helper the timeout path uses, with a
+            # bounded reap so a stuck child can never stall this handler),
+            # the pipes are closed and the interruption is re-raised
+            # unchanged. Fail closed: an orphan child never survives and
+            # the interrupt is never swallowed; the timeout contract above
+            # stays untouched.
+            self._kill_process_group(process, bounded=True)
+            for stream in (process.stdout, process.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            raise
         return RunResult(
             status=STATUS_OK,
             backend=self.name,
@@ -399,8 +433,8 @@ class LocalUnprivilegedBackend(IsolationBackend):
         )
 
     @staticmethod
-    def _kill_process_group(process) -> None:
-        """SIGKILL the whole process group of a timed-out child (T1.3).
+    def _kill_process_group(process, *, bounded: bool = False) -> None:
+        """SIGKILL the whole process group of a killed child (T1.3/S5).
 
         The child was launched with ``start_new_session=True``, so its pid
         is the process-group id and ``os.killpg`` reaches every descendant
@@ -409,6 +443,13 @@ class LocalUnprivilegedBackend(IsolationBackend):
         a permission problem (PermissionError) — because the timeout
         contract (STATUS_ERROR + timed_out) must never be replaced by an
         exception.
+
+        With ``bounded=True`` (the S5 interrupt path) the final reap polls
+        the direct child with a ``BOUNDED_REAP_SECONDS`` deadline instead
+        of blocking forever, so a child stuck in uninterruptible sleep can
+        never stall the handler that must re-raise the interruption; the
+        default (timeout path) keeps the original unbounded best-effort
+        reap unchanged.
         """
         pid = getattr(process, "pid", None)
         if (
@@ -424,6 +465,15 @@ class LocalUnprivilegedBackend(IsolationBackend):
             # PermissionError: the group is not ours to signal. Both are
             # benign here — the timeout result is still returned.
             pass
+        if bounded:
+            # S5 (R4-ORPHANED-CHILD-ON-INTERRUPT): bounded reap — the
+            # interruption handler must never block on a stuck child.
+            deadline = time.monotonic() + BOUNDED_REAP_SECONDS
+            while process.poll() is None:
+                if time.monotonic() >= deadline:
+                    return
+                time.sleep(0.05)
+            return
         try:
             process.wait()
         except Exception:  # pragma: no cover - reap is best-effort

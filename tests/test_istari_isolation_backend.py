@@ -137,6 +137,51 @@ def _imported_roots(path: Path) -> set[str]:
     return roots
 
 
+def _kill_quietly(pid: int) -> None:
+    """Best-effort SIGKILL of one pid; used only as test cleanup."""
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def _wait_gone(pid: int, timeout: float = 10.0) -> bool:
+    """True when ``pid`` no longer names a live process (bounded poll)."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
+def _wait_recorded_pids(
+    pid_file: Path, timeout: float = 15.0
+) -> tuple[int, int]:
+    """Bounded wait until the child recorded ``child grandchild`` pids.
+
+    Polls the pid file until it holds exactly two integers (the child
+    writes them in a single short write after spawning its grandchild);
+    returns ``(child_pid, grandchild_pid)``. Raises ``AssertionError``
+    when the deadline expires first.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            values = pid_file.read_text().split()
+        except OSError:
+            values = []
+        if len(values) == 2:
+            return int(values[0]), int(values[1])
+        time.sleep(0.02)
+    raise AssertionError(
+        f"{pid_file} never recorded the child process group pids"
+    )
+
+
 def _module_level_import_roots(path: Path) -> set[str]:
     """Module-level import roots, excluding ``if TYPE_CHECKING`` guards.
 
@@ -834,6 +879,134 @@ class TestLocalUnprivilegedDenyByDefault(unittest.TestCase):
                 result = resolve_backend("local-unprivileged").run(spec)
                 self.assertEqual(result.status, "error")
                 self.assertIn("execution failed", result.reason or "")
+
+
+class TestInterruptSafeProcessGroupTermination(unittest.TestCase):
+    """S5 (R4-ORPHANED-CHILD-ON-INTERRUPT): the local backend child is
+    launched in its own session/process group (``start_new_session=True``);
+    an interruption during the wait — not only ``subprocess.TimeoutExpired``
+    — must terminate the whole process group, and the interruption must be
+    re-raised unchanged. Every assertion goes through the public
+    ``LocalUnprivilegedBackend.run`` interface and observes the real child
+    process group; the timeout contract is pinned separately by the
+    PRESERVE test below and the existing timeout tests in
+    ``TestLocalUnprivilegedDenyByDefault``."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.directory = Path(self._tmp.name)
+        self.pid_file = self.directory / "child-pids.txt"
+
+    def _family_child_code(self) -> str:
+        """A real short-lived Python child that spawns a grandchild in its
+        own process group, records both pids, then blocks. The backend
+        launches the child with ``start_new_session=True``, so child and
+        grandchild share one process group that ``os.killpg`` reaches
+        together."""
+        return (
+            "import os, subprocess, sys, time\n"
+            "grandchild = subprocess.Popen(\n"
+            "    [sys.executable, '-c', 'import time; time.sleep(600)']\n"
+            ")\n"
+            f"with open({str(self.pid_file)!r}, 'w') as fh:\n"
+            "    fh.write(f'{os.getpid()} {grandchild.pid}\\n')\n"
+            "time.sleep(600)\n"
+        )
+
+    def _run_interrupted(self, interrupt):
+        """Run the real child through the public backend interface,
+        interrupt the parent wait with ``interrupt`` once the child
+        recorded its process group, and check the whole group is gone
+        afterwards. Asserts the interruption contract."""
+        pid_file = self.pid_file
+
+        def _raise_interrupt(_process, timeout=None):
+            # Deterministic: wait until the real child recorded its
+            # process group, then raise the interruption inside the
+            # parent wait path — exactly where a real Ctrl-C would land.
+            deadline = time.monotonic() + 15.0
+            while not pid_file.exists():
+                if time.monotonic() >= deadline:
+                    raise AssertionError(
+                        "child never recorded its process group"
+                    )
+                time.sleep(0.02)
+            raise interrupt
+
+        spec = RunSpec(
+            argv=(sys.executable, "-c", self._family_child_code()),
+            timeout=60,
+            granted=True,
+        )
+        with mock.patch.object(
+            subprocess.Popen, "communicate", new=_raise_interrupt
+        ):
+            with self.assertRaises(type(interrupt)) as raised:
+                LocalUnprivilegedBackend().run(spec)
+        self.assertIs(raised.exception, interrupt)
+        child_pid, grandchild_pid = _wait_recorded_pids(pid_file)
+        # Cleanup safety net: if the fix is missing the sleepers are still
+        # alive — never leave a 600-second child behind, even in RED.
+        self.addCleanup(_kill_quietly, child_pid)
+        self.addCleanup(_kill_quietly, grandchild_pid)
+        self.assertTrue(
+            _wait_gone(child_pid),
+            f"child {child_pid} survived the interrupt",
+        )
+        self.assertTrue(
+            _wait_gone(grandchild_pid),
+            f"grandchild {grandchild_pid} survived the interrupt (orphan)",
+        )
+
+    def test_keyboard_interrupt_terminates_whole_child_process_group(self):
+        # S5 (R4-ORPHANED-CHILD-ON-INTERRUPT): a KeyboardInterrupt during
+        # the child run kills the real child process group — direct child
+        # and grandchild alike — and the interruption is re-raised
+        # unchanged, never swallowed.
+        if not hasattr(os, "killpg") or not hasattr(signal, "SIGKILL"):
+            self.skipTest("POSIX process groups (os.killpg/SIGKILL) required")
+        self._run_interrupted(
+            KeyboardInterrupt("interrupted during backend child wait")
+        )
+
+    def test_other_baseexception_also_leaves_no_orphan(self):
+        # S5: the fail-closed contract covers ANY BaseException, not only
+        # KeyboardInterrupt: the group dies with the parent interruption
+        # and the interruption is re-raised unchanged.
+        if not hasattr(os, "killpg") or not hasattr(signal, "SIGKILL"):
+            self.skipTest("POSIX process groups (os.killpg/SIGKILL) required")
+        self._run_interrupted(
+            SystemExit("interrupted during backend child wait")
+        )
+
+    def test_timeout_path_still_kills_the_whole_process_group(self):
+        # PRESERVE (S5): the interrupt-safety handler must not change the
+        # timeout contract — a timed-out child still returns STATUS_ERROR
+        # with timed_out=True and no exit code, and the real grandchild in
+        # the child's process group still dies with it.
+        if not hasattr(os, "killpg") or not hasattr(signal, "SIGKILL"):
+            self.skipTest("POSIX process groups (os.killpg/SIGKILL) required")
+        spec = RunSpec(
+            argv=(sys.executable, "-c", self._family_child_code()),
+            timeout=2.0,
+            granted=True,
+        )
+        result = LocalUnprivilegedBackend().run(spec)
+        self.assertEqual(result.status, "error")
+        self.assertTrue(result.details.get("timed_out"))
+        self.assertIsNone(result.exit_code)
+        self.assertIn("timed out", result.reason or "")
+        child_pid, grandchild_pid = _wait_recorded_pids(self.pid_file)
+        self.addCleanup(_kill_quietly, child_pid)
+        self.addCleanup(_kill_quietly, grandchild_pid)
+        self.assertTrue(
+            _wait_gone(child_pid), f"child {child_pid} survived the timeout"
+        )
+        self.assertTrue(
+            _wait_gone(grandchild_pid),
+            f"grandchild {grandchild_pid} survived the timeout",
+        )
 
 
 class TestStubBackendsFailClosed(unittest.TestCase):
