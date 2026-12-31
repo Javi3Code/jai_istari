@@ -13,6 +13,7 @@ from harness.deterministic.models import Candidate, PhaseResult, PipelineResult
 from harness.deterministic.phases import PHASES
 from harness.deterministic.pipeline import PhaseAdapters
 from harness.flows import evaluate_repo
+from harness.gate.scanner_registry import SCANNERS
 
 COMMIT = "e523c8cad4d971241819bf39c5dd473a39dabbd8"
 
@@ -739,6 +740,213 @@ class TestRenderEvidence(unittest.TestCase):
         self.assertNotIn(
             "only allowlisted `python -m unittest discover` commands ran inside", text
         )
+
+
+class TestCoverageLedger(unittest.TestCase):
+    """S5: the Markdown evidence carries an additive coverage ledger.
+
+    One row per phase of the nine-phase table and one row per registered
+    scanner, each with an explicit verdict; a phase or scanner with no
+    recorded result is shown as ``not examined`` / ``not observed``, never
+    omitted. Existing evidence sections, claims, JSON fields and exit codes
+    stay unchanged.
+    """
+
+    LEDGER = "## Coverage ledger"
+
+    def render(self, report, **kwargs):
+        kwargs.setdefault("command", "cmd")
+        kwargs.setdefault("scanner_versions", {})
+        kwargs.setdefault("generated_at", "2026-12-31T00:00:00Z")
+        return evaluate_repo.render_evidence(report, **kwargs)
+
+    def row(self, text, prefix):
+        rows = [line for line in text.splitlines() if line.startswith(prefix)]
+        self.assertEqual(len(rows), 1, f"expected exactly one row {prefix!r}")
+        return rows[0]
+
+    def test_ledger_lists_all_nine_phases_with_explicit_verdicts(self):
+        text = self.render(sample_report())
+        self.assertIn(self.LEDGER, text)
+        self.assertIn("### Pipeline phases", text)
+        for spec in PHASES:
+            row = self.row(text, f"| Phase {spec.number} |")
+            self.assertEqual(
+                row,
+                f"| Phase {spec.number} | {spec.name} | "
+                f"{spec.condition_to_advance} | passed |",
+            )
+        self.assertIn(
+            "- Phases: passed=9, failed=0, not executed=0, "
+            "not examined=0 (9/9 phases accounted for)",
+            text,
+        )
+
+    def test_ledger_scanner_rows_derive_from_registry_with_network_class(self):
+        # Names and declared network classes derive from the single
+        # declarative registry — never a literal list in the renderer.
+        text = self.render(sample_report())
+        self.assertIn("### Required scanners", text)
+        for spec in SCANNERS:
+            row = self.row(text, f"| Scanner {spec.name} |")
+            self.assertTrue(row.endswith(f"| {spec.network_class} |"), row)
+        self.assertEqual(
+            self.row(text, "| Scanner semgrep |"),
+            "| Scanner semgrep | observed | none |",
+        )
+        self.assertEqual(
+            self.row(text, "| Scanner gitleaks |"),
+            "| Scanner gitleaks | observed | none |",
+        )
+        # trivy is recorded but gracefully unavailable: skipped, never clean.
+        self.assertEqual(
+            self.row(text, "| Scanner trivy |"),
+            "| Scanner trivy | skipped | none |",
+        )
+        self.assertIn(
+            "- Scanners: observed=2, skipped=1, failed=0, "
+            "not observed=0 (3/3 registered scanners accounted for)",
+            text,
+        )
+
+    def test_phase_without_recorded_result_is_not_examined_never_omitted(self):
+        # A normalized/minimal report: no phase results recorded, but some
+        # phases left recorded evidence. Every phase still appears; the
+        # phases with recorded evidence but no result are `not examined`,
+        # never omitted.
+        report = {
+            "candidate": {
+                "owner": "o",
+                "repo": "r",
+                "commit": COMMIT,
+                "query": "",
+            },
+            "passed": False,
+            "phases": [],
+            "evidence": {
+                "scan": phase_evidence(5),
+                "run_tests": phase_evidence(8),
+            },
+        }
+        text = self.render(report)
+        for spec in PHASES:
+            self.row(text, f"| Phase {spec.number} |")
+        self.assertTrue(
+            self.row(text, "| Phase 5 |").endswith("| not examined |")
+        )
+        self.assertTrue(
+            self.row(text, "| Phase 8 |").endswith("| not examined |")
+        )
+        self.assertTrue(
+            self.row(text, "| Phase 1 |").endswith("| not executed |")
+        )
+        self.assertIn(
+            "- Phases: passed=0, failed=0, not executed=7, "
+            "not examined=2 (9/9 phases accounted for)",
+            text,
+        )
+        # A recorded phase result without a usable verdict is also
+        # `not examined`, never dropped.
+        partial = sample_report()
+        partial["phases"][4]["passed"] = None
+        text2 = self.render(partial)
+        self.assertTrue(
+            self.row(text2, "| Phase 5 |").endswith("| not examined |")
+        )
+
+    def test_truncated_report_marks_unreached_phases_not_executed(self):
+        text = self.render(sample_report(phase_count=3, fail_at=3))
+        self.assertTrue(self.row(text, "| Phase 1 |").endswith("| passed |"))
+        self.assertTrue(self.row(text, "| Phase 2 |").endswith("| passed |"))
+        self.assertTrue(self.row(text, "| Phase 3 |").endswith("| failed |"))
+        for number in range(4, 10):
+            self.assertTrue(
+                self.row(text, f"| Phase {number} |").endswith(
+                    "| not executed |"
+                )
+            )
+        self.assertIn(
+            "- Phases: passed=2, failed=1, not executed=6, "
+            "not examined=0 (9/9 phases accounted for)",
+            text,
+        )
+        # No scan evidence in a report truncated at phase 3: every
+        # registered scanner is `not observed`, never omitted.
+        for spec in SCANNERS:
+            self.assertEqual(
+                self.row(text, f"| Scanner {spec.name} |"),
+                f"| Scanner {spec.name} | not observed | {spec.network_class} |",
+            )
+        self.assertIn(
+            "- Scanners: observed=0, skipped=0, failed=0, "
+            "not observed=3 (3/3 registered scanners accounted for)",
+            text,
+        )
+
+    def test_scanner_without_observed_result_appears_not_observed(self):
+        # Empty scan evidence: the registered scanners still each get a row
+        # with the explicit `not observed` status and their declared network
+        # class — never silently omitted.
+        report = sample_report(phase_count=5, fail_at=5)
+        report["evidence"]["scan"] = {}
+        text = self.render(report)
+        for spec in SCANNERS:
+            self.assertEqual(
+                self.row(text, f"| Scanner {spec.name} |"),
+                f"| Scanner {spec.name} | not observed | {spec.network_class} |",
+            )
+
+    def test_ledger_is_additive_and_leaves_existing_evidence_untouched(self):
+        report = sample_report()
+        before = json.dumps(report, sort_keys=True)
+        text = self.render(report)
+        # Rendering never mutates the report: the JSON fields stay unchanged.
+        self.assertEqual(json.dumps(report, sort_keys=True), before)
+        for header in (
+            "## Exact commands",
+            "## Phase table (9-phase protocol)",
+            "## Security gate",
+            "## Scanner versions and availability",
+            "## Sandbox evidence",
+            "## Test totals",
+            "## Security invariants observed",
+            "## Limitations",
+        ):
+            self.assertIn(header, text)
+        # The ledger sits after the scanner table and before the sandbox
+        # evidence: an additive summary section.
+        self.assertLess(
+            text.index("## Scanner versions and availability"),
+            text.index(self.LEDGER),
+        )
+        self.assertLess(
+            text.index(self.LEDGER), text.index("## Sandbox evidence")
+        )
+        # The digit-led rows are still exactly the nine phase-table rows:
+        # ledger rows never join that count.
+        self.assertEqual(
+            len(
+                [
+                    line
+                    for line in text.splitlines()
+                    if line.startswith("| ") and line[2:3].isdigit()
+                ]
+            ),
+            9,
+        )
+        # Unchanged verdict and claims.
+        self.assertIn("PASSED (9/9 phases executed)", text)
+        self.assertIn("- Exit code: `0`", text)
+        self.assertIn("Decision allow: `True`", text)
+        # The pre-existing scanner table keeps exactly one row per name:
+        # the ledger rows never collide with it.
+        for name in evaluate_repo.SCANNER_NAMES:
+            rows = [
+                line
+                for line in text.splitlines()
+                if line.startswith(f"| {name} |")
+            ]
+            self.assertEqual(len(rows), 1)
 
 
 class TestRunEvaluation(unittest.TestCase):

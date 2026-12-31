@@ -257,6 +257,29 @@ class TestEvaluateRepoCliOutput(OutputBoundaryMixin, unittest.TestCase):
         self.assertFalse(json.loads(report_path.read_text(encoding="utf-8"))["passed"])
         self.assertTrue(evidence_path.is_file())
 
+    def test_written_evidence_contains_the_coverage_ledger(self):
+        # S5: the evidence written through the public CLI carries the
+        # coverage ledger: every phase of the table and every registered
+        # scanner is listed with an explicit verdict, never omitted. The
+        # verdict and the exit code are unchanged.
+        evidence_path = self.base / "evidence.md"
+        code, stdout, stderr = self._run(
+            self._base_argv() + ["--evidence", str(evidence_path)]
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        markdown = evidence_path.read_text(encoding="utf-8")
+        self.assertIn("## Coverage ledger", markdown)
+        # fake_result records no phases and no evidence: every phase of the
+        # table is listed (not executed) and every registered scanner is
+        # listed (not observed) — nothing silently omitted.
+        for number in range(1, 10):
+            self.assertIn(f"| Phase {number} |", markdown)
+        self.assertIn("| not executed |", markdown)
+        for name in evaluate_repo.SCANNER_NAMES:
+            self.assertIn(f"| Scanner {name} | not observed |", markdown)
+        self.assertIn("### Totals", markdown)
+
 
 if __name__ == "__main__":
     unittest.main()

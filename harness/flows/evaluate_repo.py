@@ -2,7 +2,12 @@
 
 Runs the deterministic pipeline with the real adapters for a given
 owner/repo/pinned commit, captures the JSON report, and renders a Markdown
-evidence summary. When untrusted quotes are supplied, each quote is also run
+evidence summary. The Markdown evidence includes a coverage ledger: one row
+per phase of the nine-phase table and one row per registered scanner with an
+explicit verdict, plus totals — a phase or scanner with no recorded result is
+listed explicitly (``not examined`` / ``not observed``), never omitted. The
+ledger is additive: it changes no existing evidence section, claim, JSON field
+or exit code. When untrusted quotes are supplied, each quote is also run
 through the advisory injection heuristics (``harness/gate/heuristics.analyze_text``)
 and the findings are recorded as clearly labelled advisory metadata in the
 evidence; findings never change the gate decision, the pipeline verdict or the
@@ -84,7 +89,7 @@ from harness.deterministic.models import (
     PipelineResult,
 )
 from harness.deterministic.phases import PHASES
-from harness.deterministic.pipeline import PhaseAdapters, Pipeline
+from harness.deterministic.pipeline import PhaseAdapters, Pipeline, phase_key
 from harness.flows.sanitize_evidence import (
     NO_ADVISORY_FINDINGS,
     advisory_finding_lines,
@@ -636,6 +641,164 @@ def _scanner_rows(report: dict, scanner_versions: dict[str, str]) -> list[tuple]
     return rows
 
 
+def _phase_ledger_rows(report: dict) -> list[tuple[int, str, str, str]]:
+    """Derives one coverage-ledger row per phase of the nine-phase table.
+
+    Phases come from the phase table (``PHASES``) merged with the recorded
+    evidence, so all nine phases always appear and none is ever omitted.
+    Verdict semantics:
+
+    - ``passed`` / ``failed``: a phase result is recorded with its verdict;
+    - ``not examined``: a phase result is recorded without a usable verdict,
+      or the phase left recorded evidence but its result is not recorded —
+      there is no recorded result/condition to examine;
+    - ``not executed``: nothing is recorded for the phase — the pipeline did
+      not reach it (the pipeline records phase evidence and conditions for
+      every phase it runs, so an absent record means it never ran).
+    """
+    phases = report.get("phases") or []
+    by_number = {
+        phase.get("number"): phase
+        for phase in phases
+        if isinstance(phase, dict)
+    }
+    evidence = _evidence_by_key(report)
+    rows: list[tuple[int, str, str, str]] = []
+    for spec in PHASES:
+        recorded = by_number.get(spec.number)
+        if isinstance(recorded, dict):
+            passed = recorded.get("passed")
+            if passed is True:
+                verdict = "passed"
+            elif passed is False:
+                verdict = "failed"
+            else:
+                verdict = "not examined"
+            condition = recorded.get("condition")
+        else:
+            # No phase result recorded: recorded evidence means the phase ran
+            # but its result is not examinable; nothing at all means the
+            # pipeline never reached it.
+            verdict = (
+                "not examined"
+                if evidence.get(phase_key(spec)) is not None
+                else "not executed"
+            )
+            condition = None
+        rows.append(
+            (
+                spec.number,
+                spec.name,
+                _short(condition if condition else spec.condition_to_advance, 120),
+                verdict,
+            )
+        )
+    return rows
+
+
+def _scanner_ledger_rows(report: dict) -> list[tuple[str, str, str]]:
+    """Derives one coverage-ledger row per registered scanner.
+
+    Names derive from the single declarative registry
+    (``harness/gate/scanner_registry.py``) — never a literal list — so every
+    required scanner always appears, including one with no observed result
+    (``not observed``, never silently omitted). Each row carries the
+    scanner's declared network class, a declaration independent of any run.
+    """
+    scan_evidence = _evidence_by_key(report).get("scan") or {}
+    scanners = (
+        scan_evidence.get("scanners") if isinstance(scan_evidence, dict) else None
+    )
+    by_name: dict[str, dict] = {}
+    for item in scanners or []:
+        if isinstance(item, dict) and item.get("name"):
+            by_name[str(item["name"])] = item
+    declared_network = {spec.name: spec.network_class for spec in SCANNERS}
+    rows: list[tuple[str, str, str]] = []
+    for name in SCANNER_NAMES:
+        item = by_name.get(name)
+        network = declared_network.get(name, "unknown")
+        if item is None:
+            status = "not observed"
+        elif item.get("available") is False:
+            status = "skipped"
+        elif item.get("ok") is False:
+            status = "failed"
+        else:
+            status = "observed"
+        rows.append((name, status, network))
+    return rows
+
+
+def _coverage_ledger(report: dict) -> list[str]:
+    """Renders the coverage ledger section of the Markdown evidence.
+
+    One row per pipeline phase with its number, name, condition and explicit
+    verdict (``passed``, ``failed``, ``not executed`` or ``not examined``),
+    and one row per required scanner with its status and declared network
+    class, plus totals. A phase or scanner with no recorded result is listed
+    with an explicit verdict, never omitted. The section is purely additive:
+    it changes no existing section, claim, JSON field or exit code.
+    """
+    phase_rows = _phase_ledger_rows(report)
+    scanner_rows = _scanner_ledger_rows(report)
+    phase_counts = {
+        "passed": 0,
+        "failed": 0,
+        "not executed": 0,
+        "not examined": 0,
+    }
+    for _, _, _, verdict in phase_rows:
+        phase_counts[verdict] += 1
+    scanner_counts = {"observed": 0, "skipped": 0, "failed": 0, "not observed": 0}
+    for _, status, _ in scanner_rows:
+        scanner_counts[status] += 1
+    lines: list[str] = []
+    lines.append("## Coverage ledger")
+    lines.append("")
+    lines.append(
+        "One row per pipeline phase and per required scanner, each with an "
+        "explicit verdict: every phase of the nine-phase table and every "
+        "registered scanner appears, nothing is omitted. A phase or scanner "
+        "with no recorded result is listed as `not examined` / `not "
+        "observed`, never silently dropped."
+    )
+    lines.append("")
+    lines.append("### Pipeline phases")
+    lines.append("")
+    lines.append("| Phase | Name | Condition | Verdict |")
+    lines.append("|-------|------|-----------|---------|")
+    for number, name, condition, verdict in phase_rows:
+        lines.append(f"| Phase {number} | {name} | {condition} | {verdict} |")
+    lines.append("")
+    lines.append("### Required scanners")
+    lines.append("")
+    lines.append("| Scanner | Status | Network class |")
+    lines.append("|---------|--------|---------------|")
+    for name, status, network in scanner_rows:
+        lines.append(f"| Scanner {name} | {status} | {network} |")
+    lines.append("")
+    lines.append("### Totals")
+    lines.append("")
+    lines.append(
+        f"- Phases: passed={phase_counts['passed']}, "
+        f"failed={phase_counts['failed']}, "
+        f"not executed={phase_counts['not executed']}, "
+        f"not examined={phase_counts['not examined']} "
+        f"({len(phase_rows)}/{len(PHASES)} phases accounted for)"
+    )
+    lines.append(
+        f"- Scanners: observed={scanner_counts['observed']}, "
+        f"skipped={scanner_counts['skipped']}, "
+        f"failed={scanner_counts['failed']}, "
+        f"not observed={scanner_counts['not observed']} "
+        f"({len(scanner_rows)}/{len(SCANNERS)} registered scanners "
+        "accounted for)"
+    )
+    lines.append("")
+    return lines
+
+
 def _limitations(report: dict) -> list[str]:
     scan_evidence = _evidence_by_key(report).get("scan") or {}
     scanners = scan_evidence.get("scanners") if isinstance(scan_evidence, dict) else None
@@ -856,6 +1019,11 @@ def render_evidence(
             f"{findings} | {summary} | {network} |"
         )
     lines.append("")
+
+    # The coverage ledger is an additive summary of the phase table and the
+    # scanner table above it: every phase and every registered scanner
+    # appears with an explicit verdict, never omitted.
+    lines.extend(_coverage_ledger(report))
 
     lines.append("## Sandbox evidence")
     lines.append("")
