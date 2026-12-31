@@ -850,6 +850,55 @@ class OutputSafetyTests(unittest.TestCase):
             self.assertEqual(list(fresh.iterdir()), [])
 
 
+class ScannerRegistryDerivationTests(unittest.TestCase):
+    """S4/T2b: normalize_report derives its scanner list from the registry.
+
+    No module redefines the suite: ``SCANNER_NAMES`` derives from
+    ``harness/gate/scanner_registry.py`` (the single declarative registry,
+    same derivation as ``harness/flows/evaluate_repo.py``) and no literal
+    scanner list remains in the module source. The list/tuple/set scope
+    mirrors the AST assertion in ``harness/gate/tests/test_scanners.py``:
+    a scanner LIST is what must not be duplicated. Per-scanner filter
+    definitions (``EXTRACTION_FILTERS`` is a dict keyed by scanner name)
+    are keyed definitions, not a scanner list, and stay out of the check.
+    """
+
+    def test_scanner_names_derive_from_the_registry(self):
+        from harness.gate import scanner_registry
+
+        self.assertIsInstance(normalize_report.SCANNER_NAMES, tuple)
+        self.assertEqual(
+            normalize_report.SCANNER_NAMES,
+            tuple(spec.name for spec in scanner_registry.SCANNERS),
+        )
+
+    def test_no_literal_scanner_list_remains_in_the_module_source(self):
+        import ast
+
+        from harness.gate import scanner_registry
+
+        names = {spec.name for spec in scanner_registry.SCANNERS}
+        source = Path(normalize_report.__file__).read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        for node in tree.body:
+            if not isinstance(node, (ast.Assign, ast.AnnAssign)):
+                continue
+            if node.value is None:
+                continue
+            if not isinstance(node.value, (ast.Tuple, ast.List, ast.Set)):
+                continue
+            literals = {
+                item.value
+                for item in ast.walk(node.value)
+                if isinstance(item, ast.Constant) and isinstance(item.value, str)
+            }
+            self.assertFalse(
+                literals & names,
+                f"normalize_report.py keeps a literal scanner list: "
+                f"{sorted(literals & names)}",
+            )
+
+
 class CliTests(unittest.TestCase):
 
     def setUp(self):

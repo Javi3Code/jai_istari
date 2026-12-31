@@ -66,7 +66,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Mapping
 
-SCANNER_NAMES = ("semgrep", "gitleaks", "trivy")
+from harness.gate.scanner_registry import SCANNERS
+
+# S4: the scanner list derives from the single declarative registry
+# (harness/gate/scanner_registry.py) — no duplicated scanner list. The value
+# and type are unchanged: a tuple of the three names in fixed order, so the
+# module attribute stays patchable by consumers that override it.
+SCANNER_NAMES = tuple(spec.name for spec in SCANNERS)
 SCHEMA = "gandalf.normalized-evidence.v1"
 REDACTED_PLACEHOLDER = "[REDACTED]"
 MAX_FINDINGS_PER_SCANNER = 200
