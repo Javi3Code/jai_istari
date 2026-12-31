@@ -34,6 +34,7 @@ from harness.gate.security_gate import (  # noqa: E402
     EXPLORATORY_INCOMPLETE_MARKER,
     STRICT_EMPTY_SCANS_REASON,
 )
+from harness.flows import evaluate_repo  # noqa: E402
 
 
 def run_cli(*args, timeout=240):
@@ -420,6 +421,90 @@ class SubprocessEndToEndTests(LocalGateCliTestCase):
         if not payload["allow"]:
             self.assertTrue(
                 any("strict profile" in r for r in payload["reasons"])
+            )
+
+
+class ScannerEvidenceNetworkClassTests(unittest.TestCase):
+    """S4: the evidence scanner rows carry the declared network class.
+
+    The Markdown evidence's scanner table gains the registry-declared
+    network class as an ADDITIVE column: every existing field and claim
+    stays exactly as before, and the declared class is shown even for a
+    scanner that was not observed (it is a declaration, not an
+    observation).
+    """
+
+    HEADER = "| Scanner | Version | Available | OK | Findings | Summary | Network |"
+
+    def _report(self, scanners):
+        return {
+            "candidate": {"owner": "acme", "repo": "widget", "commit": "b" * 40},
+            "passed": True,
+            "phases": [],
+            "evidence": {
+                "scan": {
+                    "gate": {"allow": True, "reasons": []},
+                    "gate_profile": "strict",
+                    "scanners": scanners,
+                }
+            },
+        }
+
+    def _row(self, text, name):
+        rows = [
+            line for line in text.splitlines() if line.startswith(f"| {name} |")
+        ]
+        self.assertEqual(len(rows), 1, f"expected exactly one {name} row")
+        return rows[0]
+
+    def test_scanner_rows_carry_the_declared_network_class(self):
+        report = self._report(
+            [
+                {"name": "semgrep", "available": True, "ok": True,
+                 "findings": 0, "summary": "no findings"},
+                {"name": "gitleaks", "available": False, "ok": True,
+                 "findings": 0,
+                 "summary": "skipped: gitleaks binary not found on PATH"},
+                {"name": "trivy", "available": True, "ok": True,
+                 "findings": 2, "summary": "2 finding(s)"},
+            ]
+        )
+        text = evaluate_repo.render_evidence(
+            report,
+            command="cmd",
+            scanner_versions={"semgrep": "1.0"},
+            generated_at="2026-12-31T00:00:00Z",
+        )
+        self.assertIn("## Scanner versions and availability", text)
+        self.assertIn(self.HEADER, text)
+        # Every row carries the declared network class as its last cell.
+        for name, fragment in (
+            ("semgrep", "no findings"),
+            ("gitleaks", "skipped: gitleaks binary not found on PATH"),
+            ("trivy", "2 finding(s)"),
+        ):
+            row = self._row(text, name)
+            self.assertTrue(row.endswith("| none |"), row)
+            # The pre-existing cells are unchanged.
+            self.assertIn(fragment, row)
+        self.assertIn("| 1.0 |", self._row(text, "semgrep"))
+        self.assertIn("False", self._row(text, "gitleaks"))
+
+    def test_unobserved_scanners_still_show_the_declared_class(self):
+        report = self._report([])
+        report["evidence"]["scan"] = {}
+        text = evaluate_repo.render_evidence(
+            report,
+            command="cmd",
+            scanner_versions={},
+            generated_at="2026-12-31T00:00:00Z",
+        )
+        self.assertIn(self.HEADER, text)
+        for name in ("semgrep", "gitleaks", "trivy"):
+            self.assertEqual(
+                self._row(text, name),
+                f"| {name} | unknown | not observed | not observed | "
+                f"not observed | not observed | none |",
             )
 
 

@@ -1762,6 +1762,129 @@ class LauncherStartupCostTests(unittest.TestCase):
         self.assertLess(elapsed, 5.0)
 
 
+class ScannerRegistryTests(unittest.TestCase):
+    """S4: one declarative scanner registry is the single source.
+
+    ``harness/gate/scanner_registry.py`` declares the first-priority suite
+    ONCE — name, binary, network class and offline guarantee — and every
+    exported scanner list derives from it: no module redefines the suite,
+    and every scanner declares a non-empty binary and a network class
+    (all three ``none``: they run strictly offline via their existing
+    flags, which this change must not touch).
+    """
+
+    def _registry(self):
+        from harness.gate import scanner_registry
+
+        return scanner_registry
+
+    def test_registry_declares_the_three_scanners_in_fixed_order(self):
+        registry = self._registry()
+        self.assertEqual(
+            tuple(spec.name for spec in registry.SCANNERS),
+            ("semgrep", "gitleaks", "trivy"),
+        )
+
+    def test_every_spec_declares_non_empty_binary_and_network_class(self):
+        registry = self._registry()
+        self.assertGreaterEqual(len(registry.SCANNERS), 3)
+        for spec in registry.SCANNERS:
+            self.assertTrue(spec.name.strip(), "empty scanner name")
+            self.assertTrue(spec.binary.strip(), f"{spec.name}: empty binary")
+            self.assertTrue(
+                spec.network_class.strip(),
+                f"{spec.name}: empty network class",
+            )
+            self.assertTrue(
+                spec.offline_guarantee.strip(),
+                f"{spec.name}: empty offline guarantee",
+            )
+
+    def test_every_spec_declares_network_class_none(self):
+        registry = self._registry()
+        for spec in registry.SCANNERS:
+            self.assertEqual(spec.network_class, "none", spec.name)
+
+    def test_scanners_module_does_not_redefine_scanner_names(self):
+        import ast
+        import inspect
+
+        registry = self._registry()
+        names = {spec.name for spec in registry.SCANNERS}
+        tree = ast.parse(inspect.getsource(scanners_module))
+        for node in tree.body:
+            if not isinstance(node, (ast.Assign, ast.AnnAssign)):
+                continue
+            if node.value is None:
+                continue
+            literals = {
+                item.value
+                for item in ast.walk(node.value)
+                if isinstance(item, ast.Constant) and isinstance(item.value, str)
+            }
+            self.assertFalse(
+                literals & names,
+                f"scanners.py module level redefines scanner names: "
+                f"{sorted(literals & names)}",
+            )
+
+    def test_evaluate_repo_scanner_names_derive_from_registry(self):
+        from harness.flows import evaluate_repo
+
+        registry = self._registry()
+        self.assertIsInstance(evaluate_repo.SCANNER_NAMES, tuple)
+        self.assertEqual(
+            evaluate_repo.SCANNER_NAMES,
+            tuple(spec.name for spec in registry.SCANNERS),
+        )
+
+    def test_existing_offline_flags_are_still_passed(self):
+        """PRESERVE: the offline flags of every runner still reach argv."""
+        cases = (
+            ("semgrep", run_semgrep, ("--disable-version-check",)),
+            ("gitleaks", run_gitleaks, ("--no-git",)),
+            ("trivy", run_trivy, ("--offline-scan", "--skip-db-update")),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            root = tmp_path / "repo"
+            root.mkdir()
+            bin_dir = tmp_path / "bin"
+            bin_dir.mkdir()
+            for name, runner, flags in cases:
+                with self.subTest(scanner=name):
+                    argv_log = tmp_path / f"{name}-argv.txt"
+                    if name == "gitleaks":
+                        body = (
+                            f"printf '%s\\n' \"$@\" > '{argv_log}'\n"
+                            "out=''\n"
+                            'while [ $# -gt 0 ]; do\n'
+                            '  if [ "$1" = "--report-path" ]; then shift; out="$1"; fi\n'
+                            "  shift\n"
+                            "done\n"
+                            "printf '[]' > \"$out\"\n"
+                            "exit 0\n"
+                        )
+                    else:
+                        payload = (
+                            '{"results": []}' if name == "semgrep"
+                            else '{"Results": []}'
+                        )
+                        body = (
+                            f"printf '%s\\n' \"$@\" > '{argv_log}'\n"
+                            f"printf '%s' '{payload}'\n"
+                            "exit 0\n"
+                        )
+                    write_script(bin_dir, name, body)
+                    env = {"PATH": str(bin_dir), "HOME": str(tmp_path / "home")}
+                    result = runner(root, timeout=30, env=env)
+                    argv = argv_log.read_text(encoding="utf-8").splitlines()
+                    for flag in flags:
+                        self.assertIn(flag, argv)
+                    self.assertTrue(result.available)
+                    self.assertTrue(result.ok)
+
+
 class SharedScannerDoubleTests(unittest.TestCase):
     """S2/R3-S1: the shared reap test doubles must use a pid that can never
     name a real process or process group on this host, so the production

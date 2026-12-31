@@ -90,6 +90,7 @@ from harness.flows.sanitize_evidence import (
     advisory_finding_lines,
 )
 from harness.gate.heuristics import analyze_text
+from harness.gate.scanner_registry import SCANNERS
 from harness.probabilistic.sanitizer import (
     sanitize_source_label,
     untrusted_markdown_quote,
@@ -101,7 +102,10 @@ if TYPE_CHECKING:
     # policy loader function-locally as a deliberate dependency boundary).
     from istari.palantir.capabilities import CapabilityPolicy
 
-SCANNER_NAMES = ("semgrep", "gitleaks", "trivy")
+# S4: the scanner list derives from the single declarative registry
+# (harness/gate/scanner_registry.py) — no duplicated scanner list. The value
+# and type are unchanged: a tuple of the three names in fixed order.
+SCANNER_NAMES = tuple(spec.name for spec in SCANNERS)
 # Homebrew first on purpose: this host is macOS, where the priority-stack scanners
 # (semgrep, gitleaks, trivy) are installed through Homebrew. Apple Silicon keeps
 # them in /opt/homebrew/bin and Intel in /usr/local/bin, so both precede the
@@ -606,11 +610,17 @@ def _scanner_rows(report: dict, scanner_versions: dict[str, str]) -> list[tuple]
         if isinstance(item, dict) and item.get("name"):
             by_name[str(item["name"])] = item
     rows = []
+    # S4: the declared network class is a property of the scanner
+    # declaration, not of the observation: every row carries it, including
+    # a scanner that was not observed (the declaration never depends on a
+    # run). The column is additive; the pre-existing cells are unchanged.
+    declared_network = {spec.name: spec.network_class for spec in SCANNERS}
     for name in SCANNER_NAMES:
         item = by_name.get(name)
         version = scanner_versions.get(name, "unknown")
+        network = declared_network.get(name, "unknown")
         if item is None:
-            rows.append((name, version, "not observed", "not observed", "not observed", "not observed"))
+            rows.append((name, version, "not observed", "not observed", "not observed", "not observed", network))
             continue
         rows.append(
             (
@@ -620,6 +630,7 @@ def _scanner_rows(report: dict, scanner_versions: dict[str, str]) -> list[tuple]
                 item.get("ok"),
                 item.get("findings"),
                 _short(item.get("summary") or "", 160),
+                network,
             )
         )
     return rows
@@ -834,15 +845,15 @@ def render_evidence(
     lines.append("## Scanner versions and availability")
     lines.append("")
     lines.append(
-        "| Scanner | Version | Available | OK | Findings | Summary |"
+        "| Scanner | Version | Available | OK | Findings | Summary | Network |"
     )
-    lines.append("|---------|---------|-----------|----|----------|---------|")
-    for name, version, available, ok, findings, summary in _scanner_rows(
+    lines.append("|---------|---------|-----------|----|----------|---------|---------|")
+    for name, version, available, ok, findings, summary, network in _scanner_rows(
         report, versions
     ):
         lines.append(
             f"| {name} | {_short(version, 80)} | {available} | {ok} | "
-            f"{findings} | {summary} |"
+            f"{findings} | {summary} | {network} |"
         )
     lines.append("")
 

@@ -54,6 +54,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
+from harness.gate.scanner_registry import SCANNERS
 from harness.probabilistic.interfaces import GateDecision, GateEvidence
 
 INSPECTION_FLAGS = (
@@ -70,9 +71,11 @@ MAX_ITEM_CHARS = 120
 GATE_PROFILES = ("strict", "normal", "exploratory")
 
 # Mandatory scanners for the strict profile (audit H2): each must appear
-# exactly once in a strict evaluation. Names cross-checked against
-# harness/gate/scanners.py (run_semgrep / run_gitleaks / run_trivy).
-REQUIRED_SCANNERS = frozenset({"semgrep", "gitleaks", "trivy"})
+# exactly once in a strict evaluation. The names derive from the single
+# scanner registry (S4, harness/gate/scanner_registry.py) — the list is
+# declared once and cannot drift; the wrappers it describes are
+# run_semgrep / run_gitleaks / run_trivy in harness/gate/scanners.py.
+REQUIRED_SCANNERS = frozenset(spec.name for spec in SCANNERS)
 
 STRICT_EMPTY_SCANS_REASON = (
     "scans: strict profile requires scan results "

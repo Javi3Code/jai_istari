@@ -874,5 +874,31 @@ class AdvisoryTextNeverChangesDecisionsTests(unittest.TestCase):
         self.assertIn("deploy/config.txt:7", decision.reasons[0])
 
 
+class RequiredScannersRegistryTests(unittest.TestCase):
+    """S4: REQUIRED_SCANNERS derives from the single scanner registry.
+
+    The strict profile's mandatory-scanner coverage contract is unchanged;
+    only the source of the list moves to harness/gate/scanner_registry.py,
+    so the scanner list is declared once and cannot drift.
+    """
+
+    def test_required_scanners_equal_registry_names(self):
+        from harness.gate import scanner_registry
+        from harness.gate.security_gate import REQUIRED_SCANNERS
+
+        self.assertEqual(
+            REQUIRED_SCANNERS,
+            frozenset(spec.name for spec in scanner_registry.SCANNERS),
+        )
+
+    def test_required_scanners_keep_their_value_and_type(self):
+        from harness.gate.security_gate import REQUIRED_SCANNERS
+
+        self.assertIsInstance(REQUIRED_SCANNERS, frozenset)
+        self.assertEqual(
+            REQUIRED_SCANNERS, frozenset({"semgrep", "gitleaks", "trivy"})
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
