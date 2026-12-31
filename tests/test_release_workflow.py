@@ -61,11 +61,49 @@ class ReleaseWorkflowContractTest(unittest.TestCase):
         uses = re.findall(r"uses:\s*(\S+)", self.workflow)
         self.assertTrue(uses)
         for action in uses:
-            self.assertIn(
+            self.assertRegex(
                 action,
-                ("actions/checkout@v4", "actions/setup-python@v5"),
+                r"^actions/(checkout|setup-python)@[0-9a-f]{40}$",
                 f"unexpected third-party action: {action}",
             )
+
+    def test_actions_are_pinned_to_full_commit_shas(self):
+        uses = re.findall(r"uses:\s*(\S+)", self.workflow)
+        self.assertEqual(len(uses), 2, f"expected exactly two pinned actions: {uses}")
+        for action in uses:
+            name, ref = action.split("@", 1)
+            self.assertIn(
+                name,
+                ("actions/checkout", "actions/setup-python"),
+                f"unexpected action: {action}",
+            )
+            self.assertRegex(ref, r"^[0-9a-f]{40}$", f"unpinned ref: {action}")
+
+    def test_no_mutable_action_version_tags(self):
+        self.assertNotRegex(self.workflow, r"uses:\s*\S+@v\d")
+
+    def test_pinned_actions_keep_human_readable_version_comments(self):
+        self.assertRegex(
+            self.workflow,
+            r"uses:\s*actions/checkout@[0-9a-f]{40}\s+#\s*v\d+\.\d+\.\d+",
+        )
+        self.assertRegex(
+            self.workflow,
+            r"uses:\s*actions/setup-python@[0-9a-f]{40}\s+#\s*v\d+\.\d+\.\d+",
+        )
+
+    def test_manual_dispatch_guard_fails_closed_on_non_tag_refs(self):
+        self.assertIn("refs/tags/v", self.workflow)
+        self.assertRegex(
+            self.workflow,
+            r"if:\s*github\.event_name\s*==\s*'workflow_dispatch'",
+        )
+        self.assertRegex(self.workflow, r"exit 1")
+        self.assertLess(
+            self.workflow.index("refs/tags/v"),
+            self.workflow.index("gh release create"),
+            "the dispatch guard must run before the release is published",
+        )
 
     def test_no_package_manager_install(self):
         for forbidden in ("pip install", "requirements.txt", "npm install", "poetry"):
