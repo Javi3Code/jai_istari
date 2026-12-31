@@ -172,10 +172,13 @@ def _resolved(path: Path) -> Path:
 
 
 @functools.lru_cache(maxsize=None)
-def _filesystem_is_case_insensitive() -> bool:
-    """True when the filesystem folds case (R1-002); probed once."""
+def _filesystem_is_case_insensitive(reference: Path) -> bool:
+    """True when the filesystem holding ``reference`` folds case (R3-001)."""
     try:
-        with tempfile.TemporaryDirectory() as probe_dir:
+        base = _resolved(reference)
+        while not base.is_dir() and base != base.parent:
+            base = base.parent
+        with tempfile.TemporaryDirectory(dir=str(base)) as probe_dir:
             # R1-002: the probe compares matching case variants of the
             # SAME name — mkdir "IstariProbe", then look for the
             # lower-case variant "istariprobe" of that exact name.
@@ -203,17 +206,17 @@ def is_inside_watched_tree(path: Path, watched_paths) -> bool:
     """True when ``path`` is a watched path itself or sits inside a
     watched directory.
     """
-    fold_case = _filesystem_is_case_insensitive()
     target = _resolved(Path(path))
 
     def key(candidate: Path) -> str:
         text = str(candidate)
         return text.casefold() if fold_case else text
 
-    target_key = key(target)
-    target_parents = {key(parent) for parent in target.parents}
     for watched in watched_paths:
         watched = _resolved(Path(watched))
+        fold_case = _filesystem_is_case_insensitive(watched)  # R3-001
+        target_key = key(target)
+        target_parents = {key(parent) for parent in target.parents}
         watched_key = key(watched)
         if target_key == watched_key or (
             watched.is_dir() and watched_key in target_parents

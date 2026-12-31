@@ -370,7 +370,7 @@ class StatePlacementHelperTests(unittest.TestCase):
                 )
             # R1-002: case variants fold on case-insensitive filesystems.
             from istari.radagast.watch import _filesystem_is_case_insensitive
-            if _filesystem_is_case_insensitive():
+            if _filesystem_is_case_insensitive(watched):
                 with self.assertRaises(StatePlacementError):
                     validate_state_paths([watched.parent / "WATCHED" / "state.json"],
                                          watched_paths=[watched])
@@ -384,7 +384,7 @@ class StatePlacementHelperTests(unittest.TestCase):
         from istari.radagast.watch import _filesystem_is_case_insensitive
 
         self.assertEqual(
-            _filesystem_is_case_insensitive(),
+            _filesystem_is_case_insensitive(Path(tempfile.gettempdir())),
             filesystem_folds_case_independently(),
         )
 
@@ -666,7 +666,7 @@ class StateDirContractTests(unittest.TestCase):
         stdout = io.StringIO()
         with mock.patch.object(
             watch_module, "_filesystem_is_case_insensitive",
-            lambda: True,
+            lambda _: True,
         ), contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(
             stdout
         ):
@@ -677,6 +677,19 @@ class StateDirContractTests(unittest.TestCase):
         # Fail closed: nothing read or written.
         self.assertFalse(evidence.exists())
         self.assertTrue(self.signal.is_file())
+
+    def test_case_sensitive_watched_volume_not_casefolded(self):
+        # R3-001: folding follows the watched path's volume.
+        from unittest import mock
+
+        from istari.radagast import watch as watch_module
+
+        variant = self.tmp / self.watched.name.upper() / "ev.md"
+        with mock.patch.object(
+            watch_module, "_filesystem_is_case_insensitive", lambda _: False
+        ):
+            self.assertFalse(watch_module.is_inside_watched_tree(
+                variant, [self.watched]))
 
 
 if __name__ == "__main__":
