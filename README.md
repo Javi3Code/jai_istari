@@ -115,7 +115,7 @@ Use a Git checkout for `--capability-policy` and the full test suite. The source
 | --- | --- |
 | [istari/](istari/README.md) | Wizard facade package: one module per wizard over the harness |
 | [harness/](harness/README.md) | Deterministic and probabilistic harness: pipeline, gate, flows, evidence |
-| [workflows/](workflows/README.md) | Loadable workflow definitions (Level 1 Research, Level 2 Execution) |
+| [workflows/](workflows/README.md) | Loadable workflow definitions (Level 1 Research, Level 2 Execution, AI-agent audit) |
 | [agents/](agents/README.md) | Bounded agent/subagent task briefs under `briefs/` and their index |
 | [tests/](tests/README.md) | Package test suite |
 
@@ -131,5 +131,5 @@ The `-t tests` form is required because `tests/` has no `__init__.py`; use `-t .
 ## Further reading
 
 - [istari/CAPABILITIES.md](istari/CAPABILITIES.md) — canonical capability manifest: canon order, status vocabulary and the shared grant rule
-- [workflows/](workflows/README.md) — loadable workflow definitions (Level 1 Research, Level 2 Execution)
+- [workflows/](workflows/README.md) — loadable workflow definitions (Level 1 Research, Level 2 Execution, AI-agent audit)
 - [agents/](agents/README.md) — bounded agent/subagent task briefs
