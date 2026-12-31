@@ -25,6 +25,7 @@ of the `jai_istari` (Istari) security-agent system.
 
 ## Files
 
+- `ai-agent-audit.md` — the AI-agent security audit checklist workflow.
 - `level-1-research.md` — the Research workflow.
 - `level-2-execution.md` — the Execution workflow.
 

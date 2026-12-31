@@ -91,6 +91,13 @@ Outputs: **evidence per phase** (action taken and condition result); **security 
 **exit code** `0` only when all nine phases pass, non-zero on any failing phase; and
 **verified outputs** — phase-9 evidence tied to the pinned commit SHA and integrity checks.
 
+## Finding evidence convention
+
+Every finding reported from an execution run needs a reproducible test artifact: a test that
+fails on the pre-change state and passes after the fix, captured with the run's evidence. A
+finding that cannot be backed by such an artifact is explicitly marked `unproven` — it is
+never reported as verified, and the absence of proof is stated, never hidden.
+
 ## Exit condition
 
 This workflow ends when all nine phases pass with verified evidence, or when the first

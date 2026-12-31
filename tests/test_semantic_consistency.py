@@ -69,6 +69,7 @@ TRACKED = (
     "istari/CAPABILITIES.md",
     "agents/briefs/istari-trust-boundary.md",
     "agents/briefs/istari-explorer.md",
+    "workflows/ai-agent-audit.md",
     "workflows/level-1-research.md",
     "workflows/level-2-execution.md",
     "harness/README.md",
