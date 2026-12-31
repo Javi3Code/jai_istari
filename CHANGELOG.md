@@ -10,7 +10,8 @@ and evidence-backed verdicts.
 
 | Release | Date | One-liner |
 | --- | --- | --- |
-| [Unreleased](#unreleased) | — | The symlink-loop follow-up: a real ELOOP in a Radagast state or lock path refuses fail-closed (exit 10, clear stderr, no traceback, nothing created) instead of an unhandled OSError. |
+| [Unreleased](#unreleased) | — | No merged-but-untagged work. |
+| [1.6.1](#161---2026-12-31) | 2026-12-31 | The symlink-loop follow-up: a real ELOOP in a Radagast state or lock path refuses fail-closed (exit 10, clear stderr, no traceback, nothing created) instead of an unhandled OSError. |
 | [1.6.0](#160---2026-12-31) | 2026-12-31 | The follow-up wave: Radagast state moves outside the repository and is refused fail-closed inside a Git worktree or the watched tree — before any directory is created and on symlink loops — one scanner registry feeds every scanner list and the evidence network class, both acquisition CLIs share one argument definition with early manifest validation, an interruption terminates a child's whole process group, the release workflow pins its actions, the `evaluate_repo` evidence gains a coverage ledger, an AI-agent audit workflow joins the roster, and `normalize_report` is runnable as a direct script again. |
 | [1.5.0](#150---2026-12-28) | 2026-12-28 | The manifest-verification wave: acquired trees can be checked against an independent Saruman manifest in phase 9, report and evidence write failures return 2 without a traceback and identify a report saved first, explorer handoffs separate observations from inferences, and the docs make the manifest quick start directly parseable and explain the checkout requirement. |
 | [1.4.0](#140---2026-12-25) | 2026-12-25 | The isolation truth and enforcement wave: the `jai_sandbox` MCP backend with fail-closed enforcing routing and honest local-backend claims, operator-granted Firecracker/gVisor VM backends, DomainRoot governance activation, opt-in phase-9 provenance verification, hybrid trust evaluation, the local-tree gate CLI and read-only observer, the Blue Wizards advisory and dependency line, and the operator-granted resolved-dependency SBOM. |
@@ -21,10 +22,23 @@ and evidence-backed verdicts.
 
 ## [Unreleased]
 
+No merged-but-untagged work.
+
+---
+
+## [1.6.1] - 2026-12-31
+
 The symlink-loop follow-up to the v1.6.0 wave: a real `ELOOP` from ancestor
 symlink cycles in a Radagast state or lock path is now the same controlled
 placement refusal as a resolution-time loop — fail-closed, never an unhandled
 traceback.
+
+> **Highlight** — the symlink-loop follow-up: a real `ELOOP` from ancestor symlink
+cycles in the Radagast lock or evidence path now maps to the controlled
+`StatePlacementError` refusal — exit 10, clear stderr, no traceback, nothing
+created — instead of escaping as an unhandled `OSError` traceback, with normal
+lock acquisition, evidence behavior and the exit codes of the other cases
+unchanged (`c4e3120`).
 
 ### Fixed
 
@@ -349,4 +363,4 @@ release workflow.
 
 ---
 
-*Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html). All merged work is listed under [Unreleased](#unreleased) and the release sections [1.6.0](#160---2026-12-31), [1.5.0](#150---2026-12-28), [1.4.0](#140---2026-12-25), [1.3.0](#130---2026-12-23), [1.2.0](#120---2026-12-23), [1.1.0](#110---2026-12-23) and [1.0.0](#100---2026-12-22).*
+*Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html). All merged work is listed under [Unreleased](#unreleased) and the release sections [1.6.1](#161---2026-12-31), [1.6.0](#160---2026-12-31), [1.5.0](#150---2026-12-28), [1.4.0](#140---2026-12-25), [1.3.0](#130---2026-12-23), [1.2.0](#120---2026-12-23), [1.1.0](#110---2026-12-23) and [1.0.0](#100---2026-12-22).*
