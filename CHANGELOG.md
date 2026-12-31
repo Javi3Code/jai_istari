@@ -10,7 +10,9 @@ and evidence-backed verdicts.
 
 | Release | Date | One-liner |
 | --- | --- | --- |
-| [Unreleased](#unreleased) | — | Verify acquired files against a manifest, identify partial output and trace explorer findings to their sources; the acquisition CLIs share one argument definition with early manifest validation and a public-interface token-scrub pin, the release workflow pins its actions to commit SHAs and refuses manual dispatch outside a `v*` tag, and an interruption terminates a child's whole process group; Radagast state moves outside the repository and is refused fail-closed inside a Git worktree, one scanner registry feeds every scanner list and the evidence network class, the `evaluate_repo` evidence gains a coverage ledger, and an AI-agent audit workflow joins the roster. |
+| [Unreleased](#unreleased) | — | No merged-but-untagged work. |
+| [1.6.0](#160---2026-12-31) | 2026-12-31 | The follow-up wave: Radagast state moves outside the repository and is refused fail-closed inside a Git worktree or the watched tree — before any directory is created and on symlink loops — one scanner registry feeds every scanner list and the evidence network class, both acquisition CLIs share one argument definition with early manifest validation, an interruption terminates a child's whole process group, the release workflow pins its actions, the `evaluate_repo` evidence gains a coverage ledger, an AI-agent audit workflow joins the roster, and `normalize_report` is runnable as a direct script again. |
+| [1.5.0](#150---2026-12-28) | 2026-12-28 | The manifest-verification wave: acquired trees can be checked against an independent Saruman manifest in phase 9, report and evidence write failures return 2 without a traceback and identify a report saved first, explorer handoffs separate observations from inferences, and the docs make the manifest quick start directly parseable and explain the checkout requirement. |
 | [1.4.0](#140---2026-12-25) | 2026-12-25 | The isolation truth and enforcement wave: the `jai_sandbox` MCP backend with fail-closed enforcing routing and honest local-backend claims, operator-granted Firecracker/gVisor VM backends, DomainRoot governance activation, opt-in phase-9 provenance verification, hybrid trust evaluation, the local-tree gate CLI and read-only observer, the Blue Wizards advisory and dependency line, and the operator-granted resolved-dependency SBOM. |
 | [1.3.0](#130---2026-12-23) | 2026-12-23 | The follow-up wave 2: fail-closed numeric guards on the Saruman provenance verifier, the restored Mapping contract for isolation resource limits, the Radagast error-exit re-export with a CLI-level pin, the governance import invariant, and durable verifier-proposed regression probes. |
 | [1.2.0](#120---2026-12-23) | 2026-12-23 | The advisory hardening wave and its follow-up: the isolation backend, the Radagast resident daemon, the capability-governance CLI path, the Bombadil grants consumer, and the Saruman provenance verifier are hardened against their audit advisories, and the follow-up wave closes the remaining items — opt-in strict-env isolation, a non-zero daemon exit on error, non-finite verifier deadline refusal, and pinned propagation contracts. |
@@ -19,43 +21,90 @@ and evidence-backed verdicts.
 
 ## [Unreleased]
 
-Operators can check acquired files against an independent manifest and see which reports were saved.
+No merged-but-untagged work.
 
-> **Highlight** — Both acquisition commands accept `--provenance-manifest PATH`.
-> The phase-9 check verifies file integrity after sandbox tests, not publisher identity or pre-execution safety.
+---
+
+## [1.6.0] - 2026-12-31
+
+The follow-up wave: Radagast monitoring state moves outside the repository and is refused
+fail-closed inside a Git worktree or the watched tree — including before any directory is
+created and on symlink loops — one scanner registry feeds every scanner list and the evidence
+network class, both acquisition CLIs share one argument definition with early manifest
+validation, an interruption terminates a child's whole process group, the release workflow
+pins its actions to commit SHAs, the `evaluate_repo` evidence gains a coverage ledger, an
+AI-agent audit workflow joins the roster, and `normalize_report` is runnable as a direct
+script again.
+
+> **Highlight** — the fail-closed Radagast state placement: every resolved state, plan,
+> evidence, lock and kill-switch path that falls inside a Git worktree or the watched tree is
+> refused with exit 10 before any state is read or written — the default state directory
+> resolves outside the repository, a descendant path inside a watched tree that does not exist
+> yet is refused before any directory is created, and a symlink loop becomes a controlled
+> refusal instead of an unhandled traceback (`aed3d60`, `b79e32e`, `68a2e71`).
 
 ### Added
 
-- **Manifest verification** — A missing, malformed or mismatched Saruman manifest fails phase 9 when requested (`c4b8ad3`).
 - **Radagast out-of-repo state directory** — Every Radagast entry point (watch, run-scheduled, daemon) gains a per-user state directory default resolved outside the repository and a `--state-dir` override, so monitoring state no longer lands in the working directory by default (`aed3d60`).
 - **Coverage ledger** — The `evaluate_repo` Markdown evidence lists every pipeline phase with its condition and an explicit verdict (`passed`, `failed`, `not executed`, `not examined`) and every required scanner with its status and declared network class, plus totals; a phase or scanner without a recorded result is listed as `not examined` instead of being omitted, so the evidence can never silently under-report coverage (`b47ce80`).
-- **AI-agent audit workflow and finding-evidence convention** — `workflows/ai-agent-audit.md` is a checklist for auditing AI-agent surfaces (an instruction in a system prompt is not a control, tool with excess rights, confused deputy, action not bound to approval, memory or context poisoning, context shared between users, tool peer trusted), and an execution finding now needs a reproducible failing-then-passing test artifact or is marked unproven, so findings carry proof instead of claims (`519ac99`).
+- **AI-agent audit workflow and finding-evidence convention** — `workflows/ai-agent-audit.md` is a checklist for auditing AI-agent surfaces (an instruction in a system prompt is not a control, tool with excess rights, confused deputy, action not bound to approval, memory or context poisoning, context shared between users, tool peer trusted), and an execution finding now needs a reproducible failing-then-passing test artifact or is marked unproven, so findings carry proof instead of claims; the README workflow list names it (`519ac99`, `2074f7c`).
 
 ### Changed
 
-- **Explorer evidence** — `istari-explorer` separates observations from inferences, names missing evidence and cites the source revision when known (`e2e3763`).
 - **Shared acquisition arguments** — Both acquisition CLIs take their common options from one shared definition and resolve and validate `--provenance-manifest` early through one shared helper, so the argument surface can no longer drift between the two entry points and the manifest check runs before any pipeline phase (`276e4a3`).
 - **Release workflow pinning** — `actions/checkout` and `actions/setup-python` are pinned to full commit SHAs, with the version kept in a comment, and a manual dispatch from a ref that is not a `v*` tag is refused, so the release pipeline can never run a mutable tag or publish a branch-named release (`e8a5d2e`).
 - **Scanner lists derive from one registry** — `harness/gate/scanner_registry.py` declares the three scanners once — name, binary, network class `none` and the offline guarantee — and the gate, flow and `normalize_report` scanner lists derive from it, so no scanner list can drift between call sites; the Markdown evidence scanner rows carry the additive `Network` column (`c3b3568`, `08cad54`).
 
 ### Fixed
 
-- **Output failures** — Report and evidence write errors return 2 without a traceback. If the report was saved first, the error identifies it (`b215166`, `dede628`).
 - **Scanner process-group termination** — The deterministic harness terminates the scanner's whole process group on any interruption, not only on timeout, reaps the child within a bounded deadline, closes the pipes and re-raises the interrupt unchanged, so no orphan child survives (`27e7452`).
 - **Isolation backend process-group termination** — The local isolation backend terminates its child's whole process group on any interruption with a bounded reap, closes the pipes and re-raises the interrupt unchanged, closing the same orphan shape on the local backend path (`cff9d86`).
 - **Radagast state placement refused inside a Git worktree** — Every resolved state, plan, evidence, lock and kill-switch path that falls inside a Git worktree or the watched tree is refused fail-closed with exit 10 before any state is read or written; the default state directory is created lazily only when explicit paths are given, and existing behavior, plan schema and exit codes for outside paths stay unchanged (`aed3d60`, `b79e32e`).
 - **Radagast case-insensitive containment** — The state-placement checks detect case-insensitive filesystems with matching case variants and probe case folding on the watched volume, so a path differing only in case can no longer slip past the worktree and watched-tree refusals (`eac8f6a`, `48b670d`).
-
-### Docs
-
-- **Operator examples** — The quick start supplies the daemon arguments, distinguishes gate defaults and shows the manifest option (`b215166`, `4c2eaac`).
-- **Git checkout** — The README explains why policy loading and the full suite need a checkout rather than the source archive (`9292394`).
+- **Radagast watched-tree containment before creation and on symlink loops** — Watched-tree containment is decided on freshly resolved paths without requiring the watched directory to exist, so a state, plan, evidence, lock or kill-switch path inside a watched tree that does not exist yet is refused fail-closed with exit 10 before any directory or file is created, and a symlink loop in any validated path becomes a controlled refusal instead of an unhandled traceback; outside paths whose watched tree does not exist yet keep working (`68a2e71`).
+- **normalize_report direct-script invocation** — `python3 harness/flows/normalize_report.py --help` runs again as a direct script from a fresh checkout without the repository root on `sys.path` — the repository root is bootstrapped onto `sys.path` only when the package import fails in direct-file mode — while `SCANNER_NAMES` still derives from the scanner registry with no literal list, so the single-registry guarantee holds (`6f44716`).
 
 ### Tests
 
-- **Regression coverage** — The suites check CLI output failures, manifest handling, README examples and the explorer handoff (`b215166`, `c4b8ad3`, `dede628`, `e2e3763`).
 - **Public-interface and interrupt pins** — The approval-token scrub is proven through the public CLI output for the full flag, the inline `--flag=VALUE` form and an argparse abbreviation, the release workflow guards are pinned by dedicated tests, and both interrupt cleanups are pinned against a real child process group (`276e4a3`, `e8a5d2e`, `27e7452`, `cff9d86`).
 - **State placement, registry and ledger coverage** — New regression tests pin the Radagast state-placement refusals (including the lazy default directory and the case-variant probes), the registry-derived scanner lists and the additive `Network` evidence column, and the coverage ledger through the public interfaces (`aed3d60`, `b79e32e`, `eac8f6a`, `48b670d`, `c3b3568`, `08cad54`, `b47ce80`, `519ac99`).
+- **Follow-up fix coverage** — New regression tests pin the watched-tree containment before directory creation and the symlink-loop refusal in the Radagast watch (`tests/test_istari_radagast_watch.py`) and the direct-script invocation with registry-derived scanner names (`harness/flows/tests/test_normalize_report.py`) (`68a2e71`, `6f44716`).
+
+---
+
+## [1.5.0] - 2026-12-28
+
+The manifest-verification and honest-reporting wave: both acquisition CLIs check acquired trees
+against an independent Saruman manifest in phase 9, report and evidence write failures return 2
+without a traceback and identify a report saved first, explorer handoffs separate observations
+from inferences and cite their source, and the docs make the manifest quick start directly
+parseable and explain the checkout requirement.
+
+> **Highlight** — the phase-9 manifest check: both acquisition commands accept
+> `--provenance-manifest PATH`, and a missing, malformed or mismatched Saruman manifest fails
+> phase 9 when requested; the check verifies file integrity after sandbox tests, not publisher
+> identity or pre-execution safety (`4c35fc5`).
+
+### Added
+
+- **Manifest verification** — A missing, malformed or mismatched Saruman manifest fails phase 9 when requested (`4c35fc5`).
+
+### Changed
+
+- **Explorer evidence** — `istari-explorer` separates observations from inferences, names missing evidence and cites the source revision when known (`db445bd`).
+
+### Fixed
+
+- **Output failures** — Report and evidence write errors return 2 without a traceback. If the report was saved first, the error identifies it (`72e5a52`, `fc39533`).
+
+### Docs
+
+- **Operator examples** — The quick start supplies the daemon arguments, distinguishes gate defaults and shows the manifest option (`72e5a52`, `902729e`).
+- **Git checkout** — The README explains why policy loading and the full suite need a checkout rather than the source archive (`4149625`).
+
+### Tests
+
+- **Regression coverage** — The suites check CLI output failures, manifest handling, README examples and the explorer handoff (`72e5a52`, `4c35fc5`, `fc39533`, `db445bd`).
 
 ---
 
