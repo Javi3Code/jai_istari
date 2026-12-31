@@ -27,8 +27,8 @@ Contract (S5):
   ``watch ok: <n> signals``, exit 0.
 
 State placement is validated fail-closed before any state is read or
-written: the plan (a read-only operator input) is loaded first so the
-watched tree is known before the kill-switch gate is read and the lock
+written: the kill-switch gate is checked before the plan (a read-only
+operator input) is loaded, so the watched tree is known before the lock
 is created; the single-instance lock is never created for a path
 inside a Git worktree or the watched tree.
 
@@ -58,9 +58,11 @@ off the watch behaves exactly as before.
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import os
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -169,6 +171,17 @@ def _resolved(path: Path) -> Path:
         return path
 
 
+@functools.lru_cache(maxsize=None)
+def _filesystem_is_case_insensitive() -> bool:
+    """True when the filesystem folds case (R1-002); probed once."""
+    try:
+        with tempfile.TemporaryDirectory() as probe_dir:
+            (Path(probe_dir) / "IstariCaseProbe").mkdir()
+            return (Path(probe_dir) / "istariprobe").exists()
+    except OSError:
+        return False
+
+
 def is_inside_git_worktree(path: Path) -> bool:
     """True when ``path`` or any ancestor contains a ``.git`` entry.
 
@@ -176,7 +189,7 @@ def is_inside_git_worktree(path: Path) -> bool:
     any ancestor (the ``.git`` entry may be a file — linked worktrees
     and submodules — or a directory).
     """
-    for base in (Path(path), _resolved(Path(path))):
+    for base in (_resolved(Path(path)),):  # R1-003: resolved only.
         for candidate in (base, *base.parents):
             if (candidate / ".git").exists():
                 return True
@@ -187,17 +200,22 @@ def is_inside_watched_tree(path: Path, watched_paths) -> bool:
     """True when ``path`` is a watched path itself or sits inside a
     watched directory.
     """
-    target = Path(path)
-    target_resolved = _resolved(target)
+    fold_case = _filesystem_is_case_insensitive()
+    target = _resolved(Path(path))
+
+    def key(candidate: Path) -> str:
+        text = str(candidate)
+        return text.casefold() if fold_case else text
+
+    target_key = key(target)
+    target_parents = {key(parent) for parent in target.parents}
     for watched in watched_paths:
-        watched = Path(watched)
-        if target == watched or target_resolved == _resolved(watched):
+        watched = _resolved(Path(watched))
+        watched_key = key(watched)
+        if target_key == watched_key or (
+            watched.is_dir() and watched_key in target_parents
+        ):
             return True
-        for root in (watched, _resolved(watched)):
-            if root.is_dir() and (
-                root in target.parents or root in target_resolved.parents
-            ):
-                return True
     return False
 
 
@@ -222,6 +240,18 @@ def validate_state_paths(paths, *, watched_paths=()) -> None:
                 f"state path inside the watched tree: {path} "
                 "(Radagast state must live outside the watched tree)"
             )
+
+
+def run_with_refusals(runner, *, prefix, codes, **kwargs):
+    """Run ``runner(**kwargs)``; map refusals to exit codes (R1-001)."""
+    try:
+        return runner(**kwargs)
+    except StatePlacementError as exc:
+        sys.stderr.write(f"{prefix} refused: {exc}\n")
+        return EXIT_REFUSED_STATE_PLACEMENT
+    except tuple(codes) as exc:
+        sys.stderr.write(f"{prefix} refused: {exc}\n")
+        return codes[type(exc)]
 
 
 def load_plan(plan_path: Path) -> list[dict]:
@@ -391,10 +421,8 @@ def run_watch(
 
     State placement is validated fail-closed before any state is read
     or written (S3): the evidence, lock and kill-switch paths must live
-    outside any Git worktree and outside the watched tree. The plan is a
-    read-only operator input and is loaded first, so the watched tree
-    is known before the kill-switch gate is read and the lock is
-    created.
+    outside any Git worktree and outside the watched tree. The
+    kill-switch gate precedes plan parsing (R4-001).
 
     ``local_audit`` opts into the read-only local observer and defense
     audit: the audit runs only after the kill-switch and lock gates pass
@@ -412,6 +440,10 @@ def run_watch(
         sys.stderr.write(f"watch refused: {exc}\n")
         return EXIT_REFUSED_STATE_PLACEMENT
 
+    if os.path.lexists(str(kill_switch_path)):
+        sys.stderr.write(KILL_SWITCH_REFUSAL + "\n")
+        return EXIT_REFUSED_KILL_SWITCH
+
     # The plan is read before any state file is created, so the watched
     # tree is known for the placement check below.
     try:
@@ -421,7 +453,7 @@ def run_watch(
         return EXIT_REFUSED_INPUT
 
     # Fail closed: no state, lock or kill-switch path inside the watched
-    # tree, before the gate is read and the lock is created (exit 10).
+    # tree, before the lock is created (exit 10).
     try:
         validate_state_paths(
             state_paths,
@@ -430,11 +462,6 @@ def run_watch(
     except StatePlacementError as exc:
         sys.stderr.write(f"watch refused: {exc}\n")
         return EXIT_REFUSED_STATE_PLACEMENT
-
-    # Kill switch: present → refuse before anything is created.
-    if os.path.lexists(str(kill_switch_path)):
-        sys.stderr.write(KILL_SWITCH_REFUSAL + "\n")
-        return EXIT_REFUSED_KILL_SWITCH
 
     # Atomic single-instance lock; never created when the kill switch is
     # present, never left behind on any exit path after this point.
@@ -569,6 +596,13 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.command == "watch":
+        if args.plan and args.evidence and args.lock and args.kill_switch:
+            return run_watch(
+                plan_path=Path(args.plan), evidence_path=Path(args.evidence),
+                lock_path=Path(args.lock),
+                kill_switch_path=Path(args.kill_switch),
+                local_audit=args.local_audit,
+            )
         try:
             state_dir = (
                 Path(args.state_dir)

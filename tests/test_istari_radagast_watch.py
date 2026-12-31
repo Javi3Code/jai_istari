@@ -133,6 +133,13 @@ class WatchCliTests(unittest.TestCase):
         )
         self.assertFalse(self.lock_path.exists())
 
+    def test_kill_switch_present_precedes_malformed_plan_exit_3(self):
+        self.kill_switch_path.write_text("halt\n", encoding="utf-8")
+        self.write_plan(None, raw="{ this is not json")
+        result = run_cli(*self.watch_args())
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertEqual(result.stderr, KILL_SWITCH_REFUSAL + "\n")
+
     # ------------------------------------------------------------------
     # Single-instance lock (exit 4)
     # ------------------------------------------------------------------
@@ -299,6 +306,9 @@ class StatePlacementHelperTests(unittest.TestCase):
             self.assertFalse(
                 is_inside_git_worktree(tmp / "outside" / "state.json")
             )
+            # R1-003: '..' traversal resolving outside is accepted.
+            self.assertFalse(is_inside_git_worktree(
+                repo / ".." / "outside" / "state.json"))
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
@@ -341,6 +351,12 @@ class StatePlacementHelperTests(unittest.TestCase):
                 validate_state_paths(
                     [watched / "signal.log"], watched_paths=[watched]
                 )
+            # R1-002: case variants fold on case-insensitive filesystems.
+            from istari.radagast.watch import _filesystem_is_case_insensitive
+            if _filesystem_is_case_insensitive():
+                with self.assertRaises(StatePlacementError):
+                    validate_state_paths([watched.parent / "WATCHED" / "state.json"],
+                                         watched_paths=[watched])
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
@@ -512,9 +528,8 @@ class StateDirContractTests(unittest.TestCase):
         self.assertFalse(lock.exists())
         self.assertFalse(evidence.exists())
 
-    def test_kill_switch_inside_watched_tree_refused_not_exit_3(self):
-        # The placement refusal wins over the kill-switch gate: the
-        # path is refused before the gate is even read.
+    def test_kill_switch_present_inside_watched_tree_refused_exit_3(self):
+        # R4-001: kill-switch gate precedes watched-tree placement.
         kill_switch = self.watched / "kill-switch"
         kill_switch.write_text("halt\n", encoding="utf-8")
         result = run_cli(
@@ -524,11 +539,8 @@ class StateDirContractTests(unittest.TestCase):
             "--lock", str(self.tmp / "watch.lock"),
             "--kill-switch", str(kill_switch),
         )
-        self.assertEqual(result.returncode, 10, result.stderr)
-        self.assertIn("watched tree", result.stderr)
-        self.assertNotIn(KILL_SWITCH_REFUSAL, result.stderr)
-        self.assertFalse((self.tmp / "watch.lock").exists())
-        self.assertFalse((self.tmp / "evidence.md").exists())
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertEqual(result.stderr, KILL_SWITCH_REFUSAL + "\n")
 
     def test_outside_explicit_paths_keep_prior_behavior(self):
         # PRESERVE: explicit flags pointing outside a worktree and the
@@ -550,6 +562,16 @@ class StateDirContractTests(unittest.TestCase):
         )
         self.assertFalse(lock.exists())
         self.assertFalse(kill_switch.exists())
+
+    def test_all_explicit_paths_never_touch_default_state_dir(self):
+        # R1-001: all-explicit never touches the default state dir.
+        env = {"HOME": str(self.repo), "XDG_STATE_HOME": str(self.repo)}
+        result = run_cli(
+            "watch", "--plan", str(self.plan_path), "--evidence",
+            str(self.tmp / "evidence.md"), "--lock", str(self.tmp / "watch.lock"),
+            "--kill-switch", str(self.tmp / "kill-switch"), env_extra=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sorted(p.name for p in self.repo.iterdir()), [".git", "nested"])
 
     def test_watch_help_documents_state_dir(self):
         result = run_cli("watch", "--help")

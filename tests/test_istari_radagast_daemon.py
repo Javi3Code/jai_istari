@@ -1198,6 +1198,15 @@ class StatePlacementTests(DaemonTestBase):
         self.assertFalse(self.state_path.exists())
         self.assertFalse(self.evidence_path.exists())
 
+    def test_all_explicit_paths_never_touch_default_state_dir(self):
+        # R1-001: all-explicit never touches the default state dir.
+        env = {"HOME": str(self.fake_repo), "XDG_STATE_HOME": str(self.fake_repo)}
+        result = run_cli(*self.daemon_args(
+            "--interval", "60", "--max-passes", "1"), env_extra=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            sorted(p.name for p in self.fake_repo.iterdir()), [".git"])
+
     def test_outside_explicit_state_keeps_prior_behavior(self):
         # PRESERVE: an explicit --state outside a worktree and the
         # watched tree keeps the prior bounded-run behavior.

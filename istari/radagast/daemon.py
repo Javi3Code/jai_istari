@@ -109,6 +109,7 @@ from istari.radagast.watch import (
     default_state_dir,
     load_plan,
     run_watch,
+    run_with_refusals,
     validate_state_paths,
 )
 
@@ -583,6 +584,20 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "daemon":
         stop_event = threading.Event()
         with _managed_signal_handlers(stop_event):
+            if (args.plan and args.evidence and args.lock
+                    and args.kill_switch and args.state):
+                return run_with_refusals(
+                    run_daemon, plan_path=Path(args.plan),
+                    evidence_path=Path(args.evidence),
+                    lock_path=Path(args.lock),
+                    kill_switch_path=Path(args.kill_switch),
+                    interval_seconds=args.interval,
+                    state_path=Path(args.state),
+                    max_passes=args.max_passes,
+                    stop_event=stop_event, prefix="daemon",
+                    codes={IntervalBelowFloorError: EXIT_REFUSED_INTERVAL,
+                           StateError: EXIT_REFUSED_STATE, SchedulerError: EXIT_REFUSED_INPUT},
+                )
             try:
                 state_dir = (
                     Path(args.state_dir)

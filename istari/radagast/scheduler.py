@@ -66,6 +66,7 @@ from istari.radagast.watch import (
     StatePlacementError,
     default_state_dir,
     run_watch,
+    run_with_refusals,
     validate_state_paths,
 )
 
@@ -588,6 +589,18 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.command == "run-scheduled":
+        if args.state:
+            stop_event = threading.Event()
+            _install_signal_handlers(stop_event)
+            return run_with_refusals(
+                run_scheduled, paths=[Path(p) for p in args.paths],
+                interval_seconds=args.interval,
+                state_path=Path(args.state),
+                once=args.once,
+                stop_event=stop_event, prefix="scheduler",
+                codes={IntervalBelowFloorError: EXIT_REFUSED_INTERVAL,
+                       StateError: EXIT_REFUSED_STATE, SchedulerError: EXIT_REFUSED_INTERVAL},
+            )
         try:
             state_dir = (
                 Path(args.state_dir)

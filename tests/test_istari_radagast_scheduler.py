@@ -970,6 +970,13 @@ class StatePlacementTests(unittest.TestCase):
         self.assertEqual(runner.calls, [])
         self.assertFalse(state_path.exists())
 
+    def test_explicit_state_never_touches_default_state_dir(self):
+        env = {"HOME": str(self.repo), "XDG_STATE_HOME": str(self.repo)}
+        result = self.run_scheduled_cli(
+            "--state", str(self.tmp / "state.json"), env_extra=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sorted(p.name for p in self.repo.iterdir()), [".git"])
+
     def test_outside_explicit_state_keeps_prior_behavior(self):
         # PRESERVE: an explicit --state outside a worktree and the
         # watched tree keeps the prior pass behavior and exit codes.
