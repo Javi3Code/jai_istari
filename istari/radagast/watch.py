@@ -14,7 +14,14 @@ Contract (S5):
   the watched tree (the plan's signal paths) → stderr
   ``watch refused: <placement error>``, exit 10, nothing read or
   written (S3: Radagast state must live outside any Git worktree and
-  outside the watched tree);
+  outside the watched tree). Watched-tree containment is decided on the
+  freshly resolved paths alone (R1-004): a state path inside a watched
+  directory that does not exist yet is refused BEFORE any directory or
+  file is created; an outside path whose watched tree does not exist
+  yet keeps working. A symlink loop in any validated path makes
+  ``Path.resolve`` fail (R1-005): it is a controlled fail-closed
+  refusal (clear stderr error, exit 10, no traceback, nothing written),
+  never an unhandled traceback;
 - malformed plan JSON, missing plan/signal file or unreadable signal →
   refusal exit 5 with a stderr error naming the offending signal or plan,
   evidence untouched, lock removed;
@@ -136,7 +143,10 @@ class StatePlacementError(ValueError):
     derived paths, watch lock and kill-switch) must live outside any
     Git working tree and outside the watched tree. Refusal is
     fail-closed: a clear error, a non-zero exit and no state read or
-    written before any pass starts.
+    written before any pass starts. A path that cannot be resolved —
+    e.g. a symlink loop, where ``Path.resolve`` raises ``RuntimeError``
+    (R1-005) — is refused the same fail-closed way, never as an
+    unhandled traceback.
     """
 
 
@@ -169,6 +179,15 @@ def _resolved(path: Path) -> Path:
         return path.resolve()
     except OSError:  # pragma: no cover - best-effort symlink resolution
         return path
+    except RuntimeError as exc:
+        # R1-005: on some platforms Path.resolve raises RuntimeError on
+        # a symlink loop; fail closed with a controlled refusal instead
+        # of letting the traceback escape. The callers map
+        # StatePlacementError to a clear stderr error and exit 10 with
+        # nothing read or written.
+        raise StatePlacementError(
+            f"cannot resolve path (symlink loop): {path}: {exc}"
+        ) from exc
 
 
 @functools.lru_cache(maxsize=None)
@@ -205,6 +224,13 @@ def is_inside_git_worktree(path: Path) -> bool:
 def is_inside_watched_tree(path: Path, watched_paths) -> bool:
     """True when ``path`` is a watched path itself or sits inside a
     watched directory.
+
+    Containment is decided on the freshly resolved paths alone
+    (R1-004): the watched path need not exist yet — a state path whose
+    resolved ancestors include a resolved watched path is inside the
+    watched tree even when the watched directory has not been created.
+    Nothing is created before this decision, so a descendant state path
+    can never make the CLI create the watched directory itself.
     """
     target = _resolved(Path(path))
 
@@ -218,9 +244,7 @@ def is_inside_watched_tree(path: Path, watched_paths) -> bool:
         target_key = key(target)
         target_parents = {key(parent) for parent in target.parents}
         watched_key = key(watched)
-        if target_key == watched_key or (
-            watched.is_dir() and watched_key in target_parents
-        ):
+        if target_key == watched_key or watched_key in target_parents:
             return True
     return False
 

@@ -377,6 +377,22 @@ class StatePlacementHelperTests(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_resolved_turns_symlink_loop_into_state_placement_refusal(self):
+        # R1-005: when Path.resolve raises RuntimeError on a symlink
+        # loop (platform behavior), _resolved must convert it into a
+        # controlled StatePlacementError — never let it escape.
+        from unittest import mock
+
+        from istari.radagast.watch import StatePlacementError, _resolved
+
+        with mock.patch.object(
+            Path, "resolve",
+            side_effect=RuntimeError("Symlink loop detected"),
+        ):
+            with self.assertRaises(StatePlacementError) as ctx:
+                _resolved(Path("/some/path/under/a/loop"))
+        self.assertIn("symlink loop", str(ctx.exception).lower())
+
     def test_filesystem_case_probe_matches_independent_expectation(self):
         # R1-002 regression: the watch probe must compare matching case
         # variants of the SAME name. On this filesystem its answer must
@@ -690,6 +706,199 @@ class StateDirContractTests(unittest.TestCase):
         ):
             self.assertFalse(watch_module.is_inside_watched_tree(
                 variant, [self.watched]))
+
+    # ------------------------------------------------------------------
+    # R1-004: watched-tree containment before any creation
+    # ------------------------------------------------------------------
+
+    def test_state_dir_inside_nonexistent_watched_tree_refused_before_creation(self):
+        # R1-004: the watched directory does not exist yet; a descendant
+        # state path must still be refused fail-closed BEFORE any
+        # directory is created — the CLI must not create the watched
+        # directory itself ahead of the containment decision.
+        missing_watched = self.tmp / "watched-not-yet"
+        missing_plan = self.tmp / "missing-plan.json"
+        missing_plan.write_text(
+            json.dumps(
+                {
+                    "signals": [
+                        {"name": "watched-dir", "path": str(missing_watched)}
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        state_dir = missing_watched / "radagast-state"
+        result = run_cli(
+            "watch",
+            "--plan", str(missing_plan),
+            "--state-dir", str(state_dir),
+        )
+        self.assertEqual(result.returncode, 10, result.stderr)
+        self.assertIn("watch refused", result.stderr)
+        self.assertIn("watched tree", result.stderr)
+        self.assertEqual(result.stdout, "")
+        # Fail closed: nothing created — neither the state directory nor
+        # the watched directory itself.
+        self.assertFalse(missing_watched.exists())
+        self.assertFalse(state_dir.exists())
+        # The same refusal holds with explicit flags: no lock and no
+        # evidence are created before the watched-tree refusal.
+        evidence = missing_watched / "evidence.md"
+        lock = missing_watched / "watch.lock"
+        kill_switch = missing_watched / "kill-switch"
+        result = run_cli(
+            "watch",
+            "--plan", str(missing_plan),
+            "--evidence", str(evidence),
+            "--lock", str(lock),
+            "--kill-switch", str(kill_switch),
+        )
+        self.assertEqual(result.returncode, 10, result.stderr)
+        self.assertIn("watched tree", result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertFalse(missing_watched.exists())
+        self.assertFalse(evidence.exists())
+        self.assertFalse(lock.exists())
+        self.assertFalse(kill_switch.exists())
+
+    def test_outside_state_path_with_nonexistent_watched_tree_keeps_working(self):
+        # R1-004 PRESERVE: an outside state path whose watched tree does
+        # not exist yet keeps working as before: no placement refusal;
+        # the pass proceeds to its normal outcome (the declared signal is
+        # missing, so the input gate refuses with exit 5, never 10).
+        missing_watched = self.tmp / "watched-not-yet-outside"
+        missing_plan = self.tmp / "missing-plan-outside.json"
+        missing_plan.write_text(
+            json.dumps(
+                {
+                    "signals": [
+                        {
+                            "name": "alpha",
+                            "path": str(missing_watched / "signal.log"),
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        state_dir = self.tmp / "outside-state"
+        result = run_cli(
+            "watch",
+            "--plan", str(missing_plan),
+            "--state-dir", str(state_dir),
+        )
+        self.assertNotEqual(result.returncode, 10, result.stderr)
+        self.assertNotIn("watched tree", result.stderr)
+        self.assertEqual(result.returncode, 5, result.stderr)
+        self.assertIn("watch refused", result.stderr)
+        self.assertIn("alpha", result.stderr)
+        self.assertEqual(result.stdout, "")
+        # The state directory is created as before; no lock is left.
+        self.assertTrue(state_dir.is_dir())
+        self.assertFalse((state_dir / "watch.lock").exists())
+
+    # ------------------------------------------------------------------
+    # R1-005: symlink loop controlled refusal
+    # ------------------------------------------------------------------
+
+    def run_with_resolve_loop(self, argv, loop_dir):
+        """Run the watch CLI in-process with ``Path.resolve`` raising
+        ``RuntimeError`` for any path at or under ``loop_dir``.
+
+        R1-005 seam: on some platforms ``Path.resolve`` raises
+        ``RuntimeError`` on a symlink loop; the watch must convert that
+        into a controlled refusal (clear stderr, non-zero exit, no
+        traceback, nothing written), never an unhandled traceback.
+        """
+        import contextlib
+        import io
+        from unittest import mock
+
+        from istari.radagast import watch as watch_module
+
+        real_resolve = Path.resolve
+        loop_text = str(loop_dir)
+
+        def fake_resolve(self, strict=False):
+            text = str(self)
+            if text == loop_text or text.startswith(loop_text + os.sep):
+                raise RuntimeError("Symlink loop detected")
+            return real_resolve(self, strict=strict)
+
+        stderr = io.StringIO()
+        stdout = io.StringIO()
+        with mock.patch.object(
+            Path, "resolve", fake_resolve
+        ), contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(
+            stdout
+        ):
+            code = watch_module.main(argv)
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_symlink_loop_in_state_path_controlled_refusal(self):
+        # R1-005: a symlink loop in a state path is a controlled
+        # fail-closed refusal: exit 10, clear stderr, no traceback,
+        # nothing written.
+        loop_dir = self.tmp / "loop-state"
+        loop_dir.mkdir()
+        (loop_dir / "selflink").symlink_to(loop_dir / "selflink")
+        evidence = loop_dir / "evidence.md"
+        lock = self.tmp / "watch.lock"
+        kill_switch = self.tmp / "kill-switch"
+        argv = [
+            "watch",
+            "--plan", str(self.plan_path),
+            "--evidence", str(evidence),
+            "--lock", str(lock),
+            "--kill-switch", str(kill_switch),
+        ]
+        code, stdout, stderr = self.run_with_resolve_loop(argv, loop_dir)
+        self.assertEqual(code, 10, stderr)
+        self.assertIn("watch refused", stderr)
+        self.assertNotIn("Traceback", stderr)
+        self.assertEqual(stdout, "")
+        # Fail closed: nothing written before the refusal.
+        self.assertFalse(evidence.exists())
+        self.assertFalse(lock.exists())
+        self.assertFalse(kill_switch.exists())
+
+    def test_symlink_loop_in_plan_signal_path_controlled_refusal(self):
+        # R1-005: a symlink loop in a plan signal path is the same
+        # controlled refusal, before any state is read or written.
+        loop_dir = self.tmp / "loop-signal"
+        loop_dir.mkdir()
+        (loop_dir / "selflink").symlink_to(loop_dir / "selflink")
+        loop_plan = self.tmp / "loop-plan.json"
+        loop_plan.write_text(
+            json.dumps(
+                {
+                    "signals": [
+                        {"name": "loop", "path": str(loop_dir / "selflink")}
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        evidence = self.tmp / "evidence.md"
+        lock = self.tmp / "watch.lock"
+        kill_switch = self.tmp / "kill-switch"
+        argv = [
+            "watch",
+            "--plan", str(loop_plan),
+            "--evidence", str(evidence),
+            "--lock", str(lock),
+            "--kill-switch", str(kill_switch),
+        ]
+        code, stdout, stderr = self.run_with_resolve_loop(argv, loop_dir)
+        self.assertEqual(code, 10, stderr)
+        self.assertIn("watch refused", stderr)
+        self.assertNotIn("Traceback", stderr)
+        self.assertEqual(stdout, "")
+        # Fail closed: nothing written before the refusal.
+        self.assertFalse(evidence.exists())
+        self.assertFalse(lock.exists())
+        self.assertFalse(kill_switch.exists())
 
 
 if __name__ == "__main__":
