@@ -735,6 +735,56 @@ class TestDeterministicCliWiring(PolicyFileMixin, unittest.TestCase):
         self.assertNotIn(token, json.dumps(report))
         self.assertIn("[REDACTED]", report["command"])
 
+    def test_recorded_command_redacts_only_the_token_and_keeps_other_values(self):
+        # S3 (T1) through the public CLI surface: the approval-token
+        # value is scrubbed for the full flag spelling, the inline
+        # --flag=VALUE form and an argparse abbreviation — and nothing
+        # else. Every other argument value survives verbatim in the
+        # durable recorded command line.
+        t_full = "full-secret-token-xyz789"
+        t_inline = "inline-secret-token-xyz789"
+        t_abbrev = "abbrev-secret-token-xyz789"
+        policy_path = self.write_policy()
+        report = self._run_capturing_report(
+            self._base_argv()
+            + [
+                "--capability-policy",
+                str(policy_path),
+                "--capability-wizard",
+                "gandalf",
+                "--capability-tool",
+                "static_scan",
+                "--capability-resource",
+                "octocat/Hello-World",
+                "--query",
+                "keep-me-query",
+                "--capability-approval-token",
+                t_full,
+                f"--capability-approval-token={t_inline}",
+                "--capability-a",
+                t_abbrev,
+            ]
+        )
+        command = report["command"]
+        durable = json.dumps(report)
+        for token in (t_full, t_inline, t_abbrev):
+            self.assertNotIn(token, command)
+            self.assertNotIn(token, durable)
+        # Exactly the three token values are redacted — no more.
+        self.assertEqual(command.count("[REDACTED]"), 3)
+        # No other argument value is redacted or lost.
+        for value in (
+            "octocat",
+            "Hello-World",
+            COMMIT,
+            "keep-me-query",
+            str(policy_path),
+            "gandalf",
+            "static_scan",
+            "octocat/Hello-World",
+        ):
+            self.assertIn(value, command)
+
     def test_loader_defect_is_reported_as_such(self):
         # S3: a failure of the policy loader itself is a loader defect,
         # reported as such — never conflated with a governance denial —
@@ -1558,6 +1608,64 @@ class TestEvaluateRepoCliWiring(PolicyFileMixin, unittest.TestCase):
         self.assertNotIn(token, markdown)
         self.assertIn("--capability-approval-token=", markdown)
         self.assertIn("[REDACTED]", markdown)
+
+    def test_recorded_evidence_redacts_only_the_token_and_keeps_other_values(self):
+        # S3 (T1) through the public CLI surface: the flow CLI records
+        # the command line in the Markdown evidence with the approval
+        # token scrubbed for the full flag spelling, the inline
+        # --flag=VALUE form and an argparse abbreviation — and nothing
+        # else. Every other argument value survives verbatim.
+        t_full = "full-flow-secret-token-xyz789"
+        t_inline = "inline-flow-secret-token-xyz789"
+        t_abbrev = "abbrev-flow-secret-token-xyz789"
+        policy_path = self.write_policy()
+        evidence_path = self.base / "evidence.md"
+        stdout = io.StringIO()
+        with mock.patch.object(
+            evaluate_repo, "run_evaluation", return_value=self._fake_result()
+        ), mock.patch.object(
+            evaluate_repo, "probe_scanner_versions", return_value={}
+        ), contextlib.redirect_stdout(stdout):
+            code = evaluate_repo.main(
+                self._base_argv()
+                + [
+                    "--capability-policy",
+                    str(policy_path),
+                    "--capability-wizard",
+                    "gandalf",
+                    "--capability-tool",
+                    "static_scan",
+                    "--capability-resource",
+                    "octocat/Hello-World",
+                    "--query",
+                    "keep-me-query",
+                    "--capability-approval-token",
+                    t_full,
+                    f"--capability-approval-token={t_inline}",
+                    "--capability-a",
+                    t_abbrev,
+                    "--evidence",
+                    str(evidence_path),
+                ]
+            )
+        self.assertEqual(code, 0)
+        markdown = evidence_path.read_text(encoding="utf-8")
+        for token in (t_full, t_inline, t_abbrev):
+            self.assertNotIn(token, markdown)
+        # Exactly the three token values are redacted — no more.
+        self.assertEqual(markdown.count("[REDACTED]"), 3)
+        # No other argument value is redacted or lost.
+        for value in (
+            "octocat",
+            "Hello-World",
+            COMMIT,
+            "keep-me-query",
+            str(policy_path),
+            "gandalf",
+            "static_scan",
+            "octocat/Hello-World",
+        ):
+            self.assertIn(value, markdown)
 
     def test_empty_approval_token_value_is_rejected(self):
         # S2 at the flow CLI as well: an explicitly empty

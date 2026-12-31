@@ -303,6 +303,144 @@ class ProvenanceCliChecksMixin:
         self.assertEqual(ctx.exception.code, 0)
         self.assertIn("--provenance-manifest", stdout.getvalue())
 
+    def test_empty_manifest_is_resolved_before_capability_governance(self):
+        # S2 (T1): the shared manifest resolution runs EARLY during
+        # argument resolution — right after parse_args, before the
+        # capability governance resolution and before any adapters/pipeline
+        # work. An empty value is therefore the reported usage error even
+        # when the capability policy is invalid at the same time; the
+        # governance error must not preempt it.
+        bad = self.base / "bad-policy.json"
+        bad.write_text("{ not json", encoding="utf-8")
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(self._module, "default_adapters") as factory,
+            mock.patch.object(self._module, "Pipeline") as pipeline,
+            contextlib.redirect_stderr(stderr),
+            self.assertRaises(SystemExit) as ctx,
+        ):
+            self._module.main(
+                self._base_argv()
+                + [
+                    "--capability-policy",
+                    str(bad),
+                    "--provenance-manifest",
+                    "",
+                ]
+            )
+        self.assertEqual(ctx.exception.code, 2)
+        stderr_text = stderr.getvalue()
+        self.assertIn("--provenance-manifest", stderr_text)
+        # The reported error is the provenance one, never the governance one.
+        self.assertNotIn("error: --capability-policy", stderr_text)
+        self.assertTrue(
+            stderr_text.rstrip().endswith(
+                "error: --provenance-manifest must not be empty; omit the "
+                "flag to skip provenance verification"
+            ),
+            stderr_text,
+        )
+        self.assertNotIn("Traceback", stderr_text)
+        factory.assert_not_called()
+        pipeline.assert_not_called()
+
+    def test_valid_manifest_still_reaches_governance_error(self):
+        # Early resolution never swallows a later governance error: with a
+        # valid manifest the run still fails closed on the invalid policy.
+        bad = self.base / "bad-policy.json"
+        bad.write_text("{ not json", encoding="utf-8")
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(self._module, "Pipeline") as pipeline,
+            contextlib.redirect_stderr(stderr),
+            self.assertRaises(SystemExit) as ctx,
+        ):
+            self._module.main(
+                self._base_argv()
+                + [
+                    "--provenance-manifest",
+                    str(self.manifest),
+                    "--capability-policy",
+                    str(bad),
+                ]
+            )
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("--capability-policy", stderr.getvalue())
+        pipeline.assert_not_called()
+
+
+class TestSharedCliOptionDefinitions(unittest.TestCase):
+    """S2 (T1): both acquisition CLIs resolve the shared acquisition
+    arguments — including ``--provenance-manifest`` — from ONE shared
+    definition, so no verbatim duplicate argument definition is left in
+    either CLI and the surface can never drift between them."""
+
+    SHARED_FLAGS = (
+        "--owner",
+        "--repo",
+        "--commit",
+        "--query",
+        "--gate-profile",
+        "--report",
+        "--provenance-manifest",
+    )
+
+    @staticmethod
+    def _actions_by_flag(parser):
+        by_flag = {}
+        for action in parser._actions:
+            for option in action.option_strings:
+                by_flag[option] = action
+        return by_flag
+
+    def test_shared_helper_exists_and_defines_every_shared_flag(self):
+        # Function-local import: before the single shared definition
+        # exists this fails (RED); after it exists it pins the single
+        # source every CLI entry point builds its parser from.
+        import argparse
+
+        from harness.deterministic.capability_governance import (
+            add_shared_arguments,
+        )
+
+        parser = argparse.ArgumentParser(prog="probe")
+        add_shared_arguments(parser)
+        by_flag = self._actions_by_flag(parser)
+        for flag in self.SHARED_FLAGS:
+            self.assertIn(flag, by_flag)
+
+    def test_both_clis_define_the_shared_flags_identically(self):
+        # The two public parsers expose identical definitions (names,
+        # defaults, metavars, choices and help text) for every shared
+        # flag — one shared definition, no verbatim duplicates.
+        cli = importlib.import_module("harness.deterministic.__main__")
+        det = self._actions_by_flag(cli.build_parser())
+        flow = self._actions_by_flag(evaluate_repo.build_parser())
+        for flag in self.SHARED_FLAGS:
+            with self.subTest(flag=flag):
+                first = det.get(flag)
+                second = flow.get(flag)
+                self.assertIsNotNone(first)
+                self.assertIsNotNone(second)
+                self.assertEqual(
+                    (
+                        first.option_strings,
+                        first.default,
+                        first.metavar,
+                        first.choices,
+                        first.help,
+                        first.required,
+                    ),
+                    (
+                        second.option_strings,
+                        second.default,
+                        second.metavar,
+                        second.choices,
+                        second.help,
+                        second.required,
+                    ),
+                )
+
 
 class TestDeterministicCliProvenance(
     ProvenanceFixtureMixin, ProvenanceCliChecksMixin, unittest.TestCase

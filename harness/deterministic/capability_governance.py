@@ -1,10 +1,15 @@
-"""Shared fail-closed capability-governance resolver for the CLI entry points.
+"""Shared fail-closed capability-governance resolver and CLI surface for the
+CLI entry points.
 
 Both CLI entry points (``harness.deterministic.__main__`` and
 ``harness.flows.evaluate_repo``) expose the same five capability arguments
 and resolve them through the single resolver defined here, so a deny-rule
 change can never be applied one-sided: the resolver body exists only in this
-module.
+module. The same module also hosts the single shared definition of the
+acquisition arguments both CLIs expose (``add_shared_arguments``) and the
+single shared early resolution/validation of the ``--provenance-manifest``
+argument (``resolve_provenance_manifest``), so neither the argument surface
+nor the fail-closed manifest check can drift between the entry points.
 
 The resolution is fail closed and explicit-only (S1/S5): the policy is
 loaded ONLY from the ``--capability-policy`` argument (never auto-loaded),
@@ -33,6 +38,7 @@ from __future__ import annotations
 import argparse
 from typing import TYPE_CHECKING
 
+from .adapters import DEFAULT_GATE_PROFILE, GATE_PROFILES
 from .models import CapabilityRequest
 
 if TYPE_CHECKING:
@@ -50,6 +56,93 @@ CAPABILITY_APPROVAL_TOKEN_FLAG = "--capability-approval-token"
 # lines, so the token never appears in durable evidence, matching the
 # --capability-approval-token help-text claim.
 TOKEN_REDACTED = "[REDACTED]"
+
+
+def add_shared_arguments(parser: argparse.ArgumentParser) -> None:
+    """Adds the acquisition arguments shared verbatim by both CLIs.
+
+    The seven acquisition arguments (``--owner``, ``--repo``, ``--commit``,
+    ``--query``, ``--gate-profile``, ``--report`` and
+    ``--provenance-manifest``) are defined here ONCE, in the same module
+    that hosts ``add_capability_arguments``, so the argument surface —
+    flag names, defaults, metavars, choices and help text — can never
+    drift between ``harness.deterministic.__main__`` and
+    ``harness.flows.evaluate_repo``: no verbatim duplicate argument
+    definition is left in either CLI. Each CLI keeps its own exclusive
+    options (``--evidence``, ``--title`` and ``--untrusted-quote`` in the
+    flow CLI) on top of this shared block.
+    """
+    parser.add_argument("--owner", required=True, help="GitHub owner")
+    parser.add_argument("--repo", required=True, help="GitHub repository name")
+    parser.add_argument(
+        "--commit", required=True, help="40-hex commit SHA to pin (mandatory)"
+    )
+    parser.add_argument("--query", default="", help="Original search query")
+    parser.add_argument(
+        "--gate-profile",
+        default=DEFAULT_GATE_PROFILE,
+        choices=GATE_PROFILES,
+        help=(
+            "Security gate profile for the phase-5 static scan: strict "
+            "(default; an incomplete scan set blocks, so it can never be "
+            "presented as a successful security validation), normal "
+            "(historical behavior) or exploratory (incomplete results are "
+            "marked and never presented as a security validation)."
+        ),
+    )
+    parser.add_argument(
+        "--report",
+        default=None,
+        help=(
+            "Optional path to write the JSON report (exit 2 if the write "
+            "fails)"
+        ),
+    )
+    parser.add_argument(
+        "--provenance-manifest",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Optional path to a Saruman SHA-256 SBOM manifest: phase 9 "
+            "verifies the acquired tree against it (integrity only — not "
+            "authenticity, never a pre-execution guarantee; no override "
+            "root, grants or external tooling). Missing, malformed or "
+            "mismatched manifests deny phase 9 closed; an empty value is "
+            "a usage error (exit 2), never a silent skip."
+        ),
+    )
+
+
+def resolve_provenance_manifest(
+    args: argparse.Namespace, parser: argparse.ArgumentParser
+) -> dict[str, str] | None:
+    """Resolves and validates the optional ``--provenance-manifest`` argument.
+
+    ONE shared definition and resolution for BOTH CLI entry points, invoked
+    EARLY during argument resolution — right after ``parse_args``, before
+    the capability governance resolution and before any pipeline/adapter
+    work — so the empty-value usage error can never be preempted by a
+    later check and the fail-closed contract holds identically in both
+    CLIs.
+
+    Returns ``None`` when the flag is absent, or the provenance manifest
+    mapping ``{"manifest_path": value}`` for
+    ``default_adapters(provenance=...)`` when present. An explicit empty
+    or whitespace-only value is the documented exit-2 usage error (fail
+    closed, never a silent skip of the check). The phase-9 fail-closed
+    behavior for missing, malformed or mismatched manifests is unchanged:
+    the digest check itself still runs at phase 9 through the adapter
+    bundle (skip is never clean).
+    """
+    value = args.provenance_manifest
+    if value is None:
+        return None
+    if not value.strip():
+        parser.error(
+            "--provenance-manifest must not be empty; omit the flag to "
+            "skip provenance verification"
+        )
+    return {"manifest_path": value}
 
 
 class CapabilityPolicyLoadError(Exception):

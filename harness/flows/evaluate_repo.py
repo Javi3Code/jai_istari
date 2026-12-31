@@ -67,13 +67,14 @@ from typing import TYPE_CHECKING, Any
 
 from harness.deterministic.adapters import (
     DEFAULT_GATE_PROFILE,
-    GATE_PROFILES,
     default_adapters,
     normalize_commit,
 )
 from harness.deterministic.capability_governance import (
     add_capability_arguments,
+    add_shared_arguments,
     resolve_capability_governance,
+    resolve_provenance_manifest,
     scrub_capability_approval_token,
 )
 from harness.deterministic.models import (
@@ -1065,32 +1066,11 @@ def build_parser() -> argparse.ArgumentParser:
             "deterministic pipeline and record JSON and Markdown evidence."
         ),
     )
-    parser.add_argument("--owner", required=True, help="GitHub owner")
-    parser.add_argument("--repo", required=True, help="GitHub repository name")
-    parser.add_argument(
-        "--commit", required=True, help="40-hex commit SHA to pin (mandatory)"
-    )
-    parser.add_argument("--query", default="", help="Original search query")
-    parser.add_argument(
-        "--gate-profile",
-        default=DEFAULT_GATE_PROFILE,
-        choices=GATE_PROFILES,
-        help=(
-            "Security gate profile for the phase-5 static scan: strict "
-            "(default; an incomplete scan set blocks, so it can never be "
-            "presented as a successful security validation), normal "
-            "(historical behavior) or exploratory (incomplete results are "
-            "marked and never presented as a security validation)."
-        ),
-    )
-    parser.add_argument(
-        "--report",
-        default=None,
-        help=(
-            "Optional path to write the JSON report (exit 2 if the write "
-            "fails)"
-        ),
-    )
+    # The acquisition arguments (including --provenance-manifest) are the
+    # single shared definition used by BOTH acquisition CLIs, so the
+    # surface can never drift between them; the flow-exclusive options
+    # stay defined here.
+    add_shared_arguments(parser)
     parser.add_argument(
         "--evidence",
         default=None,
@@ -1106,19 +1086,6 @@ def build_parser() -> argparse.ArgumentParser:
             "Optional Markdown evidence title (defaults to a neutral title "
             "derived from owner/repo and the pinned commit; must not be empty "
             "or whitespace-only)"
-        ),
-    )
-    parser.add_argument(
-        "--provenance-manifest",
-        default=None,
-        metavar="PATH",
-        help=(
-            "Optional path to a Saruman SHA-256 SBOM manifest: phase 9 "
-            "verifies the acquired tree against it (integrity only — not "
-            "authenticity, never a pre-execution guarantee; no override "
-            "root, grants or external tooling). Missing, malformed or "
-            "mismatched manifests deny phase 9 closed; an empty value is "
-            "a usage error (exit 2), never a silent skip."
         ),
     )
     parser.add_argument(
@@ -1165,6 +1132,21 @@ def _observations(
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    # Opt-in phase-9 provenance: resolved EARLY during argument resolution
+    # (right after parse_args, before the capability governance resolution
+    # and any pipeline/adapter work) through the single shared helper used
+    # by both acquisition CLIs. An explicit empty value is a usage error,
+    # never a silent skip of the check. The provenance-enabled bundle is
+    # built here and injected through the existing adapters= parameter —
+    # the run_evaluation API stays unchanged, and without the flag the call
+    # is exactly the previous one (the driver builds the default bundle).
+    run_kwargs: dict[str, Any] = {}
+    provenance = resolve_provenance_manifest(args, parser)
+    if provenance is not None:
+        run_kwargs["adapters"] = default_adapters(
+            gate_profile=args.gate_profile, provenance=provenance
+        )
+
     try:
         commit = normalize_commit(args.commit)
     except ValueError as exc:
@@ -1174,23 +1156,6 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(
             "--title must not be empty or whitespace-only; omit it to use the "
             "derived default title"
-        )
-
-    # Opt-in phase-9 provenance: an explicit empty value is a usage error,
-    # never a silent skip of the check. The provenance-enabled bundle is
-    # built here and injected through the existing adapters= parameter —
-    # the run_evaluation API stays unchanged, and without the flag the call
-    # is exactly the previous one (the driver builds the default bundle).
-    run_kwargs: dict[str, Any] = {}
-    if args.provenance_manifest is not None:
-        if not args.provenance_manifest.strip():
-            parser.error(
-                "--provenance-manifest must not be empty; omit the flag to "
-                "skip provenance verification"
-            )
-        run_kwargs["adapters"] = default_adapters(
-            gate_profile=args.gate_profile,
-            provenance={"manifest_path": args.provenance_manifest},
         )
 
     capability_policy, capability_request = resolve_capability_governance(

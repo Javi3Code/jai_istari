@@ -46,14 +46,14 @@ import tempfile
 from pathlib import Path
 
 from .adapters import (
-    DEFAULT_GATE_PROFILE,
-    GATE_PROFILES,
     default_adapters,
     normalize_commit,
 )
 from .capability_governance import (
     add_capability_arguments,
+    add_shared_arguments,
     resolve_capability_governance,
+    resolve_provenance_manifest,
     scrub_capability_approval_token,
 )
 from .models import Candidate
@@ -69,45 +69,10 @@ def build_parser() -> argparse.ArgumentParser:
             "build sandbox, run tests, verify results."
         ),
     )
-    parser.add_argument("--owner", required=True, help="GitHub owner")
-    parser.add_argument("--repo", required=True, help="GitHub repository name")
-    parser.add_argument(
-        "--commit", required=True, help="40-hex commit SHA to pin (mandatory)"
-    )
-    parser.add_argument("--query", default="", help="Original search query")
-    parser.add_argument(
-        "--gate-profile",
-        default=DEFAULT_GATE_PROFILE,
-        choices=GATE_PROFILES,
-        help=(
-            "Security gate profile for the phase-5 static scan: strict "
-            "(default; an incomplete scan set blocks, so it can never be "
-            "presented as a successful security validation), normal "
-            "(historical behavior) or exploratory (incomplete results are "
-            "marked and never presented as a security validation)."
-        ),
-    )
-    parser.add_argument(
-        "--report",
-        default=None,
-        help=(
-            "Optional path to write the JSON report (exit 2 if the write "
-            "fails)"
-        ),
-    )
-    parser.add_argument(
-        "--provenance-manifest",
-        default=None,
-        metavar="PATH",
-        help=(
-            "Optional path to a Saruman SHA-256 SBOM manifest: phase 9 "
-            "verifies the acquired tree against it (integrity only — not "
-            "authenticity, never a pre-execution guarantee; no override "
-            "root, grants or external tooling). Missing, malformed or "
-            "mismatched manifests deny phase 9 closed; an empty value is "
-            "a usage error (exit 2), never a silent skip."
-        ),
-    )
+    # The acquisition arguments (including --provenance-manifest) are the
+    # single shared definition used by BOTH acquisition CLIs, so the
+    # surface can never drift between them.
+    add_shared_arguments(parser)
     add_capability_arguments(parser)
     return parser
 
@@ -129,6 +94,12 @@ def _command_line(argv: list[str] | None) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    # Opt-in phase-9 provenance: resolved EARLY during argument resolution
+    # (right after parse_args, before the capability governance resolution
+    # and any adapters/pipeline work) through the single shared helper used
+    # by both acquisition CLIs. An explicit empty value is a usage error,
+    # never a silent skip of the check.
+    provenance = resolve_provenance_manifest(args, parser)
     try:
         commit = normalize_commit(args.commit)
     except ValueError as exc:
@@ -137,17 +108,6 @@ def main(argv: list[str] | None = None) -> int:
     capability_policy, capability_request = resolve_capability_governance(
         args, parser
     )
-
-    # Opt-in phase-9 provenance: an explicit empty value is a usage error,
-    # never a silent skip of the check.
-    provenance = None
-    if args.provenance_manifest is not None:
-        if not args.provenance_manifest.strip():
-            parser.error(
-                "--provenance-manifest must not be empty; omit the flag to "
-                "skip provenance verification"
-            )
-        provenance = {"manifest_path": args.provenance_manifest}
 
     candidate = Candidate(
         owner=args.owner, repo=args.repo, commit=commit, query=args.query
