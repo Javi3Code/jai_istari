@@ -900,6 +900,73 @@ class StateDirContractTests(unittest.TestCase):
         self.assertFalse(lock.exists())
         self.assertFalse(kill_switch.exists())
 
+    def test_real_symlink_loop_in_lock_path_controlled_refusal(self):
+        # S2/T1: a REAL symlink loop in the lock path (ancestor cycle
+        # q -> r, r -> q) must not escape as an unhandled OSError
+        # (ELOOP) traceback from _acquire_lock, which catches only
+        # FileExistsError; it is the same controlled fail-closed
+        # refusal as the placement errors: exit 10, clear stderr, no
+        # traceback, nothing created or written.
+        p = self.tmp / "loop-lock"
+        p.mkdir()
+        qa = p / "q"
+        rb = p / "r"
+        qa.symlink_to(rb)
+        rb.symlink_to(qa)
+        lock = p / "q" / "watch.lock"
+        evidence = self.tmp / "evidence.md"
+        kill_switch = self.tmp / "kill-switch"
+        result = run_cli(
+            "watch",
+            "--plan", str(self.plan_path),
+            "--evidence", str(evidence),
+            "--lock", str(lock),
+            "--kill-switch", str(kill_switch),
+        )
+        self.assertEqual(result.returncode, 10, result.stderr)
+        self.assertIn("watch refused", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(result.stdout, "")
+        # Fail closed: nothing created or written.
+        self.assertFalse(evidence.exists())
+        self.assertFalse(kill_switch.exists())
+        self.assertFalse((p / "watch.lock").exists())
+        self.assertEqual(sorted(x.name for x in p.iterdir()), ["q", "r"])
+        # The loop itself is untouched.
+        self.assertTrue(qa.is_symlink())
+        self.assertTrue(rb.is_symlink())
+
+    def test_real_symlink_loop_in_evidence_open_controlled_refusal(self):
+        # S2/T1: the same controlled refusal when a validated state path
+        # hits ELOOP while OPENING (the evidence append), not only during
+        # resolution: exit 10, no traceback, nothing written, and the
+        # pass lock is released and never left behind.
+        p = self.tmp / "loop-open"
+        p.mkdir()
+        qa = p / "q"
+        rb = p / "r"
+        qa.symlink_to(rb)
+        rb.symlink_to(qa)
+        evidence = p / "q" / "evidence.md"
+        lock = self.tmp / "watch.lock"
+        kill_switch = self.tmp / "kill-switch"
+        result = run_cli(
+            "watch",
+            "--plan", str(self.plan_path),
+            "--evidence", str(evidence),
+            "--lock", str(lock),
+            "--kill-switch", str(kill_switch),
+        )
+        self.assertEqual(result.returncode, 10, result.stderr)
+        self.assertIn("watch refused", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(result.stdout, "")
+        # Fail closed: nothing written; the lock is released.
+        self.assertFalse(evidence.exists())
+        self.assertFalse(kill_switch.exists())
+        self.assertFalse(lock.exists())
+        self.assertFalse((p / "watch.lock").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

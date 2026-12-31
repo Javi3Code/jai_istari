@@ -19,7 +19,8 @@ Contract (S5):
   directory that does not exist yet is refused BEFORE any directory or
   file is created; an outside path whose watched tree does not exist
   yet keeps working. A symlink loop in any validated path makes
-  ``Path.resolve`` fail (R1-005): it is a controlled fail-closed
+  ``Path.resolve`` fail or a symlink loop hits ``ELOOP`` while opening a
+  lock or state file (R1-005, S2): it is a controlled fail-closed
   refusal (clear stderr error, exit 10, no traceback, nothing written),
   never an unhandled traceback;
 - malformed plan JSON, missing plan/signal file or unreadable signal →
@@ -65,6 +66,7 @@ off the watch behaves exactly as before.
 from __future__ import annotations
 
 import argparse
+import errno
 import functools
 import json
 import os
@@ -145,8 +147,9 @@ class StatePlacementError(ValueError):
     fail-closed: a clear error, a non-zero exit and no state read or
     written before any pass starts. A path that cannot be resolved —
     e.g. a symlink loop, where ``Path.resolve`` raises ``RuntimeError``
-    (R1-005) — is refused the same fail-closed way, never as an
-    unhandled traceback.
+    (R1-005) — or one whose symlink loop surfaces as ``ELOOP`` while a
+    lock or state file is opened (S2) — is refused the same fail-closed
+    way, never as an unhandled traceback.
     """
 
 
@@ -177,8 +180,16 @@ def default_state_dir() -> Path:
 def _resolved(path: Path) -> Path:
     try:
         return path.resolve()
-    except OSError:  # pragma: no cover - best-effort symlink resolution
-        return path
+    except OSError as exc:
+        # R1-005 / S2: a symlink loop detected during resolution
+        # (errno ELOOP) fails closed with a controlled refusal instead
+        # of letting the traceback escape; other resolution errors keep
+        # the best-effort unresolved path.
+        if exc.errno == errno.ELOOP:
+            raise StatePlacementError(
+                f"cannot resolve path (symlink loop): {path}: {exc}"
+            ) from exc
+        return path  # pragma: no cover - best-effort symlink resolution
     except RuntimeError as exc:
         # R1-005: on some platforms Path.resolve raises RuntimeError on
         # a symlink loop; fail closed with a controlled refusal instead
@@ -405,6 +416,14 @@ def append_record(evidence_path: Path, record: str) -> None:
         with evidence_path.open("a", encoding="utf-8") as handle:
             handle.write(prefix + record + "\n")
     except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            # S2: a symlink loop in the evidence path hits ELOOP while
+            # opening; fail closed with the same controlled placement
+            # refusal as the resolution errors, never a traceback.
+            raise StatePlacementError(
+                f"cannot open evidence file (symlink loop): "
+                f"{evidence_path}: {exc}"
+            ) from exc
         raise WatchError(
             f"evidence file unwritable: {evidence_path}: {exc}"
         ) from exc
@@ -415,6 +434,10 @@ def _acquire_lock(lock_path: Path) -> int | None:
 
     Returns the open file descriptor, or ``None`` when the lock already
     exists (another pass is running).
+
+    A symlink loop in the lock path surfaces as ``ELOOP`` while opening
+    (S2); it is converted into a controlled :class:`StatePlacementError`
+    refusal, never an unhandled traceback.
     """
     try:
         descriptor = os.open(
@@ -422,6 +445,12 @@ def _acquire_lock(lock_path: Path) -> int | None:
         )
     except FileExistsError:
         return None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise StatePlacementError(
+                f"cannot open lock path (symlink loop): {lock_path}: {exc}"
+            ) from exc
+        raise
     try:
         os.write(descriptor, str(os.getpid()).encode("utf-8"))
     finally:
@@ -494,8 +523,14 @@ def run_watch(
         return EXIT_REFUSED_STATE_PLACEMENT
 
     # Atomic single-instance lock; never created when the kill switch is
-    # present, never left behind on any exit path after this point.
-    descriptor = _acquire_lock(lock_path)
+    # present, never left behind on any exit path after this point. A
+    # symlink loop in the lock path is a controlled placement refusal
+    # (exit 10), never an unhandled traceback (S2).
+    try:
+        descriptor = _acquire_lock(lock_path)
+    except StatePlacementError as exc:
+        sys.stderr.write(f"watch refused: {exc}\n")
+        return EXIT_REFUSED_STATE_PLACEMENT
     if descriptor is None:
         sys.stderr.write(LOCK_REFUSAL + "\n")
         return EXIT_REFUSED_LOCKED
@@ -538,6 +573,12 @@ def run_watch(
     except WatchError as exc:
         sys.stderr.write(f"watch refused: {exc}\n")
         return EXIT_REFUSED_INPUT
+    except StatePlacementError as exc:
+        # S2: a symlink loop hit while opening a state file (e.g. the
+        # evidence append) is the same controlled refusal; the finally
+        # block below still releases the lock.
+        sys.stderr.write(f"watch refused: {exc}\n")
+        return EXIT_REFUSED_STATE_PLACEMENT
     finally:
         _release_lock(lock_path)
 
