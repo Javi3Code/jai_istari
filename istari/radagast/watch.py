@@ -176,7 +176,10 @@ def _filesystem_is_case_insensitive() -> bool:
     """True when the filesystem folds case (R1-002); probed once."""
     try:
         with tempfile.TemporaryDirectory() as probe_dir:
-            (Path(probe_dir) / "IstariCaseProbe").mkdir()
+            # R1-002: the probe compares matching case variants of the
+            # SAME name — mkdir "IstariProbe", then look for the
+            # lower-case variant "istariprobe" of that exact name.
+            (Path(probe_dir) / "IstariProbe").mkdir()
             return (Path(probe_dir) / "istariprobe").exists()
     except OSError:
         return False

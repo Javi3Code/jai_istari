@@ -43,6 +43,23 @@ def run_cli(
     )
 
 
+def filesystem_folds_case_independently() -> bool:
+    """Independently probe whether this filesystem folds case (R1-002).
+
+    Creates a directory and checks whether a matching case variant of
+    the SAME name is visible on this filesystem. Never consults the
+    module under test, so it is an independent expectation for the
+    watch module's own probe.
+    """
+    probe_dir = Path(tempfile.mkdtemp(prefix="istari-case-fold-probe-"))
+    try:
+        name = "IstariFoldProbe"
+        (probe_dir / name).mkdir()
+        return (probe_dir / name.lower()).exists()
+    finally:
+        shutil.rmtree(probe_dir, ignore_errors=True)
+
+
 class WatchCliTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="istari-radagast-watch-"))
@@ -360,6 +377,17 @@ class StatePlacementHelperTests(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_filesystem_case_probe_matches_independent_expectation(self):
+        # R1-002 regression: the watch probe must compare matching case
+        # variants of the SAME name. On this filesystem its answer must
+        # equal the expectation computed independently above.
+        from istari.radagast.watch import _filesystem_is_case_insensitive
+
+        self.assertEqual(
+            _filesystem_is_case_insensitive(),
+            filesystem_folds_case_independently(),
+        )
+
 
 class StateDirContractTests(unittest.TestCase):
     """S3: Radagast state lives outside any Git worktree and outside the
@@ -581,6 +609,74 @@ class StateDirContractTests(unittest.TestCase):
         self.assertIn("--state-dir", help_text)
         self.assertIn("Git worktree", help_text)
         self.assertIn("exit 10", help_text)
+
+    def test_evidence_case_variant_of_watched_tree_refused_exit_10(self):
+        # R1-002 regression, UNGATED on the module's own probe: on a
+        # case-insensitive filesystem a state path whose ancestor is a
+        # case variant of the watched directory name is inside the
+        # watched tree and must be refused (exit 10) before anything is
+        # read or written. Skip only when this filesystem is
+        # independently proven case-sensitive.
+        if not filesystem_folds_case_independently():
+            self.skipTest(
+                "filesystem is case-sensitive: a case-variant path is a "
+                "distinct path, not inside the watched tree"
+            )
+        variant_dir = self.tmp / self.watched.name.upper()
+        evidence = variant_dir / "ev.md"
+        lock = self.tmp / "watch.lock"
+        kill_switch = self.tmp / "kill-switch"
+        result = run_cli(
+            "watch",
+            "--plan", str(self.dir_plan_path),
+            "--evidence", str(evidence),
+            "--lock", str(lock),
+            "--kill-switch", str(kill_switch),
+        )
+        self.assertEqual(result.returncode, 10, result.stderr)
+        self.assertIn("watch refused", result.stderr)
+        self.assertIn("watched tree", result.stderr)
+        # Fail closed: nothing read or written.
+        self.assertFalse(evidence.exists())
+        self.assertFalse(lock.exists())
+        self.assertFalse(kill_switch.exists())
+        self.assertTrue(self.signal.is_file())
+
+    def test_forced_case_insensitive_casefold_branch_refused(self):
+        # R1-002: the casefold branch of the watched-tree containment
+        # check must refuse case-variant state paths end to end on every
+        # filesystem: simulate a case-insensitive filesystem by forcing
+        # the probe, so the branch is never dead code.
+        import contextlib
+        import io
+        from unittest import mock
+
+        from istari.radagast import watch as watch_module
+
+        variant_dir = self.tmp / self.watched.name.upper()
+        evidence = variant_dir / "ev.md"
+        argv = [
+            "watch",
+            "--plan", str(self.dir_plan_path),
+            "--evidence", str(evidence),
+            "--lock", str(self.tmp / "watch.lock"),
+            "--kill-switch", str(self.tmp / "kill-switch"),
+        ]
+        stderr = io.StringIO()
+        stdout = io.StringIO()
+        with mock.patch.object(
+            watch_module, "_filesystem_is_case_insensitive",
+            lambda: True,
+        ), contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(
+            stdout
+        ):
+            code = watch_module.main(argv)
+        self.assertEqual(code, 10, stderr.getvalue())
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertIn("watched tree", stderr.getvalue())
+        # Fail closed: nothing read or written.
+        self.assertFalse(evidence.exists())
+        self.assertTrue(self.signal.is_file())
 
 
 if __name__ == "__main__":
