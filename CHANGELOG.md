@@ -10,7 +10,7 @@ and evidence-backed verdicts.
 
 | Release | Date | One-liner |
 | --- | --- | --- |
-| [Unreleased](#unreleased) | — | Verify acquired files against a manifest, identify partial output and trace explorer findings to their sources. |
+| [Unreleased](#unreleased) | — | Verify acquired files against a manifest, identify partial output and trace explorer findings to their sources; the acquisition CLIs share one argument definition with early manifest validation and a public-interface token-scrub pin, the release workflow pins its actions to commit SHAs and refuses manual dispatch outside a `v*` tag, and an interruption terminates a child's whole process group. |
 | [1.4.0](#140---2026-12-25) | 2026-12-25 | The isolation truth and enforcement wave: the `jai_sandbox` MCP backend with fail-closed enforcing routing and honest local-backend claims, operator-granted Firecracker/gVisor VM backends, DomainRoot governance activation, opt-in phase-9 provenance verification, hybrid trust evaluation, the local-tree gate CLI and read-only observer, the Blue Wizards advisory and dependency line, and the operator-granted resolved-dependency SBOM. |
 | [1.3.0](#130---2026-12-23) | 2026-12-23 | The follow-up wave 2: fail-closed numeric guards on the Saruman provenance verifier, the restored Mapping contract for isolation resource limits, the Radagast error-exit re-export with a CLI-level pin, the governance import invariant, and durable verifier-proposed regression probes. |
 | [1.2.0](#120---2026-12-23) | 2026-12-23 | The advisory hardening wave and its follow-up: the isolation backend, the Radagast resident daemon, the capability-governance CLI path, the Bombadil grants consumer, and the Saruman provenance verifier are hardened against their audit advisories, and the follow-up wave closes the remaining items — opt-in strict-env isolation, a non-zero daemon exit on error, non-finite verifier deadline refusal, and pinned propagation contracts. |
@@ -31,10 +31,14 @@ Operators can check acquired files against an independent manifest and see which
 ### Changed
 
 - **Explorer evidence** — `istari-explorer` separates observations from inferences, names missing evidence and cites the source revision when known (`e2e3763`).
+- **Shared acquisition arguments** — Both acquisition CLIs take their common options from one shared definition and resolve and validate `--provenance-manifest` early through one shared helper, so the argument surface can no longer drift between the two entry points and the manifest check runs before any pipeline phase (`276e4a3`).
+- **Release workflow pinning** — `actions/checkout` and `actions/setup-python` are pinned to full commit SHAs, with the version kept in a comment, and a manual dispatch from a ref that is not a `v*` tag is refused, so the release pipeline can never run a mutable tag or publish a branch-named release (`e8a5d2e`).
 
 ### Fixed
 
 - **Output failures** — Report and evidence write errors return 2 without a traceback. If the report was saved first, the error identifies it (`b215166`, `dede628`).
+- **Scanner process-group termination** — The deterministic harness terminates the scanner's whole process group on any interruption, not only on timeout, reaps the child within a bounded deadline, closes the pipes and re-raises the interrupt unchanged, so no orphan child survives (`27e7452`).
+- **Isolation backend process-group termination** — The local isolation backend terminates its child's whole process group on any interruption with a bounded reap, closes the pipes and re-raises the interrupt unchanged, closing the same orphan shape on the local backend path (`cff9d86`).
 
 ### Docs
 
@@ -44,6 +48,7 @@ Operators can check acquired files against an independent manifest and see which
 ### Tests
 
 - **Regression coverage** — The suites check CLI output failures, manifest handling, README examples and the explorer handoff (`b215166`, `c4b8ad3`, `dede628`, `e2e3763`).
+- **Public-interface and interrupt pins** — The approval-token scrub is proven through the public CLI output for the full flag, the inline `--flag=VALUE` form and an argparse abbreviation, the release workflow guards are pinned by dedicated tests, and both interrupt cleanups are pinned against a real child process group (`276e4a3`, `e8a5d2e`, `27e7452`, `cff9d86`).
 
 ---
 
