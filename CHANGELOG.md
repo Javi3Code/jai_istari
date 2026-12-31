@@ -10,7 +10,7 @@ and evidence-backed verdicts.
 
 | Release | Date | One-liner |
 | --- | --- | --- |
-| [Unreleased](#unreleased) | — | No merged-but-untagged work. |
+| [Unreleased](#unreleased) | — | The symlink-loop follow-up: a real ELOOP in a Radagast state or lock path refuses fail-closed (exit 10, clear stderr, no traceback, nothing created) instead of an unhandled OSError. |
 | [1.6.0](#160---2026-12-31) | 2026-12-31 | The follow-up wave: Radagast state moves outside the repository and is refused fail-closed inside a Git worktree or the watched tree — before any directory is created and on symlink loops — one scanner registry feeds every scanner list and the evidence network class, both acquisition CLIs share one argument definition with early manifest validation, an interruption terminates a child's whole process group, the release workflow pins its actions, the `evaluate_repo` evidence gains a coverage ledger, an AI-agent audit workflow joins the roster, and `normalize_report` is runnable as a direct script again. |
 | [1.5.0](#150---2026-12-28) | 2026-12-28 | The manifest-verification wave: acquired trees can be checked against an independent Saruman manifest in phase 9, report and evidence write failures return 2 without a traceback and identify a report saved first, explorer handoffs separate observations from inferences, and the docs make the manifest quick start directly parseable and explain the checkout requirement. |
 | [1.4.0](#140---2026-12-25) | 2026-12-25 | The isolation truth and enforcement wave: the `jai_sandbox` MCP backend with fail-closed enforcing routing and honest local-backend claims, operator-granted Firecracker/gVisor VM backends, DomainRoot governance activation, opt-in phase-9 provenance verification, hybrid trust evaluation, the local-tree gate CLI and read-only observer, the Blue Wizards advisory and dependency line, and the operator-granted resolved-dependency SBOM. |
@@ -21,7 +21,18 @@ and evidence-backed verdicts.
 
 ## [Unreleased]
 
-No merged-but-untagged work.
+The symlink-loop follow-up to the v1.6.0 wave: a real `ELOOP` from ancestor
+symlink cycles in a Radagast state or lock path is now the same controlled
+placement refusal as a resolution-time loop — fail-closed, never an unhandled
+traceback.
+
+### Fixed
+
+- **Radagast state and lock path symlink loops refuse fail-closed** — a real `ELOOP` from ancestor symlink cycles in the lock or evidence path maps to the controlled `StatePlacementError` refusal — exit 10, clear stderr, no traceback, nothing created — instead of escaping as an unhandled `OSError`; normal lock acquisition, evidence behavior and the exit codes for the other cases are unchanged (`c4e3120`).
+
+### Tests
+
+- **Symlink-loop regression coverage** — two regression tests pin the refusal through the public interface: a real symlink loop in the lock path and a real symlink loop hit while opening the evidence file, each asserted as the controlled exit-10 refusal with no traceback and nothing created (`c4e3120`).
 
 ---
 
@@ -127,39 +138,39 @@ operator-granted resolved-dependency SBOM.
 > backend without the honest OS-enforcement marker instead of falling back; and the operator-granted
 > Firecracker/gVisor `OperatorVmBackend` replaces the deny-by-default stubs, surfacing the enforcing
 > zero-egress marker only when the operator config strictly declares network isolation
-> (`2ea4f32`, `2b956ab`, `66f0433`).
+> (`47c1e89`, `a81d39e`, `62922c2`).
 
 ### Added
 
-- **MCP isolation backend** — `SandboxMcpBackend` (`jai-sandbox-mcp`) runs isolated execs through the `jai_sandbox` MCP boundary over the spec-compliant `{name, arguments}` envelope: it spawns `$JAI_SANDBOX_MCP_BIN`, performs the `initialize` handshake, calls `tools/call sandbox_exec` with `allow:[]` (deny-by-default; a client-supplied policy is never sent), maps every non-success outcome to denied or unavailable — never ok — and is registered in the default isolation registry (`2ea4f32`).
-- **Fail-closed enforcing-backend routing** — `resolve_enforcing_backend()` in `harness/isolation/registry.py` returns a backend only when its `describe()` reports host availability and the honest OS-enforcement marker for zero egress, and raises `IsolationError` otherwise — never a fallback to the declarative-only default backend (`2b956ab`).
-- **`domain_root` standing-grant block** — the operator JSON capability policy (`--capability-policy`, outside the work tree) may declare the optional `domain_root` block: Bombadil deny-only standing grants, validated fail closed at load time; the check only adds blocking, never widens grants, and is inert when the block is omitted (`d90f0e4`).
-- **Phase-9 provenance check** — opt-in, fail-closed provenance verification in phase 9 of the nine-phase pipeline (`default_adapters(provenance=...)`): a denied or unavailable check fails phase 9 closed (skip is never clean); operator-granted verifiers only, never auto-installed (`c4a04d5`).
-- **Hybrid trust evaluation** — `istari/palantir/trust.py` composes the deterministic gate with an advisory-only probabilistic signal: `TrustSignal` never grants or relaxes authority, an explicit owner instruction is accepted only as a typed, scoped, logged `OwnerAuthorization`, and `evaluate_hybrid_trust` is deny-only — the gate's verdict is returned unchanged (`611bc33`).
-- **Local-tree gate CLI** — `python3 -m harness.gate.local_gate_cli <dir>` runs the first-priority scanner suite and the deterministic gate over a local directory and emits a JSON decision (exit 0 allow / 1 deny / 2 usage); local-only, no network, and a skipped scanner is never a clean pass (`d33ff9f`).
-- **Opt-in read-only observer and local defense audit** — `python3 -m istari.radagast watch --local-audit` appends advisory-only read-only observer snapshots and macOS local defense checks (firewall, FileVault, SIP, Time Machine) to the evidence file; fail closed as "not observed", no root, no installs, no remediation (`6699781`).
-- **Level 1 advisory intake** — `istari/blue/advisory.py` collects curated cyber-news/security-advisory feeds into advisory-only evidence: zero egress by default, operator-granted domains only, sanitized quoted evidence, never a verdict (`7c65a96`).
-- **Dependency exposure checker** — `istari/blue/exposure.py` answers "do we have this dependency?" against a local CycloneDX SBOM (Saruman) and an offline or operator-supplied advisory database (PEP 503 names); skip is never clean, no auto-install or auto-update (`e4cf2a9`).
-- **Human-only alert digest and defensive proposals** — `istari/blue/alert.py` builds a deterministic digest with stable evidence IDs and severity routing, and defensive-improvement task proposals carrying `Risk: item N` lines; owner approval is non-waivable and verdict authority stays with the Gandalf gate (`dd2b3e2`).
-- **Blue Wizards CLI subcommands** — `python3 -m istari.blue advisories|exposure|digest`: advisory-only evidence commands; a skipped or failed exposure check exits 5, never a clean 0 (`c0dd429`).
-- **Operator-granted Firecracker/gVisor VM backends** — `OperatorVmBackend` (`harness/isolation/vm_backend.py`) replaces the firecracker/gvisor deny-by-default stubs: the operator supplies the runtime binary and runtime asset through env vars (`JAI_FIRECRACKER_BIN`/`RUNTIME`/`CONFIG`, `JAI_GVISOR_BIN`/`RUNTIME`/`CONFIG`); nothing is vendored or auto-installed, missing binaries fail closed as unavailable, and the enforcing zero-egress marker appears only when the operator config strictly declares network isolation (`66f0433`).
-- **Resolved-dependency SBOM** — `istari/saruman/resolved_sbom.py` builds a resolved dependency SBOM through operator-granted Syft grants only (fail-closed `provenance.run_verifier` path, deterministic PEP 503-normalized components) and diffs it against the declared CycloneDX manifest; advisory-only, escalation human, and a skipped or unverified resolved SBOM is never a clean pass; the CLI `python3 -m istari.saruman resolved-sbom --target <dir> --grant-json <grants.json> [--out <path>]` runs the operator-granted scanners and emits the resolved-vs-declared report, never installing anything (`8dd59fe`).
+- **MCP isolation backend** — `SandboxMcpBackend` (`jai-sandbox-mcp`) runs isolated execs through the `jai_sandbox` MCP boundary over the spec-compliant `{name, arguments}` envelope: it spawns `$JAI_SANDBOX_MCP_BIN`, performs the `initialize` handshake, calls `tools/call sandbox_exec` with `allow:[]` (deny-by-default; a client-supplied policy is never sent), maps every non-success outcome to denied or unavailable — never ok — and is registered in the default isolation registry (`47c1e89`).
+- **Fail-closed enforcing-backend routing** — `resolve_enforcing_backend()` in `harness/isolation/registry.py` returns a backend only when its `describe()` reports host availability and the honest OS-enforcement marker for zero egress, and raises `IsolationError` otherwise — never a fallback to the declarative-only default backend (`a81d39e`).
+- **`domain_root` standing-grant block** — the operator JSON capability policy (`--capability-policy`, outside the work tree) may declare the optional `domain_root` block: Bombadil deny-only standing grants, validated fail closed at load time; the check only adds blocking, never widens grants, and is inert when the block is omitted (`de5c8d3`).
+- **Phase-9 provenance check** — opt-in, fail-closed provenance verification in phase 9 of the nine-phase pipeline (`default_adapters(provenance=...)`): a denied or unavailable check fails phase 9 closed (skip is never clean); operator-granted verifiers only, never auto-installed (`28341bb`).
+- **Hybrid trust evaluation** — `istari/palantir/trust.py` composes the deterministic gate with an advisory-only probabilistic signal: `TrustSignal` never grants or relaxes authority, an explicit owner instruction is accepted only as a typed, scoped, logged `OwnerAuthorization`, and `evaluate_hybrid_trust` is deny-only — the gate's verdict is returned unchanged (`4566820`).
+- **Local-tree gate CLI** — `python3 -m harness.gate.local_gate_cli <dir>` runs the first-priority scanner suite and the deterministic gate over a local directory and emits a JSON decision (exit 0 allow / 1 deny / 2 usage); local-only, no network, and a skipped scanner is never a clean pass (`ebb80b3`).
+- **Opt-in read-only observer and local defense audit** — `python3 -m istari.radagast watch --local-audit` appends advisory-only read-only observer snapshots and macOS local defense checks (firewall, FileVault, SIP, Time Machine) to the evidence file; fail closed as "not observed", no root, no installs, no remediation (`a2cc0fa`).
+- **Level 1 advisory intake** — `istari/blue/advisory.py` collects curated cyber-news/security-advisory feeds into advisory-only evidence: zero egress by default, operator-granted domains only, sanitized quoted evidence, never a verdict (`f781957`).
+- **Dependency exposure checker** — `istari/blue/exposure.py` answers "do we have this dependency?" against a local CycloneDX SBOM (Saruman) and an offline or operator-supplied advisory database (PEP 503 names); skip is never clean, no auto-install or auto-update (`e9bb9d2`).
+- **Human-only alert digest and defensive proposals** — `istari/blue/alert.py` builds a deterministic digest with stable evidence IDs and severity routing, and defensive-improvement task proposals carrying `Risk: item N` lines; owner approval is non-waivable and verdict authority stays with the Gandalf gate (`a81c3b8`).
+- **Blue Wizards CLI subcommands** — `python3 -m istari.blue advisories|exposure|digest`: advisory-only evidence commands; a skipped or failed exposure check exits 5, never a clean 0 (`e0feac6`).
+- **Operator-granted Firecracker/gVisor VM backends** — `OperatorVmBackend` (`harness/isolation/vm_backend.py`) replaces the firecracker/gvisor deny-by-default stubs: the operator supplies the runtime binary and runtime asset through env vars (`JAI_FIRECRACKER_BIN`/`RUNTIME`/`CONFIG`, `JAI_GVISOR_BIN`/`RUNTIME`/`CONFIG`); nothing is vendored or auto-installed, missing binaries fail closed as unavailable, and the enforcing zero-egress marker appears only when the operator config strictly declares network isolation (`62922c2`).
+- **Resolved-dependency SBOM** — `istari/saruman/resolved_sbom.py` builds a resolved dependency SBOM through operator-granted Syft grants only (fail-closed `provenance.run_verifier` path, deterministic PEP 503-normalized components) and diffs it against the declared CycloneDX manifest; advisory-only, escalation human, and a skipped or unverified resolved SBOM is never a clean pass; the CLI `python3 -m istari.saruman resolved-sbom --target <dir> --grant-json <grants.json> [--out <path>]` runs the operator-granted scanners and emits the resolved-vs-declared report, never installing anything (`8d13aff`).
 
 ### Changed
 
-- **Honest local backend, strict-env default and process-group timeout** — `LocalUnprivilegedBackend` scrubs an unspecified child environment by default (`strict_env=True`; an explicit `strict_env=False` is the operator opt-out), documents `network=False` as declarative-only — the stdlib cannot enforce network isolation, so it never claims OS-enforced zero egress — and on timeout terminates the child's own process group (`os.killpg` SIGKILL), including every descendant it spawned (`956d1e7`).
-- **MCP backend response-read and handshake hardening** — response reads are deadline-bounded with a 1 MiB line cap (an oversized or stalled line is denied, never accumulated), the `notifications/initialized` handshake notification is emitted, a signal-only outcome is denied, and an oversized spec timeout is denied at validation before the server is spawned (`2b956ab`).
+- **Honest local backend, strict-env default and process-group timeout** — `LocalUnprivilegedBackend` scrubs an unspecified child environment by default (`strict_env=True`; an explicit `strict_env=False` is the operator opt-out), documents `network=False` as declarative-only — the stdlib cannot enforce network isolation, so it never claims OS-enforced zero egress — and on timeout terminates the child's own process group (`os.killpg` SIGKILL), including every descendant it spawned (`d87b5a3`).
+- **MCP backend response-read and handshake hardening** — response reads are deadline-bounded with a 1 MiB line cap (an oversized or stalled line is denied, never accumulated), the `notifications/initialized` handshake notification is emitted, a signal-only outcome is denied, and an oversized spec timeout is denied at validation before the server is spawned (`a81d39e`).
 
 ### Docs
 
-- **Capability manifest entry** — `istari/CAPABILITIES.md` records `jai-sandbox-mcp` as implemented, with its runtime requirement (the prebuilt server binary plus the `msb` CLI) and its honest limitations (`2ea4f32`).
-- **Docs canon reconciliation** — the README gains discoverability keywords and links (`82ce096`), and the README, changelog, Blue Wizards, isolation-backend and resolved-SBOM canon are reconciled with the implemented wave (`8a68dac`, `a9145dd`, `3fe7676`).
+- **Capability manifest entry** — `istari/CAPABILITIES.md` records `jai-sandbox-mcp` as implemented, with its runtime requirement (the prebuilt server binary plus the `msb` CLI) and its honest limitations (`47c1e89`).
+- **Docs canon reconciliation** — the README gains discoverability keywords and links (`d33dc85`), and the README, changelog, Blue Wizards, isolation-backend and resolved-SBOM canon are reconciled with the implemented wave (`c670134`, `6a27c8f`, `5f3eb2d`).
 
 ### Tests
 
-- **MCP backend and isolation probes** — 25 tests cover the backend through the public interface, including a real-boundary gate that proves one isolated exec over MCP; durable regression probes pin the limits-wrapper descendant kill on timeout, no fd leak across timed-out runs, and the oversized MCP response line denial (`2ea4f32`, `2b956ab`).
-- **Governance, provenance, trust and local-security coverage** — 21 tests cover the `domain_root` block through `load_policy`, the CLI governance path and the policy-layer composition; 12 cover the opt-in phase-9 provenance check (`harness/deterministic/tests/test_provenance_phase9.py`); and 37 + 22 + 23 cover the hybrid trust evaluation (`tests/test_istari_palantir_trust.py`), the local-tree gate CLI (`tests/test_local_gate_cli.py`) and the read-only observer with local defense audit (`tests/test_istari_radagast_observer.py`) (`d90f0e4`, `c4a04d5`, `611bc33`, `d33ff9f`, `6699781`).
-- **Blue Wizards and VM/SBOM coverage** — 40 + 20 + 39 + 33 tests cover the advisory intake (`tests/test_istari_blue_advisory.py`), the dependency exposure checker (`tests/test_istari_blue_exposure.py`), the alert digest and defensive proposals (`tests/test_istari_blue_alert.py`) and the CLI subcommands (`tests/test_istari_blue_cli.py`); 38 cover the operator-granted Firecracker/gVisor VM backends (`tests/test_istari_isolation_vm_backend.py`) and 44 the resolved-dependency SBOM and its CLI (`tests/test_istari_saruman_resolved_sbom.py`) (`7c65a96`, `e4cf2a9`, `dd2b3e2`, `c0dd429`, `66f0433`, `8dd59fe`).
+- **MCP backend and isolation probes** — 25 tests cover the backend through the public interface, including a real-boundary gate that proves one isolated exec over MCP; durable regression probes pin the limits-wrapper descendant kill on timeout, no fd leak across timed-out runs, and the oversized MCP response line denial (`47c1e89`, `a81d39e`).
+- **Governance, provenance, trust and local-security coverage** — 21 tests cover the `domain_root` block through `load_policy`, the CLI governance path and the policy-layer composition; 12 cover the opt-in phase-9 provenance check (`harness/deterministic/tests/test_provenance_phase9.py`); and 37 + 22 + 23 cover the hybrid trust evaluation (`tests/test_istari_palantir_trust.py`), the local-tree gate CLI (`tests/test_local_gate_cli.py`) and the read-only observer with local defense audit (`tests/test_istari_radagast_observer.py`) (`de5c8d3`, `28341bb`, `4566820`, `ebb80b3`, `a2cc0fa`).
+- **Blue Wizards and VM/SBOM coverage** — 40 + 20 + 39 + 33 tests cover the advisory intake (`tests/test_istari_blue_advisory.py`), the dependency exposure checker (`tests/test_istari_blue_exposure.py`), the alert digest and defensive proposals (`tests/test_istari_blue_alert.py`) and the CLI subcommands (`tests/test_istari_blue_cli.py`); 38 cover the operator-granted Firecracker/gVisor VM backends (`tests/test_istari_isolation_vm_backend.py`) and 44 the resolved-dependency SBOM and its CLI (`tests/test_istari_saruman_resolved_sbom.py`) (`f781957`, `e9bb9d2`, `a81c3b8`, `e0feac6`, `62922c2`, `8d13aff`).
 
 ---
 
@@ -173,22 +184,22 @@ enforced by an AST test — every closed item proved by durable verifier-propose
 > **Highlight** — the fail-closed numeric guards and the restored Mapping limits contract: the
 > Saruman verifier rejects non-finite (inf/NaN) timeouts and huge integers without leaking
 > `OverflowError`, and the isolation backend accepts any `Mapping` for resource limits again —
-> both proved by durable regression probes (`c4c5b94`, `d4be77b`, `d4f8115`, `a0203ad`).
+> both proved by durable regression probes (`0a062e7`, `ecbd681`, `9c83c2d`, `281c113`).
 
 ### Added
 
-- **Radagast error-exit re-export** — `EXIT_PASS_ERROR` is re-exported from the Radagast package, and a CLI-level probe pins return code 9 for an all-error bounded run (`5d78ab7`).
+- **Radagast error-exit re-export** — `EXIT_PASS_ERROR` is re-exported from the Radagast package, and a CLI-level probe pins return code 9 for an all-error bounded run (`e09fe28`).
 
 ### Fixed
 
-- **Saruman non-finite timeout guards** — the provenance verifier rejects non-finite (inf/NaN) verifier timeouts and huge integers that leaked `OverflowError` through `math.isfinite`; both numeric guards now fail closed with `ProvenanceError` through an overflow-safe finiteness check (`c4c5b94`).
-- **Isolation limits Mapping contract** — the local backend accepts any `Mapping` for resource limits again, restoring the baseline duck-typed shape; non-Mapping limits still fail closed and per-key validation is unchanged (`d4be77b`).
+- **Saruman non-finite timeout guards** — the provenance verifier rejects non-finite (inf/NaN) verifier timeouts and huge integers that leaked `OverflowError` through `math.isfinite`; both numeric guards now fail closed with `ProvenanceError` through an overflow-safe finiteness check (`0a062e7`).
+- **Isolation limits Mapping contract** — the local backend accepts any `Mapping` for resource limits again, restoring the baseline duck-typed shape; non-Mapping limits still fail closed and per-key validation is unchanged (`ecbd681`).
 
 ### Tests
 
-- **Governance import invariant** — an AST-based test enforces that `harness/` never imports `istari/` at module level, with a non-vacuity detector and a walker self-check over more than 50 files (`1025e6a`).
-- **Saruman timeout-guard probes** — durable verifier-proposed regression probes pin the exact non-finite timeout message, the unchanged type/sign rejection messages, rejection of `10**400` without `OverflowError`, and no-loosening acceptance (`d4f8115`).
-- **Isolation limits probes** — durable probes recast as unittest cover Mapping/MappingProxyType/empty acceptance, non-Mapping denial, per-key validation through a Mapping, and strict-env scrub on the limits-wrapper path with a non-strict control (`a0203ad`).
+- **Governance import invariant** — an AST-based test enforces that `harness/` never imports `istari/` at module level, with a non-vacuity detector and a walker self-check over more than 50 files (`3c18ce0`).
+- **Saruman timeout-guard probes** — durable verifier-proposed regression probes pin the exact non-finite timeout message, the unchanged type/sign rejection messages, rejection of `10**400` without `OverflowError`, and no-loosening acceptance (`9c83c2d`).
+- **Isolation limits probes** — durable probes recast as unittest cover Mapping/MappingProxyType/empty acceptance, non-Mapping denial, per-key validation through a Mapping, and strict-env scrub on the limits-wrapper path with a non-strict control (`281c113`).
 
 ---
 
@@ -203,23 +214,23 @@ remaining hardening items with pinned propagation contracts.
 > **Highlight** — the isolation backend is hardened before execution: a limit above the hard limit
 > is refused before anything runs, resource limits are applied through a thread-safe exec wrapper
 > instead of the thread-unsafe `preexec_fn`, and a follow-up adds an opt-in strict-env mode that
-> fails closed on non-dict limits (`d25ca16`, `4dd7763`).
+> fails closed on non-dict limits (`9a5fed9`, `f94aef4`).
 
 ### Fixed
 
-- **Isolation backend hardening** — the local unprivileged backend now validates its spec fields and refuses a limit above the hard limit before execution, applies rlimits via a thread-safe exec wrapper instead of the thread-unsafe `preexec_fn`, bounds a missing timeout, inherits the parent environment on empty env, guards the Unix resource import so a non-Unix platform reports unavailable, isolates registry instances, and refuses duplicate or replacing backend registration (`d25ca16`).
-- **Radagast resident daemon hardening** — the daemon refuses `max_passes < 1` before any state access, records a final state on the top-of-loop stop, restores process signal handlers for library callers, contains a pass exception so the loop survives, backs off and throttles skip state writes, makes state writes best-effort so a write failure does not abort the loop, and maps a non-interval `SchedulerError` to exit 8 (`be04e92`).
-- **Capability-governance CLI hardening** — the approval-token flag is derived from the single constant, an empty token is rejected before any governance evaluation, and a loader-side `ModuleNotFoundError` is classified as a loader defect rather than `CapabilityGovernanceUnavailable`; the base-only flow-CLI token exposure is verified already fixed and pinned (`2d08156`).
-- **Bombadil grants consumer fail-closed** — the grants-consumer catch is widened from `DomainRootError` to `Exception`, so a hostile shape fails closed with the deny-only behaviour preserved; the missing trailing newlines are added (`677266b`).
-- **Saruman provenance verifier hardening** — the verifier process group is killed on timeout while partial output is kept, an aggregate verifier deadline bounds sequential grants, and verifier output capture is bounded (`ba2e3ba`).
-- **Isolation strict-env mode** — the local unprivileged backend gains an opt-in strict-env mode and fails closed on non-dict limit values (`4dd7763`).
-- **Radagast daemon error exit** — the daemon exits non-zero when a pass errors, and SystemExit propagation is pinned (`f1ff436`).
-- **Saruman non-finite deadline refusal** — the provenance verifier rejects non-finite (NaN/inf) verifier deadlines (`a057847`).
+- **Isolation backend hardening** — the local unprivileged backend now validates its spec fields and refuses a limit above the hard limit before execution, applies rlimits via a thread-safe exec wrapper instead of the thread-unsafe `preexec_fn`, bounds a missing timeout, inherits the parent environment on empty env, guards the Unix resource import so a non-Unix platform reports unavailable, isolates registry instances, and refuses duplicate or replacing backend registration (`9a5fed9`).
+- **Radagast resident daemon hardening** — the daemon refuses `max_passes < 1` before any state access, records a final state on the top-of-loop stop, restores process signal handlers for library callers, contains a pass exception so the loop survives, backs off and throttles skip state writes, makes state writes best-effort so a write failure does not abort the loop, and maps a non-interval `SchedulerError` to exit 8 (`fad31fb`).
+- **Capability-governance CLI hardening** — the approval-token flag is derived from the single constant, an empty token is rejected before any governance evaluation, and a loader-side `ModuleNotFoundError` is classified as a loader defect rather than `CapabilityGovernanceUnavailable`; the base-only flow-CLI token exposure is verified already fixed and pinned (`4e4ac91`).
+- **Bombadil grants consumer fail-closed** — the grants-consumer catch is widened from `DomainRootError` to `Exception`, so a hostile shape fails closed with the deny-only behaviour preserved; the missing trailing newlines are added (`32a1326`).
+- **Saruman provenance verifier hardening** — the verifier process group is killed on timeout while partial output is kept, an aggregate verifier deadline bounds sequential grants, and verifier output capture is bounded (`04fe3ac`).
+- **Isolation strict-env mode** — the local unprivileged backend gains an opt-in strict-env mode and fails closed on non-dict limit values (`f94aef4`).
+- **Radagast daemon error exit** — the daemon exits non-zero when a pass errors, and SystemExit propagation is pinned (`0c6c962`).
+- **Saruman non-finite deadline refusal** — the provenance verifier rejects non-finite (NaN/inf) verifier deadlines (`1cd7860`).
 
 ### Tests
 
-- **Advisory hardening coverage** — new regression tests pin every fix through the public interfaces and CLI: isolation backend 37, Radagast daemon 40, capability governance 73, Bombadil grants consumer 19, and Saruman provenance 58, each focused suite passing (`d25ca16`, `be04e92`, `2d08156`, `677266b`, `ba2e3ba`).
-- **Follow-up wave coverage** — the Bombadil grants consumer pins KeyboardInterrupt propagation (`fe0b552`), and the governance test_pipeline test module no longer imports istari at module level (`16f14a6`).
+- **Advisory hardening coverage** — new regression tests pin every fix through the public interfaces and CLI: isolation backend 37, Radagast daemon 40, capability governance 73, Bombadil grants consumer 19, and Saruman provenance 58, each focused suite passing (`9a5fed9`, `fad31fb`, `4e4ac91`, `32a1326`, `04fe3ac`).
+- **Follow-up wave coverage** — the Bombadil grants consumer pins KeyboardInterrupt propagation (`ecff2b3`), and the governance test_pipeline test module no longer imports istari at module level (`49fd9c5`).
 
 ---
 
@@ -235,33 +246,33 @@ toolkit, and capability-governance token handling is hardened.
 > **Highlight** — the fail-closed capability governance is now exposed at the public CLI entry
 > points: an operator-supplied policy outside the repository tree gates the run before any
 > phase, a policy without a request denies fail closed, and no policy is ever loaded
-> automatically (`cdc63cf`, `bbd206f`).
+> automatically (`fda069f`, `bf0d623`).
 
 ### Added
 
-- **CLI capability governance** — the fail-closed capability policy is now exposed at the public entry points (`harness.deterministic` CLI and `run_evaluation()`): governance acts before any phase, and no policy is ever loaded automatically (`cdc63cf`).
-- **Bombadil grants consumer** — the deny-only standing-grant check is wired as a consumer in the Palantir capability path: a request that widens beyond the declared standing grants adds a blocking reason and denies at the policy layer; the check can only add blocking, never relaxes an allow, and the deterministic gate keeps verdict authority (`5c0a3c8`).
-- **Saruman provenance verification** — deny-only offline verification of SHA-256 digests against the SBOM manifest plus structural parsing of in-toto/SLSA and cosign/Sigstore attestations, with a fail-closed shell-free verifier that runs operator-granted tools only through an explicit grant and never installs or auto-runs anything (`99b2ace`).
-- **Isolation backend spike** — `harness/isolation/` adds an `IsolationBackend` interface with a deny-by-default unprivileged local backend, a name registry, and deny-by-default stubs for firecracker/gvisor/runc; Firecracker is the recommended backend for the next phase (`b519dce`).
-- **Radagast resident daemon** — a gated resident watch loop (`istari/radagast/daemon.py`, CLI `python3 -m istari.radagast daemon`) that reuses the one-pass watch, checks the kill-switch and lock gates before every pass, enforces a 60-second interval floor, shuts down cleanly on SIGINT/SIGTERM, and is explicit-only: never auto-starts, never installs a service (`73ef81b`).
+- **CLI capability governance** — the fail-closed capability policy is now exposed at the public entry points (`harness.deterministic` CLI and `run_evaluation()`): governance acts before any phase, and no policy is ever loaded automatically (`fda069f`).
+- **Bombadil grants consumer** — the deny-only standing-grant check is wired as a consumer in the Palantir capability path: a request that widens beyond the declared standing grants adds a blocking reason and denies at the policy layer; the check can only add blocking, never relaxes an allow, and the deterministic gate keeps verdict authority (`55a83d2`).
+- **Saruman provenance verification** — deny-only offline verification of SHA-256 digests against the SBOM manifest plus structural parsing of in-toto/SLSA and cosign/Sigstore attestations, with a fail-closed shell-free verifier that runs operator-granted tools only through an explicit grant and never installs or auto-runs anything (`a5bfb3a`).
+- **Isolation backend spike** — `harness/isolation/` adds an `IsolationBackend` interface with a deny-by-default unprivileged local backend, a name registry, and deny-by-default stubs for firecracker/gvisor/runc; Firecracker is the recommended backend for the next phase (`55a24cd`).
+- **Radagast resident daemon** — a gated resident watch loop (`istari/radagast/daemon.py`, CLI `python3 -m istari.radagast daemon`) that reuses the one-pass watch, checks the kill-switch and lock gates before every pass, enforces a 60-second interval floor, shuts down cleanly on SIGINT/SIGTERM, and is explicit-only: never auto-starts, never installs a service (`b668a9f`).
 
 ### Changed
 
-- **Governance resolver deduplicated and hardened** — the fail-closed resolver moves to `harness/deterministic/capability_governance.py`, shared by both CLIs so a deny-rule change can never be applied one-sided; policy-load failures and empty request values become exit-2 usage errors, and the approval token is scrubbed from the recorded command line (`bbd206f`).
+- **Governance resolver deduplicated and hardened** — the fail-closed resolver moves to `harness/deterministic/capability_governance.py`, shared by both CLIs so a deny-rule change can never be applied one-sided; policy-load failures and empty request values become exit-2 usage errors, and the approval token is scrubbed from the recorded command line (`bf0d623`).
 
 ### Fixed
 
-- **Capability-governance hardening** — one shared approval-token scrub is used by both CLIs and the evaluate flow, empty approval tokens fail closed as usage errors, load failures are classified into distinct exception classes, and the `istari` import lives inside the fail-closed try (`15a49d9`).
-- **Approval-token abbreviation leak** — the scrub now also matches argparse-abbreviated approval-token flags in both space-separated and inline forms, so an abbreviated flag can no longer leak the token verbatim into the durable JSON report (`082ea99`).
+- **Capability-governance hardening** — one shared approval-token scrub is used by both CLIs and the evaluate flow, empty approval tokens fail closed as usage errors, load failures are classified into distinct exception classes, and the `istari` import lives inside the fail-closed try (`720a679`).
+- **Approval-token abbreviation leak** — the scrub now also matches argparse-abbreviated approval-token flags in both space-separated and inline forms, so an abbreviated flag can no longer leak the token verbatim into the durable JSON report (`b96b69f`).
 
 ### Docs
 
-- **Secondary docs aligned with the implemented state** — the README, `istari/README.md`, the Saruman capability doc and this changelog now match the canon: palantir/silmaril package rows, adaptive watcher cadence, both SBOM modules and the non-transactional-snapshot limitation (`b34cd10`).
+- **Secondary docs aligned with the implemented state** — the README, `istari/README.md`, the Saruman capability doc and this changelog now match the canon: palantir/silmaril package rows, adaptive watcher cadence, both SBOM modules and the non-transactional-snapshot limitation (`4cd7dea`).
 - **Audit absorption records tracked** — the external audit #6 and #7 absorption records are tracked on main (`f0f566e`, `0f9caef`).
 
 ### Tests
 
-- **Capability governance coverage** — 30 end-to-end tests exercise governance through the public CLI and flow interface (`cdc63cf`), and 15 resolver hardening tests bring the module to 45 (`bbd206f`); the full suites pass (tests/ 469, harness/ 649, 1 skipped).
+- **Capability governance coverage** — 30 end-to-end tests exercise governance through the public CLI and flow interface (`fda069f`), and 15 resolver hardening tests bring the module to 45 (`bf0d623`); the full suites pass (tests/ 469, harness/ 649, 1 skipped).
 - **Wave-2 capability coverage** — the Bombadil consumer, Saruman provenance verification, the Radagast daemon and the governance hardening are covered through the public interfaces and CLI; the full suites pass (tests/ 596, harness/ 649, 1 skipped).
 
 ---
@@ -338,4 +349,4 @@ release workflow.
 
 ---
 
-*Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html). All merged work is listed under [1.3.0](#130---2026-12-23), [1.2.0](#120---2026-12-23) and [1.1.0](#110---2026-12-23).*
+*Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html). All merged work is listed under [Unreleased](#unreleased) and the release sections [1.6.0](#160---2026-12-31), [1.5.0](#150---2026-12-28), [1.4.0](#140---2026-12-25), [1.3.0](#130---2026-12-23), [1.2.0](#120---2026-12-23), [1.1.0](#110---2026-12-23) and [1.0.0](#100---2026-12-22).*
