@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import types
 import unittest
 import urllib.request
@@ -2094,6 +2095,129 @@ class TestAnalyzerProcessHardening(unittest.TestCase):
         # and the failure is evidence only.
         self.assertTrue(failed.passed)
         self.assertEqual(failed.evidence["blocking"], [])
+
+
+def _kill_group_quietly(pid):
+    """Best-effort SIGKILL of a process group; used only as test cleanup."""
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def _wait_gone(pid, timeout=10.0):
+    """True when ``pid`` no longer names a live or zombie process."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
+class TestInterruptProcessGroupTermination(unittest.TestCase):
+    """S5 (R4-ORPHANED-CHILD-ON-INTERRUPT): a child launched in its own
+    session/process group (``start_new_session=True``) must be terminated
+    with its whole process group when the parent is interrupted during
+    wait/communicate — not only on ``subprocess.TimeoutExpired`` — and the
+    interruption must be re-raised unchanged. Every assertion goes through
+    the public ``govulncheck_advisory`` interface and observes the real
+    child process group; the timeout contract is pinned separately by the
+    existing timeout tests in ``TestAnalyzerProcessHardening``."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+        self.root = write_tree(
+            self.base / "repo",
+            {
+                "go.mod": "module example.com/x\n\ngo 1.22\n",
+                "main.go": "package main\n\nfunc main() {}\n",
+            },
+        )
+        self.db = self.base / "vulndb"
+        (self.db / "index").mkdir(parents=True)
+        (self.db / "index" / "modules.json").write_text("[]\n", encoding="utf-8")
+        self.pid_file = self.base / "scanner-pids.txt"
+
+    def _family_scanner_binary(self):
+        """A real short-lived Python child that spawns a grandchild in its
+        own process group, records both pids, then blocks. The scanner is
+        launched with ``start_new_session=True``, so child and grandchild
+        share one process group that ``os.killpg`` reaches together."""
+        binary = self.base / "bin" / "govulncheck"
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        body = (
+            "import os, subprocess, sys, time\n"
+            "grandchild = subprocess.Popen("
+            "[sys.executable, '-c', 'import time; time.sleep(600)'])\n"
+            "with open(" + repr(str(self.pid_file)) + ", 'w') as fh:\n"
+            "    fh.write(f'{os.getpid()} {grandchild.pid}\\n')\n"
+            "time.sleep(600)\n"
+        )
+        binary.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
+        binary.chmod(0o755)
+        return str(binary)
+
+    def _run_interrupted(self, interrupt):
+        """Run the real scanner child, interrupt the parent path with
+        ``interrupt`` once the child recorded its process group, and check
+        the whole group is gone afterwards. Returns the raised exception."""
+        pid_file = self.pid_file
+
+        def _raise_interrupt(_process, timeout=None):
+            # Deterministic: wait until the real child recorded both pids,
+            # then raise the interruption inside the parent wait path.
+            deadline = time.monotonic() + 15.0
+            while not pid_file.exists():
+                if time.monotonic() >= deadline:
+                    raise AssertionError(
+                        "scanner child never recorded its process group"
+                    )
+                time.sleep(0.02)
+            raise interrupt
+
+        with mock.patch.object(
+            subprocess.Popen, "communicate", new=_raise_interrupt
+        ):
+            with self.assertRaises(type(interrupt)) as raised:
+                adapters.govulncheck_advisory(
+                    self.root,
+                    binary=self._family_scanner_binary(),
+                    db_dir=str(self.db),
+                    timeout=60,
+                )
+        self.assertIs(raised.exception, interrupt)
+        scanner_pid, grandchild_pid = (
+            int(value) for value in pid_file.read_text().split()
+        )
+        # Cleanup safety net: if the fix is missing the sleepers are still
+        # alive — never leave a 600-second child behind, even in RED.
+        self.addCleanup(_kill_group_quietly, scanner_pid)
+        self.addCleanup(_kill_group_quietly, grandchild_pid)
+        self.assertTrue(
+            _wait_gone(scanner_pid),
+            f"scanner child {scanner_pid} survived the interrupt",
+        )
+        self.assertTrue(
+            _wait_gone(grandchild_pid),
+            f"grandchild {grandchild_pid} survived the interrupt (orphan)",
+        )
+
+    def test_keyboard_interrupt_terminates_whole_child_process_group(self):
+        # (a)+(c): KeyboardInterrupt during the child run kills the real
+        # child process group — direct child and grandchild alike — and the
+        # interruption is re-raised unchanged, never swallowed.
+        self._run_interrupted(KeyboardInterrupt("interrupted during scanner wait"))
+
+    def test_other_baseexception_also_leaves_no_orphan(self):
+        # (c): the fail-closed contract covers ANY BaseException, not only
+        # KeyboardInterrupt: the group dies with the parent interruption.
+        self._run_interrupted(SystemExit("interrupted during scanner wait"))
 
 
 class TestDependencyReviewGovulncheck(unittest.TestCase):

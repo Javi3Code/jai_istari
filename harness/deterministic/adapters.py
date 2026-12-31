@@ -2745,6 +2745,26 @@ def _run_govulncheck_subprocess(
             # dict built by govulncheck_advisory carries it into evidence).
             outcome.reaped = reaped
             return outcome
+        except BaseException:
+            # S5 (R4-ORPHANED-CHILD-ON-INTERRUPT): an interruption (a
+            # KeyboardInterrupt or ANY other BaseException) during the
+            # wait/communicate must not leave the scanner's process group
+            # alive — the child was launched with ``start_new_session=True``,
+            # so the whole group takes SIGKILL together with the direct
+            # child (the same helper the timeout path uses), the direct
+            # child is reaped with a bounded deadline, the pipes are closed
+            # and the interruption is re-raised unchanged. Fail closed: an
+            # orphan child never survives and the interrupt is never
+            # swallowed; the timeout contract above stays untouched.
+            _kill_scanner_process_group(process)
+            _bounded_reap(process)
+            for stream in (process.stdout, process.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            raise
         # A3/S5: fail closed on positive evidence that the launcher did not
         # reach the scanner (mandatory-limit refusal, exec failure, usage
         # error); a ``launched`` status (or a missing one) means the child
